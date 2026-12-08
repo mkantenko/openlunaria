@@ -2,87 +2,99 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import Lunaria.Ui
 
-// Calculator body: LCD display + keypad. Static sample; keys only react visually.
+// Calculator body (Figma 1173:4533): LCD display + 4x5 keypad. Static sample; keys only react visually.
+// Sized 366x488 (display 138 + gap 8 + keypad 342); the window frame supplies the surrounding padding.
 Item {
     id: root
-    implicitWidth: 280
-    implicitHeight: 380
+    implicitWidth: 366
+    implicitHeight: 488
 
+    readonly property FontLoader _jersey: FontLoader { source: Qt.resolvedUrl("Jersey10-Regular.ttf") }
+    readonly property string lcdFamily: _jersey.status === FontLoader.Ready ? _jersey.name : "Jersey 10"
+
+    // t = text label, i = icon (UI icon name or icons/<file>), s = icon box size
     readonly property var keys: [
-        { t: "%", k: "fn" }, { t: "CE", k: "fn" }, { t: "C", k: "fn" }, { t: "⌫", k: "fn" },
-        { t: "7", k: "num" }, { t: "8", k: "num" }, { t: "9", k: "num" }, { t: "×", k: "op" },
-        { t: "4", k: "num" }, { t: "5", k: "num" }, { t: "6", k: "num" }, { t: "−", k: "op" },
-        { t: "1", k: "num" }, { t: "2", k: "num" }, { t: "3", k: "num" }, { t: "+", k: "op" },
-        { t: "±", k: "num" }, { t: "0", k: "num" }, { t: ".", k: "num" }, { t: "=", k: "eq" }
+        { i: "fluent-text-percent-16-filled", s: 32 }, { i: "ce", s: 37 }, { i: "c", s: 20 }, { i: "fluent-backspace-16-filled", s: 36 },
+        { t: "7" }, { t: "8" }, { t: "9" }, { i: "fluent-emoji-high-contrast-cross-mark", s: 36 },
+        { t: "4" }, { t: "5" }, { t: "6" }, { i: "minus", s: 16 },
+        { t: "1" }, { t: "2" }, { t: "3" }, { i: "plus", s: 21 },
+        { i: "ic-twotone-plus-minus-alt", s: 36 }, { t: "0" }, { i: "dot", s: 8 }, { i: "equals", s: 19, eq: true }
     ]
 
     Rectangle {
         id: display
-        x: Theme.space.l
-        y: 0
-        width: parent.width - 2 * Theme.space.l
-        height: 76
-        radius: Theme.radius.control
-        color: "#C3E39B"
-        border.width: 1
-        border.color: "#9DBF73"
-
+        width: parent.width
+        height: 138
+        radius: 15
+        color: "#B3D8AC"
         Text {
-            x: Theme.space.m
-            y: Theme.space.s
+            x: 17
+            y: 10
             text: "67+"
-            font.family: Theme.font.family
-            font.pixelSize: Theme.font.sizeM
-            font.weight: Font.Medium
-            color: "#1E2B12"
+            font.family: root.lcdFamily
+            font.pixelSize: 43
+            color: "#0B2A05"
         }
         Text {
             anchors.right: parent.right
-            anchors.rightMargin: Theme.space.m
-            anchors.bottom: parent.bottom
-            anchors.bottomMargin: Theme.space.s
-            text: "14,965"
-            font.family: Theme.font.family
-            font.pixelSize: Theme.font.sizeXl
-            font.weight: Font.DemiBold
-            color: "#1E2B12"
+            anchors.rightMargin: 19
+            y: 84
+            text: "14.965"
+            font.family: root.lcdFamily
+            font.pixelSize: 43
+            color: "#0B2A05"
         }
     }
 
     Grid {
         id: pad
-        x: Theme.space.l
-        y: display.height + Theme.space.l
-        width: display.width
+        y: display.height + 8
+        width: parent.width
         columns: 4
-        spacing: Theme.space.s
-        readonly property real cell: (width - 3 * spacing) / 4
+        columnSpacing: 7
+        rowSpacing: 8
+        readonly property real cell: (width - 3 * columnSpacing) / 4
         Repeater {
             model: root.keys
             Rectangle {
                 id: key
                 required property var modelData
+                required property int index
                 width: pad.cell
-                height: 48
-                radius: Theme.radius.control
-                color: modelData.k === "eq" ? Theme.colors.warning
-                     : modelData.k === "num" ? "#3A4048" : "#2A2F35"
-                opacity: area.pressed ? 0.7 : 1
+                height: 62
+                color: modelData.eq ? "#FF6B00" : "#382F2B"
+                topLeftRadius: 15
+                topRightRadius: 15
+                bottomLeftRadius: index === 16 ? 25 : 15
+                bottomRightRadius: index === 19 ? 25 : 15
                 scale: area.pressed ? 0.96 : 1
-                Behavior on opacity { NumberAnimation { duration: Theme.motion.fast } }
                 Behavior on scale { NumberAnimation { duration: Theme.motion.fast; easing.type: Theme.motion.easing } }
                 Rectangle {
                     anchors.fill: parent
-                    radius: parent.radius
+                    topLeftRadius: parent.topLeftRadius
+                    topRightRadius: parent.topRightRadius
+                    bottomLeftRadius: parent.bottomLeftRadius
+                    bottomRightRadius: parent.bottomRightRadius
                     color: "white"
-                    opacity: area.containsMouse && !area.pressed ? 0.1 : 0
+                    opacity: area.pressed ? 0.18 : area.containsMouse ? 0.08 : 0
                 }
                 Text {
+                    visible: key.modelData.t !== undefined
                     anchors.centerIn: parent
-                    text: key.modelData.t
+                    text: key.modelData.t ?? ""
                     font.family: Theme.font.family
-                    font.pixelSize: Theme.font.sizeL
-                    font.weight: Font.Medium
+                    font.pixelSize: 31
+                    font.weight: Theme.font.weightStrong
+                    color: "white"
+                }
+                LIcon {
+                    visible: key.modelData.i !== undefined
+                    anchors.centerIn: parent
+                    size: key.modelData.s ?? 22
+                    source: {
+                        const n = key.modelData.i ?? ""
+                        return n.indexOf("-") >= 0 ? Theme.icon(n) : Qt.resolvedUrl("icons/" + n + ".svg")
+                    }
                     color: "white"
                 }
                 MouseArea { id: area; anchors.fill: parent; hoverEnabled: true }
