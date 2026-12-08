@@ -1,3 +1,5 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import Quickshell
 import Quickshell.Io
@@ -28,7 +30,7 @@ Scope {
             id: t
             required property var notif
             running: true
-            interval: t.notif.expireTimeout > 0 ? t.notif.expireTimeout * 1000 : 5000
+            interval: t.notif.expireTimeout > 0 ? t.notif.expireTimeout : 5000
             onTriggered: { root.removePopup(t.notif); t.destroy(); }
         }
     }
