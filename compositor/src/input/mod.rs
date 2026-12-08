@@ -30,6 +30,7 @@ impl LunariaState {
     pub fn process_input_event<I: InputBackend>(&mut self, event: InputEvent<I>) {
         self.idle_notifier_state.notify_activity(&self.seat);
         self.note_activity();
+        self.enforce_lock_focus();
         match event {
             InputEvent::Keyboard { event } => self.on_keyboard::<I>(event),
             InputEvent::PointerMotion { event } => {
@@ -108,6 +109,11 @@ impl LunariaState {
                 st.vt_switch = Some((handle.modified_sym().raw() - 0x1008fe01 + 1) as i32);
                 st.keys.swallowed.insert(code.raw());
                 return FilterResult::Intercept(());
+            }
+            if st.session_locked {
+                // No shortcuts (not even the Super tap) reach past the lock screen.
+                st.keys.tap_candidate = None;
+                return FilterResult::Forward;
             }
             st.key_filter(mods, handle.raw_latin_sym_or_raw_current_sym(), state == KeyState::Pressed, code.raw())
         });
@@ -193,7 +199,7 @@ impl LunariaState {
         let state = event.state();
 
         tracing::debug!(button, ?state, logo = keyboard.modifier_state().logo, loc = ?pointer.current_location(), "pointer button");
-        if state == ButtonState::Pressed {
+        if state == ButtonState::Pressed && !self.session_locked {
             self.keys.tap_candidate = None;
             let loc = pointer.current_location();
             let under = self.surface_under(loc);
@@ -230,7 +236,11 @@ impl LunariaState {
                         }
                     }
                     None if under.is_none() => self.clear_focus(),
-                    None => {}
+                    None => {
+                        if let Some((surface, _)) = &under {
+                            self.focus_layer_on_click(surface);
+                        }
+                    }
                 }
             }
         }

@@ -30,6 +30,11 @@ pub struct Managed {
     pub restore: Option<Rectangle<i32, Logical>>,
     /// Position to come back to when un-minimizing.
     pub minimized_loc: Option<Point<i32, Logical>>,
+    /// Where the shell's taskbar icon for this window is (global coordinates), from
+    /// `zwlr_foreign_toplevel_handle_v1.set_rectangle`; the minimize animation aims at it.
+    pub minimize_rect: Option<Rectangle<i32, Logical>>,
+    /// Counts commits of the window's surface tree; window capture uses it to wait for new content.
+    pub commit_seq: u64,
 }
 
 #[derive(Default)]
@@ -56,6 +61,8 @@ impl Wm {
             fullscreen: false,
             restore: None,
             minimized_loc: None,
+            minimize_rect: None,
+            commit_seq: 0,
         });
         id
     }
@@ -174,7 +181,9 @@ impl LunariaState {
             }
         }
         let serial = SERIAL_COUNTER.next_serial();
-        if let Some(kb) = self.seat.get_keyboard() {
+        if !self.keyboard_taken()
+            && let Some(kb) = self.seat.get_keyboard()
+        {
             kb.set_focus(self, Some(surface.clone()), serial);
         }
         if let Some(app) = Self::app_id_of(&surface) {
@@ -193,8 +202,29 @@ impl LunariaState {
             }
         }
         let serial = SERIAL_COUNTER.next_serial();
-        if let Some(kb) = self.seat.get_keyboard() {
+        if !self.keyboard_taken()
+            && let Some(kb) = self.seat.get_keyboard()
+        {
             kb.set_focus(self, Option::<WlSurface>::None, serial);
+        }
+    }
+
+    /// True while the session lock or an exclusive layer surface owns keyboard focus.
+    fn keyboard_taken(&self) -> bool {
+        self.session_locked || self.exclusive_layer_surface().is_some()
+    }
+
+    /// Gives keyboard focus back to the focused window after a layer surface or the lock let go.
+    pub fn restore_window_focus(&mut self) {
+        let window = self
+            .wm
+            .focused
+            .and_then(|id| self.wm.get(id))
+            .filter(|m| m.placed && !m.minimized)
+            .map(|m| m.window.clone());
+        match window {
+            Some(w) => self.focus_window(&w),
+            None => self.clear_focus(),
         }
     }
 
@@ -419,10 +449,20 @@ impl LunariaState {
                 }
             }
         }
+        self.rearranged_lock_and_outputs();
+    }
+
+    fn rearranged_lock_and_outputs(&mut self) {
+        self.reconfigure_lock_surfaces();
         self.refresh_output_management();
     }
 
     pub fn focused_toplevel(&self) -> Option<WindowId> {
+        // A layer surface or the lock screen holding the keyboard means the window behind it
+        // must not receive Alt+F4 and friends.
+        if self.keyboard_taken() {
+            return None;
+        }
         self.wm.focused.filter(|id| self.wm.get(*id).is_some())
     }
 }

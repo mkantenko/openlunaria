@@ -19,6 +19,8 @@ serde_json = "1"
 toml = "0.8"
 xcursor = "0.3"
 zbus = "5"
+wayland-server = "0.31"
+wayland-scanner = "0.31"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 

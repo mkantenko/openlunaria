@@ -88,9 +88,8 @@ pub fn init(state: &mut LunariaState) -> anyhow::Result<()> {
                     output.add_mode(mode);
                     output.change_current_state(Some(mode), None, None, None);
                     output.set_preferred(mode);
-                    smithay::desktop::layer_map_for_output(&output).arrange();
                 }
-                state.output_changed();
+                state.rearrange_layers();
             }
             WinitEvent::Input(event) => state.process_input_event(event),
             WinitEvent::Redraw => redraw(state),
@@ -116,7 +115,12 @@ fn redraw(state: &mut LunariaState) {
         }
     }
 
-    let elements = state.cursor_elements(data.backend.renderer(), Default::default());
+    let mut elements = state.cursor_elements(data.backend.renderer(), Default::default());
+    // While locked only the lock surfaces are drawn; the clear colour covers a dead lock client.
+    let locked = state.session_locked;
+    if locked {
+        elements.extend(super::capture::lock_elements(data.backend.renderer(), &state.lock_surfaces));
+    }
     let age = data.backend.buffer_age().unwrap_or(0);
     let rendered = data.backend.bind().map(|(renderer, mut fb)| {
         render_output::<_, WaylandSurfaceRenderElement<GlesRenderer>, _, _>(
@@ -125,7 +129,7 @@ fn redraw(state: &mut LunariaState) {
             &mut fb,
             1.0,
             age,
-            [&state.space],
+            (!locked).then_some(&state.space),
             &elements,
             &mut data.damage_tracker,
             CLEAR_COLOR,

@@ -491,11 +491,20 @@ impl LunariaState {
                 }
             }
         }
-        match space_render_elements::<_, Window, _>(&mut data.renderer, [&self.space], &output, 1.0) {
-            Ok(space) => elements.extend(space.into_iter().map(Element::from)),
-            Err(err) => {
-                tracing::warn!(?err, "output has no mode");
-                return;
+        if self.session_locked {
+            // Only lock surfaces are drawn while locked; the clear colour covers a dead lock client.
+            elements.extend(
+                super::capture::lock_elements(&mut data.renderer, &self.lock_surfaces)
+                    .into_iter()
+                    .map(|e| Element::Surface(Wrap::from(e))),
+            );
+        } else {
+            match space_render_elements::<_, Window, _>(&mut data.renderer, [&self.space], &output, 1.0) {
+                Ok(space) => elements.extend(space.into_iter().map(Element::from)),
+                Err(err) => {
+                    tracing::warn!(?err, "output has no mode");
+                    return;
+                }
             }
         }
 

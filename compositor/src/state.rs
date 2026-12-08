@@ -1,6 +1,9 @@
 //! The compositor state: every Smithay protocol state plus our own window-management state.
 
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use smithay::{
     desktop::{PopupManager, Space, Window, WindowSurfaceType, layer_map_for_output},
@@ -34,7 +37,14 @@ use smithay::{
             data_device::DataDeviceState, ext_data_control, primary_selection::PrimarySelectionState,
             wlr_data_control,
         },
-        shell::{wlr_layer::Layer, xdg::{XdgShellState, decoration::XdgDecorationState}},
+        foreign_toplevel_list::{ForeignToplevelHandle, ForeignToplevelListState},
+        image_capture_source::{ImageCaptureSourceState, OutputCaptureSourceState},
+        image_copy_capture::{ImageCopyCaptureState, Session},
+        session_lock::{LockSurface, SessionLockManagerState},
+        shell::{
+            wlr_layer::{Layer, WlrLayerShellState},
+            xdg::{XdgShellState, decoration::XdgDecorationState},
+        },
         shm::ShmState,
         single_pixel_buffer::SinglePixelBufferState,
         socket::ListeningSocketSource,
@@ -51,9 +61,12 @@ use crate::{
     config::Config,
     input::{keybinds::BindTable, layout::PerAppLayouts},
     ipc::Ipc,
-    protocols::output_management::OutputManagementState,
+    protocols::{
+        hyprland_toplevel_export::ToplevelExportState, output_management::OutputManagementState,
+        wlr_foreign_toplevel::WlrForeignToplevelState,
+    },
     spawn::Procs,
-    wm::Wm,
+    wm::{WindowId, Wm},
 };
 
 #[derive(Default)]
@@ -138,10 +151,25 @@ pub struct LunariaState {
     /// A Ctrl+Alt+Fn press asked for this VT; carried out after the key event is handled.
     pub vt_switch: Option<i32>,
     pub output_management: OutputManagementState,
+    /// The lock client's `ext_session_lock_v1` object while the session is locked.
+    pub lock_client: Option<smithay::reexports::wayland_protocols::ext::session_lock::v1::server::ext_session_lock_v1::ExtSessionLockV1>,
+    pub lock_surfaces: Vec<(Output, LockSurface)>,
+    /// Layer surface that was given keyboard focus (exclusive, or clicked while on-demand).
+    pub layer_keyboard_focus: Option<WlSurface>,
+    pub wlr_toplevels: WlrForeignToplevelState,
+    pub ext_toplevel_list: ForeignToplevelListState,
+    pub ext_handles: HashMap<WindowId, ForeignToplevelHandle>,
+    pub toplevel_export: ToplevelExportState,
+    pub capture_sessions: Vec<Session>,
 
     pub compositor_state: CompositorState,
     pub xdg_shell_state: XdgShellState,
     pub xdg_decoration_state: XdgDecorationState,
+    pub layer_shell_state: WlrLayerShellState,
+    pub session_lock_state: SessionLockManagerState,
+    pub image_capture_source_state: ImageCaptureSourceState,
+    pub output_capture_source_state: OutputCaptureSourceState,
+    pub image_copy_capture_state: ImageCopyCaptureState,
     pub shm_state: ShmState,
     pub output_manager_state: OutputManagerState,
     pub seat_state: SeatState<LunariaState>,
@@ -222,6 +250,14 @@ impl LunariaState {
             .map_err(|e| anyhow::anyhow!("keyboard init failed: {e:?}"))?;
 
         let output_management = OutputManagementState::new(&dh);
+        let layer_shell_state = WlrLayerShellState::new::<Self>(&dh);
+        let session_lock_state = SessionLockManagerState::new::<Self, _>(&dh, |_| true);
+        let image_capture_source_state = ImageCaptureSourceState::new();
+        let output_capture_source_state = OutputCaptureSourceState::new::<Self>(&dh);
+        let image_copy_capture_state = ImageCopyCaptureState::new::<Self>(&dh);
+        let wlr_toplevels = WlrForeignToplevelState::new(&dh);
+        let ext_toplevel_list = ForeignToplevelListState::new::<Self>(&dh);
+        let toplevel_export = ToplevelExportState::new(&dh);
         let socket_name = Self::init_wayland_listener(display, &loop_handle)?;
         let binds = BindTable::from_config(&config.bind);
         let layouts = Layouts::from_config(&config);
@@ -251,6 +287,19 @@ impl LunariaState {
             session_locked: false,
             vt_switch: None,
             output_management,
+            lock_client: None,
+            lock_surfaces: Vec::new(),
+            layer_keyboard_focus: None,
+            wlr_toplevels,
+            ext_toplevel_list,
+            ext_handles: HashMap::new(),
+            toplevel_export,
+            capture_sessions: Vec::new(),
+            layer_shell_state,
+            session_lock_state,
+            image_capture_source_state,
+            output_capture_source_state,
+            image_copy_capture_state,
             compositor_state,
             xdg_shell_state,
             xdg_decoration_state,
@@ -342,6 +391,13 @@ impl LunariaState {
 
     /// The surface (and its origin in global coordinates) under a global point.
     pub fn surface_under(&self, pos: Point<f64, Logical>) -> Option<(WlSurface, Point<f64, Logical>)> {
+        if self.session_locked {
+            // Only the lock surface can be reached while locked.
+            return self.lock_surfaces.iter().find_map(|(output, surface)| {
+                let geo = self.space.output_geometry(output)?;
+                (surface.alive() && geo.to_f64().contains(pos)).then(|| (surface.wl_surface().clone(), geo.loc.to_f64()))
+            });
+        }
         let output = self
             .space
             .outputs()

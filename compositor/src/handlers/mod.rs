@@ -1,6 +1,9 @@
 //! Wayland protocol handler implementations for [`LunariaState`].
 
 mod compositor;
+mod layer_shell;
+mod screencopy;
+mod session_lock;
 mod xdg_shell;
 
 use smithay::{

@@ -1,5 +1,6 @@
 //! Output backends: `winit` (nested in another session) and `udev` (native DRM/KMS).
 
+pub mod capture;
 pub mod udev;
 pub mod winit;
 
@@ -118,7 +119,8 @@ impl LunariaState {
             .backend
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("no backend"))?;
-        let result = capture(backend.renderer(), &output, &self.space, size, mode.size);
+        let locks = self.session_locked.then_some(self.lock_surfaces.as_slice());
+        let result = capture(backend.renderer(), &output, &self.space, locks, size, mode.size);
         let (rgba, w, h) = result?;
         let file = std::fs::File::create(path)?;
         let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w as u32, h as u32);
@@ -160,6 +162,15 @@ impl LunariaState {
             layer.send_frame(output, time, Some(Duration::ZERO), surface_primary_scanout_output);
         }
         drop(map);
+        for (_, lock) in &self.lock_surfaces {
+            smithay::desktop::utils::send_frames_surface_tree(
+                lock.wl_surface(),
+                output,
+                time,
+                Some(Duration::ZERO),
+                |_, _| Some(output.clone()),
+            );
+        }
         if presented {
             let mut feedback = self.take_feedback(output, states);
             let refresh = output
@@ -244,6 +255,7 @@ fn capture(
     renderer: &mut GlesRenderer,
     output: &Output,
     space: &smithay::desktop::Space<smithay::desktop::Window>,
+    locks: Option<&[(Output, smithay::wayland::session_lock::LockSurface)]>,
     size: Size<i32, Buffer>,
     physical: Size<i32, smithay::utils::Physical>,
 ) -> anyhow::Result<(Vec<u8>, usize, usize)> {
@@ -255,6 +267,8 @@ fn capture(
         size,
     )?;
     let mut tracker = OutputDamageTracker::new(physical, 1.0, Transform::Normal);
+    // While locked a capture shows the locked scene, never the windows behind it.
+    let extra = locks.map(|l| capture::lock_elements(renderer, l)).unwrap_or_default();
     let mut fb = renderer.bind(&mut texture)?;
     render_output::<_, WaylandSurfaceRenderElement<GlesRenderer>, _, _>(
         output,
@@ -262,8 +276,8 @@ fn capture(
         &mut fb,
         1.0,
         0,
-        [space],
-        &[],
+        locks.is_none().then_some(space),
+        &extra,
         &mut tracker,
         CLEAR_COLOR,
     )

@@ -114,6 +114,8 @@ fn run(nested: bool) -> anyhow::Result<()> {
     event_loop.run(None, &mut state, |state| {
         state.space.refresh();
         state.popups.cleanup();
+        state.refresh_foreign_toplevels();
+        state.process_toplevel_copies();
         let _ = state.display_handle.flush_clients();
     })?;
 

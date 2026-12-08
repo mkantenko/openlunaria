@@ -36,6 +36,9 @@ impl CompositorHandler for LunariaState {
             let root = root_surface(surface);
             if let Some(m) = self.wm.find_by_surface(&root) {
                 let (id, window) = (m.id, m.window.clone());
+                if let Some(m) = self.wm.get_mut(id) {
+                    m.commit_seq += 1;
+                }
                 window.on_commit();
                 if &root == surface {
                     if let Some(t) = window.toplevel()
@@ -48,6 +51,7 @@ impl CompositorHandler for LunariaState {
             }
         }
 
+        self.layer_commit(surface);
         self.popups.commit(surface);
         if let Some(PopupKind::Xdg(xdg)) = self.popups.find_popup(surface)
             && !xdg.is_initial_configure_sent()
