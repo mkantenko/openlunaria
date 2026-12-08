@@ -5,7 +5,7 @@ import QtQuick
 // documented, with provenance, in docs/design-tokens.md. Values marked
 // "estimated" there were not readable from Figma and need a re-check.
 QtObject {
-    readonly property QtObject colors: QtObject {
+    component ColorsTokens: QtObject {
         readonly property color accent: "#007FFF"
         readonly property color accentText: "#FFFFFF"
         readonly property color windowBg: "#F5F8FB"
@@ -23,7 +23,7 @@ QtObject {
         readonly property color warning: "#FF9500"
     }
 
-    readonly property QtObject radius: QtObject {
+    component RadiusTokens: QtObject {
         readonly property int window: 16
         readonly property int card: 12
         readonly property int control: 8
@@ -31,7 +31,7 @@ QtObject {
         readonly property int small: 6
     }
 
-    readonly property QtObject space: QtObject {
+    component SpaceTokens: QtObject {
         readonly property int xs: 4
         readonly property int s: 8
         readonly property int m: 12
@@ -39,7 +39,7 @@ QtObject {
         readonly property int xl: 24
     }
 
-    readonly property QtObject font: QtObject {
+    component FontTokens: QtObject {
         readonly property string family: "Inter"
         readonly property string mono: "JetBrains Mono"
         readonly property int sizeXs: 11
@@ -50,16 +50,23 @@ QtObject {
         readonly property int sizeClock: 64
     }
 
-    readonly property QtObject shadow: QtObject {
+    component ShadowTokens: QtObject {
         readonly property color color: "#40000000"
         readonly property int radius: 32
         readonly property int offsetY: 8
     }
 
-    readonly property QtObject motion: QtObject {
+    component MotionTokens: QtObject {
         readonly property int fast: 120
         readonly property int normal: 200
         readonly property int slow: 320
         readonly property int easing: Easing.OutCubic
     }
+
+    readonly property ColorsTokens colors: ColorsTokens {}
+    readonly property RadiusTokens radius: RadiusTokens {}
+    readonly property SpaceTokens space: SpaceTokens {}
+    readonly property FontTokens font: FontTokens {}
+    readonly property ShadowTokens shadow: ShadowTokens {}
+    readonly property MotionTokens motion: MotionTokens {}
 }
