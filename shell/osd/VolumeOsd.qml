@@ -23,7 +23,7 @@ Scope {
     PanelWindow {
         visible: root.shown
         anchors { bottom: true }
-        margins { bottom: 16 }
+        margins { bottom: 111 }
         implicitWidth: osd.implicitWidth
         implicitHeight: osd.implicitHeight
         color: "transparent"

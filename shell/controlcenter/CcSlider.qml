@@ -1,77 +1,52 @@
 import QtQuick
-import QtQuick.Controls.Basic as C
 import Lunaria.Ui
 
-// Pill row with an icon and a slider (Figma "Control center" brightness/volume).
+// Slider pill (Figma "Control center" 574:302): 421x53, radius 32, 32px icon, 315px slider, chevron.
 Rectangle {
     id: root
+    property string iconName
     property url icon
     property alias value: slider.value
     property bool available: true
     signal moved(real value)
     signal iconClicked()
 
-    implicitHeight: 44
-    radius: height / 2
-    color: Qt.rgba(1, 1, 1, 0.12)
+    implicitWidth: 421
+    implicitHeight: 53
+    radius: 32
+    color: Theme.colors.glassTile
+    border.width: 0.7
+    border.color: Theme.colors.glassTileStroke
     opacity: available ? 1 : 0.5
 
     LIcon {
         id: ic
-        x: 14
+        x: 16
         anchors.verticalCenter: parent.verticalCenter
+        name: root.iconName
         source: root.icon
-        size: 20
+        size: 32
+        color: Theme.colors.onDark
         MouseArea {
             anchors.fill: parent
-            anchors.margins: -6
             onClicked: root.iconClicked()
         }
     }
-    C.Slider {
+    LSlider {
         id: slider
-        anchors.left: ic.right
-        anchors.leftMargin: 10
-        anchors.right: chev.left
-        anchors.rightMargin: 8
+        x: 61
+        width: 315
         anchors.verticalCenter: parent.verticalCenter
         enabled: root.available
         from: 0
         to: 1
-        padding: 0
         onMoved: root.moved(value)
-        background: Rectangle {
-            y: slider.height / 2 - height / 2
-            width: slider.width
-            height: 8
-            radius: 4
-            color: "#00172D"
-            opacity: 0.6
-            Rectangle {
-                width: slider.visualPosition * parent.width
-                height: parent.height
-                radius: 4
-                color: "#5594FF"
-            }
-        }
-        handle: Rectangle {
-            x: slider.visualPosition * (slider.width - width)
-            y: slider.height / 2 - height / 2
-            width: 18
-            height: 18
-            radius: 9
-            color: "#5594FF"
-            border.width: 2
-            border.color: "#FFFFFF"
-        }
     }
     LIcon {
-        id: chev
-        anchors.right: parent.right
-        anchors.rightMargin: 12
+        x: 391
         anchors.verticalCenter: parent.verticalCenter
-        source: Qt.resolvedUrl("icons/chevron.svg")
-        size: 16
-        opacity: 0.8
+        name: "lucide-chevron-right"
+        size: 24
+        color: Theme.colors.onDark
     }
 }

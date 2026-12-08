@@ -1,56 +1,55 @@
 import QtQuick
 import Lunaria.Ui
 
-// Volume pop-up pill (Figma "Volume", node 136:205).
+// Volume OSD pill (Figma "Volume OSD" 1217:84): 352x77, radius 26, 32px speaker icon,
+// 214x12 track with gradient fill, SemiBold 21 percentage.
 Rectangle {
     id: root
     property real volume: 0.5
     property bool muted: false
 
-    implicitWidth: 300
-    implicitHeight: 56
-    radius: Theme.radius.window
-    color: "#E6162636"
-    border.width: 1
-    border.color: Qt.rgba(1, 1, 1, 0.08)
+    implicitWidth: 352
+    implicitHeight: 77
+    radius: 26
+    color: Theme.colors.glassDark
+    border.width: 1.4
+    border.color: Theme.colors.glassStroke
 
     LIcon {
         id: ic
-        x: 18
+        x: 24
         anchors.verticalCenter: parent.verticalCenter
-        source: root.muted || root.volume <= 0 ? Qt.resolvedUrl("../controlcenter/icons/volume-mute.svg")
-                                               : Qt.resolvedUrl("../controlcenter/icons/volume.svg")
-        size: 22
+        readonly property bool silent: root.muted || root.volume <= 0
+        name: silent ? "" : root.volume < 0.34 ? "gravity-ui-volume-low-fill" : "gravity-ui-volume-fill"
+        source: silent ? Qt.resolvedUrl("../controlcenter/icons/volume-mute.svg") : ""
+        size: 32
+        color: Theme.colors.onDark
     }
     Rectangle {
-        id: track
-        anchors.left: ic.right
-        anchors.leftMargin: 14
-        anchors.right: pct.left
-        anchors.rightMargin: 14
-        anchors.verticalCenter: parent.verticalCenter
-        height: 8
-        radius: 4
-        color: "#00172D"
+        x: 71
+        y: 33
+        width: 214
+        height: 12
+        radius: 66
+        color: Theme.colors.glassTrack
         Rectangle {
             width: root.muted ? 0 : Math.min(1, root.volume) * parent.width
             height: parent.height
-            radius: 4
-            color: "#5594FF"
+            radius: 66
+            gradient: Gradient {
+                GradientStop { position: 0; color: Theme.colors.accentTop }
+                GradientStop { position: 1; color: Theme.colors.accentBottom }
+            }
             Behavior on width { NumberAnimation { duration: Theme.motion.fast; easing.type: Theme.motion.easing } }
         }
     }
     Text {
-        id: pct
-        anchors.right: parent.right
-        anchors.rightMargin: 18
+        x: 300
         anchors.verticalCenter: parent.verticalCenter
-        width: 36
-        horizontalAlignment: Text.AlignRight
         text: root.muted ? "0" : Math.round(root.volume * 100)
-        color: "#FFFFFF"
+        color: Theme.colors.onDark
         font.family: Theme.font.family
         font.pixelSize: Theme.font.sizeM
-        font.weight: Font.DemiBold
+        font.weight: Theme.font.weightStrong
     }
 }

@@ -51,7 +51,7 @@ Scope {
         id: win
         visible: root.shown
         anchors { bottom: true; right: true }
-        margins { bottom: 8; right: 8 }
+        margins { bottom: 107; right: 15 }
         implicitWidth: card.implicitWidth
         implicitHeight: card.implicitHeight
         color: "transparent"

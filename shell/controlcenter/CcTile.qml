@@ -1,69 +1,93 @@
 import QtQuick
 import Lunaria.Ui
 
-// Quick-settings toggle tile (Figma "Control center").
+// Quick-settings tile (Figma "Control center" 574:302): 206x66, radius 12, 32px icon,
+// SemiBold 18 title, optional 14px subtitle, chevron on the right.
 Rectangle {
     id: root
     property string title
     property string subtitle
+    property string iconName
     property url icon
     property bool active: false
     property bool available: true
+    property bool placeholder: false   // drawn at full strength but inert (no backend yet)
     signal clicked()
 
-    implicitHeight: 56
-    radius: Theme.radius.card
-    color: !available ? Qt.rgba(1, 1, 1, 0.06)
-        : active ? "#4B87FF"
-        : mouse.containsMouse ? Qt.rgba(1, 1, 1, 0.18) : Qt.rgba(1, 1, 1, 0.12)
-    opacity: available ? 1 : 0.5
+    implicitWidth: 206
+    implicitHeight: 66
+    radius: Theme.radius.tile
+    color: active ? "#000000" : mouse.containsMouse && mouse.enabled ? "#59FFFFFF" : Theme.colors.glassTile
+    border.width: active ? 0.6 : 1
+    border.color: active ? "#80FFFFFF" : Theme.colors.glassTileStroke
+    opacity: available || placeholder ? 1 : 0.5
     Behavior on color { ColorAnimation { duration: Theme.motion.fast } }
+
+    Rectangle {
+        anchors.fill: parent
+        radius: root.radius
+        opacity: root.active ? 1 : 0
+        Behavior on opacity { NumberAnimation { duration: Theme.motion.fast } }
+        gradient: Gradient {
+            GradientStop { position: 0; color: Theme.colors.accentTop }
+            GradientStop { position: 1; color: Theme.colors.accentBottom }
+        }
+        border.width: 0.6
+        border.color: "#80FFFFFF"
+    }
 
     LIcon {
         id: ic
-        x: 14
+        x: 18
         anchors.verticalCenter: parent.verticalCenter
+        name: root.iconName
         source: root.icon
-        size: 22
+        size: 32
+        color: Theme.colors.onDark
     }
     Column {
-        anchors.left: ic.right
-        anchors.leftMargin: 10
-        anchors.right: chev.left
-        anchors.rightMargin: 4
+        x: 66
+        width: chev.x - x - 4
         anchors.verticalCenter: parent.verticalCenter
+        spacing: 2
         Text {
             width: parent.width
             text: root.title
-            color: "#FFFFFF"
+            color: Theme.colors.onDark
             font.family: Theme.font.family
-            font.pixelSize: Theme.font.sizeM
-            font.weight: Font.DemiBold
+            font.pixelSize: Theme.font.sizeS
+            font.weight: Theme.font.weightStrong
+            lineHeightMode: Text.FixedHeight
+            lineHeight: lineCount > 1 ? 23 : 24
+            wrapMode: Text.WordWrap
+            maximumLineCount: 2
             elide: Text.ElideRight
         }
         Text {
             width: parent.width
             visible: text !== ""
             text: root.subtitle
-            color: Qt.rgba(1, 1, 1, 0.75)
+            color: Theme.colors.onDarkMuted
             font.family: Theme.font.family
             font.pixelSize: Theme.font.sizeXs
+            font.weight: Theme.font.weightMedium
+            lineHeightMode: Text.FixedHeight
+            lineHeight: 12
             elide: Text.ElideRight
         }
     }
     LIcon {
         id: chev
-        anchors.right: parent.right
-        anchors.rightMargin: 10
+        x: 169
         anchors.verticalCenter: parent.verticalCenter
-        source: Qt.resolvedUrl("icons/chevron.svg")
-        size: 16
-        opacity: 0.8
+        name: "lucide-chevron-right"
+        size: 24
+        color: Theme.colors.onDark
     }
     MouseArea {
         id: mouse
         anchors.fill: parent
-        enabled: root.available
+        enabled: root.available && !root.placeholder
         hoverEnabled: true
         cursorShape: Qt.PointingHandCursor
         onClicked: root.clicked()
