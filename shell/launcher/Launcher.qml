@@ -2,6 +2,7 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import Quickshell
 import Quickshell.Wayland
+import "../services"
 
 // Launcher window wrapper. S0's shell.qml instantiates `Launcher {}` and calls
 // toggle() when Compositor emits the "launcher.toggle" shell action.
@@ -13,21 +14,25 @@ Scope {
     function show() { open = true }
     function hide() { open = false }
 
-    readonly property var entries: {
-        const out = []
-        for (const e of DesktopEntries.applications.values) {
-            if (e.noDisplay) continue
-            out.push({
-                key: e.id,
-                name: e.name,
-                genericName: e.genericName,
-                comment: e.comment,
-                iconUrl: Quickshell.iconPath(e.icon, "application-x-executable"),
-                categories: e.categories,
-                entry: e
-            })
+    function toItem(e) {
+        return {
+            key: e.id,
+            name: e.name,
+            genericName: e.genericName,
+            comment: e.comment,
+            iconUrl: Quickshell.iconPath(e.icon, "application-x-executable"),
+            categories: e.categories,
+            entry: e
         }
-        return out
+    }
+    readonly property var entries: Apps.entries.map(toItem)
+
+    Connections {
+        target: Compositor
+        function onLauncherToggle() { root.toggle() }
+        function onControlCenterToggle() { root.hide() }
+        function onPowerShow() { root.hide() }
+        function onLockRequested() { root.hide() }
     }
 
     // Invisible full-screen catcher so a click outside the card closes the launcher.
@@ -37,7 +42,7 @@ Scope {
         anchors { top: true; bottom: true; left: true; right: true }
         exclusionMode: ExclusionMode.Ignore
         WlrLayershell.namespace: "lunaria-dim"
-        WlrLayershell.layer: WlrLayer.Overlay
+        WlrLayershell.layer: WlrLayer.Top
         WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
         MouseArea { anchors.fill: parent; onClicked: root.hide() }
     }
@@ -60,7 +65,8 @@ Scope {
             id: content
             anchors.fill: parent
             entries: root.entries
-            onLaunch: entry => { entry.entry.execute(); root.hide() }
+            searchFn: q => Apps.search(q).map(root.toItem)
+            onLaunch: entry => { Apps.launch(entry.entry); root.hide() }
             onDismissed: root.hide()
         }
 

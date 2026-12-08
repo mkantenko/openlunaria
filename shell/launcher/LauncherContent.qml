@@ -9,6 +9,7 @@ Item {
     id: root
 
     property var entries: []
+    property var searchFn: q => []   // keyword-aware search supplied by Launcher (Apps.search)
     property string query: ""
     property bool showAll: false
     property string category: ""     // "" = All, else a freedesktop main category
@@ -36,20 +37,7 @@ Item {
     function computeShown() {
         const q = query.trim().toLowerCase()
         let out = []
-        if (q.length > 0) {
-            for (const e of entries) {
-                const n = (e.name || "").toLowerCase()
-                let score = -1
-                if (n.startsWith(q)) score = 0
-                else if (n.indexOf(" " + q) >= 0) score = 1
-                else if (n.indexOf(q) >= 0) score = 2
-                else if ((e.genericName || "").toLowerCase().indexOf(q) >= 0) score = 3
-                else if ((e.comment || "").toLowerCase().indexOf(q) >= 0) score = 4
-                if (score >= 0) out.push({ e: e, s: score })
-            }
-            out.sort((a, b) => a.s - b.s || a.e.name.localeCompare(b.e.name))
-            return out.map(x => x.e)
-        }
+        if (q.length > 0) return searchFn(q)
         out = entries.filter(e => category === "" || (e.categories || []).indexOf(category) >= 0)
         return out.slice().sort((a, b) => a.name.localeCompare(b.name))
     }
