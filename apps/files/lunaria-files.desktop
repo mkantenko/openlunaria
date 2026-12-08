@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Files
+Comment=Browse files
+Exec=lunaria-app files
+Icon=/home/miley/.local/share/lunaria/assets/icons/apps/files.png
+Categories=System;FileManager;
+StartupWMClass=lunaria-files
