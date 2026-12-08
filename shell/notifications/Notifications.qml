@@ -2,22 +2,44 @@ import QtQuick
 import Quickshell
 import Quickshell.Io
 import Quickshell.Wayland
+import "../services"
 
 // Notification popups + notification centre. Data comes from the Notifs
-// service (S0). Assumed Notifs API (adapter block below is the only place
-// that touches it): `popups` (list of live popup notifications), `history`
-// (tracked notifications, newest first), `dnd` (bool), `clearAll()`.
+// service (S0): `history`, `dnd`, `clearAll()` and the `popup(notification)`
+// signal (already DND-filtered by Notifs). Toast popups are tracked locally
+// here and auto-expire.
 Scope {
     id: root
 
     // --- adapter to the Notifs service -----------------------------------
-    readonly property var popupList: Notifs.popups
     readonly property var historyList: Notifs.history
-    readonly property int historyCount: Notifs.history ? (Notifs.history.count ?? Notifs.history.length ?? Notifs.history.values?.length ?? 0) : 0
-    readonly property bool dnd: Notifs.dnd
-    readonly property int popupCount: Notifs.popups ? (Notifs.popups.count ?? Notifs.popups.length ?? Notifs.popups.values?.length ?? 0) : 0
+    readonly property int historyCount: Notifs.count
     function clearAll() { Notifs.clearAll(); }
     // ----------------------------------------------------------------------
+
+    // Local toast model, fed by Notifs.popup.
+    property var popupList: []
+    readonly property int popupCount: popupList.length
+    function removePopup(n) { popupList = popupList.filter(p => p !== n); }
+
+    Component {
+        id: expiry
+        Timer {
+            id: t
+            required property var notif
+            running: true
+            interval: t.notif.expireTimeout > 0 ? t.notif.expireTimeout * 1000 : 5000
+            onTriggered: { root.removePopup(t.notif); t.destroy(); }
+        }
+    }
+
+    Connections {
+        target: Notifs
+        function onPopup(n): void {
+            root.popupList = [n, ...root.popupList.filter(p => p !== n)];
+            expiry.createObject(root, { notif: n });
+        }
+    }
 
     property bool centerOpen: false
     function toggleCenter() { centerOpen = !centerOpen; }
@@ -40,7 +62,7 @@ Scope {
     // Popups: sized exactly to the visible cards (blur is clipped to the surface).
     PanelWindow {
         id: popupWin
-        visible: root.popupCount > 0 && !root.dnd && !root.centerOpen
+        visible: root.popupCount > 0 && !root.centerOpen
         anchors { right: true; bottom: true }
         margins { right: 8; bottom: 8 }
         implicitWidth: popups.width
@@ -55,7 +77,7 @@ Scope {
         PopupsContent {
             id: popups
             model: root.popupList
-            onDismissRequested: n => n.dismiss()
+            onDismissRequested: n => root.removePopup(n)
         }
     }
 
