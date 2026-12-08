@@ -125,7 +125,7 @@ Scope {
 
     PanelWindow {
         visible: root.shown
-        color: "#59000000"
+        color: "#87000000"
         anchors { top: true; bottom: true; left: true; right: true }
         exclusionMode: ExclusionMode.Ignore
         WlrLayershell.namespace: "lunaria-dim"

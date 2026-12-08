@@ -2,7 +2,7 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import Lunaria.Ui
 
-// Power options card: four action tiles, then (for destructive actions) a confirmation step.
+// Power options card (Figma 383:15) and its confirmation step (804:346).
 // Content only (previewable). `chosen` fires with the final action; `dismissed` on close/cancel.
 Rectangle {
     id: root
@@ -14,20 +14,25 @@ Rectangle {
     signal chosen(string action)
     signal dismissed()
 
+    // Icon box is 129x129 in every tile; iconW/iconH/iconX/iconY place the glyph inside it.
     readonly property var actions: [
-        { id: "shutdown", label: "Shut down", icon: "icons/power.svg", confirm: true,
+        { id: "shutdown", label: "Power Off", icon: Theme.icon("power-off"), tint: true, confirm: true,
+          iconW: 96, iconH: 98, iconX: 16, iconY: 17,
           title: "Prepare to power off?",
           text: "Your session will end, and all running applications will close. Please ensure all unsaved progress is secured.",
           button: "Shut Down" },
-        { id: "restart", label: "Restart", icon: "icons/restart.svg", confirm: true,
+        { id: "restart", label: "Restart", icon: Theme.icon("iconamoon-restart"), tint: true, confirm: true,
+          iconW: 122, iconH: 122, iconX: 4, iconY: 3,
           title: "Prepare to restart?",
           text: "Your session will end, and all running applications will close. Please ensure all unsaved progress is secured.",
           button: "Restart" },
-        { id: "logout", label: "Log out", icon: "icons/logout.svg", confirm: true,
-          title: "Log out?",
+        { id: "logout", label: "Switch users", icon: Qt.resolvedUrl("icons/users.svg"), tint: true, confirm: true,
+          iconW: 124, iconH: 124, iconX: 2, iconY: 6,
+          title: "Switch users?",
           text: "Your session will end, and all running applications will close. Please ensure all unsaved progress is secured.",
-          button: "Log Out" },
-        { id: "lock", label: "Lock screen", icon: "icons/lock.svg", confirm: false }
+          button: "Switch Users" },
+        { id: "lock", label: "Lock Screen", icon: Qt.resolvedUrl("icons/lock-screen.svg"), tint: false, confirm: false,
+          iconW: 112, iconH: 95, iconX: 8, iconY: 17 }
     ]
     readonly property var pending: {
         for (const a of actions) if (a.id === confirming) return a;
@@ -50,13 +55,13 @@ Rectangle {
     Keys.onReturnPressed: root._enter()
     Keys.onEnterPressed: root._enter()
 
-    implicitWidth: pending ? 380 : 756
-    implicitHeight: pending ? confirmCol.implicitHeight + 2 * Theme.space.xl : 252
-    radius: 24
-    // Dark translucent panel (as in Figma); the compositor blurs behind it.
-    color: "#D9111A24"
+    implicitWidth: pending ? 465 : 744
+    implicitHeight: pending ? 397 : 266
+    radius: pending ? 27 : 32
+    // Black glass; the compositor blurs what is behind it.
+    color: Theme.colors.glassDark
     border.width: 1
-    border.color: "#26FFFFFF"
+    border.color: Theme.colors.glassStroke
 
     // Tile row.
     Item {
@@ -64,26 +69,26 @@ Rectangle {
         visible: !root.pending
 
         Text {
-            anchors.horizontalCenter: parent.horizontalCenter
-            y: Theme.space.l
+            x: 287
+            y: 23
+            width: 172
+            horizontalAlignment: Text.AlignHCenter
             text: "Power Options"
-            color: "#FFFFFF"
+            color: Theme.colors.onDark
             font.family: Theme.font.family
-            font.pixelSize: Theme.font.sizeM
-            font.weight: Font.Medium
+            font.pixelSize: 25
+            font.weight: Theme.font.weightStrong
         }
         Rectangle {
-            id: closeBtn
-            anchors.top: parent.top
-            anchors.right: parent.right
-            anchors.margins: Theme.space.m
-            width: 28; height: 28; radius: 14
-            color: closeArea.containsMouse ? "#40FFFFFF" : "#26FFFFFF"
-            Image {
+            x: 683
+            y: 14
+            width: 49; height: 49; radius: 25
+            color: closeArea.pressed ? "#000000" : closeArea.containsMouse ? "#2A2A2A" : "#151515"
+            LIcon {
                 anchors.centerIn: parent
-                width: 14; height: 14
-                source: "icons/close.svg"
-                sourceSize: Qt.size(28, 28)
+                source: Qt.resolvedUrl("icons/cross.svg")
+                size: 24
+                color: Theme.colors.onDark
             }
             MouseArea {
                 id: closeArea
@@ -93,37 +98,54 @@ Rectangle {
             }
         }
         Row {
-            anchors.horizontalCenter: parent.horizontalCenter
-            anchors.bottom: parent.bottom
-            anchors.bottomMargin: Theme.space.xl
-            spacing: Theme.space.m
+            x: 38
+            y: 75
+            spacing: 12
             Repeater {
                 model: root.actions
-                delegate: Rectangle {
+                delegate: Item {
                     id: tile
                     required property var modelData
                     required property int index
                     readonly property bool selected: root.currentIndex === index
-                    width: 168; height: 168
-                    radius: Theme.radius.card
-                    color: area.containsMouse ? "#26FFFFFF" : "transparent"
-                    border.width: selected ? 2 : 0
-                    border.color: "#B3FFFFFF"
-                    Image {
-                        anchors.horizontalCenter: parent.horizontalCenter
-                        y: 28
-                        width: 80; height: 80
-                        source: tile.modelData.icon
-                        sourceSize: Qt.size(160, 160)
+                    width: 159; height: 159
+
+                    Rectangle {
+                        anchors.fill: parent
+                        radius: 12
+                        color: area.containsMouse && !tile.selected ? "#1AFFFFFF" : "transparent"
+                    }
+                    // Selection: 4.5px ring drawn outside the tile.
+                    Rectangle {
+                        anchors.fill: parent
+                        anchors.margins: -4
+                        radius: 16
+                        color: "transparent"
+                        border.width: 4
+                        border.color: "#78FFFFFF"
+                        visible: tile.selected
+                    }
+                    Item {
+                        x: 15; y: 5
+                        width: 129; height: 129
+                        LIcon {
+                            x: tile.modelData.iconX
+                            y: tile.modelData.iconY
+                            width: tile.modelData.iconW
+                            height: tile.modelData.iconH
+                            size: tile.modelData.iconW
+                            source: tile.modelData.icon
+                            color: tile.modelData.tint ? Theme.colors.onDark : "transparent"
+                        }
                     }
                     Text {
                         anchors.horizontalCenter: parent.horizontalCenter
-                        anchors.bottom: parent.bottom
-                        anchors.bottomMargin: Theme.space.l
+                        y: 134
                         text: tile.modelData.label
-                        color: "#FFFFFF"
+                        color: Theme.colors.onDark
                         font.family: Theme.font.family
-                        font.pixelSize: Theme.font.sizeS
+                        font.pixelSize: 15
+                        font.weight: Theme.font.weightRegular
                     }
                     MouseArea {
                         id: area
@@ -138,66 +160,77 @@ Rectangle {
     }
 
     // Confirmation step.
-    Column {
-        id: confirmCol
+    Item {
+        anchors.fill: parent
         visible: !!root.pending
-        anchors.left: parent.left
-        anchors.right: parent.right
-        anchors.top: parent.top
-        anchors.margins: Theme.space.xl
-        spacing: Theme.space.m
 
-        Image {
-            anchors.horizontalCenter: parent.horizontalCenter
-            width: 56; height: 56
-            source: "icons/warning.svg"
-            sourceSize: Qt.size(112, 112)
+        LIcon {
+            x: 182; y: 19
+            size: 100
+            source: Qt.resolvedUrl("icons/famicons-warning.svg")
         }
         Text {
-            width: parent.width
+            x: 17; y: 136
+            width: 431
             horizontalAlignment: Text.AlignHCenter
             text: root.pending ? root.pending.title : ""
-            color: "#FFFFFF"
+            color: Theme.colors.onDark
             font.family: Theme.font.family
-            font.pixelSize: Theme.font.sizeL
-            font.weight: Font.DemiBold
+            font.pixelSize: 22
+            font.weight: Theme.font.weightStrong
         }
         Text {
-            width: parent.width
+            x: 17; y: 181
+            width: 431
             horizontalAlignment: Text.AlignHCenter
             wrapMode: Text.Wrap
+            lineHeightMode: Text.FixedHeight
+            lineHeight: 24
             text: root.pending ? root.pending.text : ""
-            color: "#CCFFFFFF"
+            color: Theme.colors.onDark
             font.family: Theme.font.family
-            font.pixelSize: Theme.font.sizeS
+            font.pixelSize: 18
+            font.weight: Theme.font.weightMedium
         }
         Rectangle {
-            width: parent.width; height: 36
-            radius: Theme.radius.control
-            color: okArea.pressed ? Qt.darker(Theme.colors.accent, 1.15) : Theme.colors.accent
+            x: 17; y: 270
+            width: 431; height: 51
+            radius: 10
+            border.width: 1
+            border.color: Theme.colors.glassTileStroke
+            gradient: Gradient {
+                GradientStop { position: 0; color: okArea.pressed ? "#0090E0" : okArea.containsMouse ? "#20B8FF" : "#00AAFF" }
+                GradientStop { position: 1; color: okArea.pressed ? "#003A9F" : okArea.containsMouse ? "#0950D8" : "#0045C5" }
+            }
             Text {
                 anchors.centerIn: parent
                 text: root.pending ? root.pending.button : ""
-                color: Theme.colors.accentText
+                color: Theme.colors.onDark
                 font.family: Theme.font.family
-                font.pixelSize: Theme.font.sizeM
-                font.weight: Font.Medium
+                font.pixelSize: 18
+                font.weight: Theme.font.weightMedium
             }
-            MouseArea { id: okArea; anchors.fill: parent; onClicked: root.chosen(root.confirming) }
+            MouseArea {
+                id: okArea
+                anchors.fill: parent
+                hoverEnabled: true
+                onClicked: root.chosen(root.confirming)
+            }
         }
         Rectangle {
-            width: parent.width; height: 36
-            radius: Theme.radius.control
-            color: cancelArea.containsMouse ? "#26FFFFFF" : "transparent"
-            border.width: 1
-            border.color: "#80FFFFFF"
+            x: 17; y: 333
+            width: 431; height: 51
+            radius: 10
+            color: cancelArea.containsMouse ? "#1AFFFFFF" : "transparent"
+            border.width: 2
+            border.color: Theme.colors.onDarkMuted
             Text {
                 anchors.centerIn: parent
                 text: "Cancel"
-                color: "#FFFFFF"
+                color: Theme.colors.onDarkMuted
                 font.family: Theme.font.family
-                font.pixelSize: Theme.font.sizeM
-                font.weight: Font.Medium
+                font.pixelSize: 18
+                font.weight: Theme.font.weightMedium
             }
             MouseArea {
                 id: cancelArea
