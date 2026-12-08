@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Controls.Basic as C
 import Lunaria.Ui
 
 // Slider pill (Figma "Control center" 574:302): 421x53, radius 32, 32px icon, 315px slider, chevron.
@@ -32,15 +33,45 @@ Rectangle {
             onClicked: root.iconClicked()
         }
     }
-    LSlider {
+    // Plain gradient knob: the Figma render draws no #E8F1FF ring around it.
+    C.Slider {
         id: slider
         x: 61
         width: 315
+        height: 25
         anchors.verticalCenter: parent.verticalCenter
+        padding: 0
         enabled: root.available
         from: 0
         to: 1
         onMoved: root.moved(value)
+        background: Rectangle {
+            y: slider.height / 2 - height / 2
+            width: slider.width
+            height: Theme.size.sliderTrack
+            radius: 52
+            color: Theme.colors.glassTrack
+            Rectangle {
+                width: slider.handle.x + slider.handle.width
+                height: parent.height
+                radius: 52
+                gradient: Gradient {
+                    GradientStop { position: 0; color: Theme.colors.accentTop }
+                    GradientStop { position: 1; color: Theme.colors.accentBottom }
+                }
+            }
+        }
+        handle: Rectangle {
+            x: slider.visualPosition * (slider.width - width)
+            y: slider.height / 2 - height / 2
+            width: Theme.size.sliderKnob
+            height: Theme.size.sliderKnob
+            radius: width / 2
+            gradient: Gradient {
+                GradientStop { position: 0; color: Theme.colors.accentTop }
+                GradientStop { position: 1; color: Theme.colors.accentBottom }
+            }
+        }
     }
     LIcon {
         x: 391

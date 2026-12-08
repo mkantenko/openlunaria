@@ -18,8 +18,8 @@ Rectangle {
     implicitHeight: 66
     radius: Theme.radius.tile
     color: active ? "#000000" : mouse.containsMouse && mouse.enabled ? "#59FFFFFF" : Theme.colors.glassTile
-    border.width: active ? 0.6 : 1
-    border.color: active ? "#80FFFFFF" : Theme.colors.glassTileStroke
+    border.width: active ? 0 : 1
+    border.color: Theme.colors.glassTileStroke
     opacity: available || placeholder ? 1 : 0.5
     Behavior on color { ColorAnimation { duration: Theme.motion.fast } }
 
@@ -32,8 +32,6 @@ Rectangle {
             GradientStop { position: 0; color: Theme.colors.accentTop }
             GradientStop { position: 1; color: Theme.colors.accentBottom }
         }
-        border.width: 0.6
-        border.color: "#80FFFFFF"
     }
 
     LIcon {
@@ -49,7 +47,9 @@ Rectangle {
         x: 66
         width: chev.x - x - 4
         anchors.verticalCenter: parent.verticalCenter
-        spacing: 2
+        // With a subtitle the glyph ink of the 24px/12px lines sits tighter than the Figma frame.
+        anchors.verticalCenterOffset: root.subtitle !== "" ? 2 : 0
+        spacing: root.subtitle !== "" ? 0 : 2
         Text {
             width: parent.width
             text: root.title

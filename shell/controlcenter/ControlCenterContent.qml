@@ -35,7 +35,8 @@ Rectangle {
         x: 16
         y: 17
         columns: 2
-        spacing: 15
+        columnSpacing: 16
+        rowSpacing: 15
 
         CcTile {
             title: "Wi-Fi"
@@ -64,7 +65,7 @@ Rectangle {
         }
     }
     CcSlider {
-        x: 19
+        x: 20
         y: 182
         iconName: "lucide-sun-medium"
         available: root.brightnessAvailable
@@ -72,7 +73,7 @@ Rectangle {
         onMoved: v => root.brightnessMoved(v)
     }
     CcSlider {
-        x: 19
+        x: 20
         y: 253
         icon: root.muted ? Qt.resolvedUrl("icons/volume-mute.svg") : ""
         iconName: root.muted ? "" : "lucide-volume-2"
@@ -123,7 +124,7 @@ Rectangle {
         }
     }
     RoundButton {
-        x: 19
+        x: 20
         y: 342
         iconName: "fluent-screenshot-16-filled"
         iconSize: 29
