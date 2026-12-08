@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=Lunaria
+Comment=LunariaOS desktop
+Exec=/usr/local/bin/lunaria-session
+TryExec=/usr/local/bin/lunaria-session
+Type=Application
+DesktopNames=Lunaria
