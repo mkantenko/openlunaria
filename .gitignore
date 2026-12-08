@@ -1,0 +1,3 @@
+target/
+/apps/launcher/build/
+*.png.tmp
