@@ -43,6 +43,9 @@ install: build
 	cp -r ui shell assets $(SHARE)/
 	mkdir -p $(SHARE)/apps
 	for a in $(APP_NAMES); do cp -r apps/$$a $(SHARE)/apps/; done
+	mkdir -p $(HOME)/.local/share/fonts/lunaria
+	cp assets/fonts/*.ttf $(HOME)/.local/share/fonts/lunaria/
+	fc-cache -f $(HOME)/.local/share/fonts >/dev/null || true
 	mkdir -p $(APPS_DIR) $(dir $(QS_CONF))
 	for a in $(APP_NAMES); do install -m644 apps/$$a/lunaria-$$a.desktop $(APPS_DIR)/; done
 	ln -sfn $(SHARE)/shell $(QS_CONF)
