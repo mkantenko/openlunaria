@@ -7,7 +7,7 @@ Singleton {
     readonly property string assetsDir: {
         const e = Quickshell.env("LUNARIA_ASSETS_DIR");
         if (e) return e;
-        return Qt.resolvedUrl("../../assets").toString().replace("file://", "");
+        return Quickshell.shellDir + "/../assets";
     }
     readonly property string home: Quickshell.env("HOME")
     readonly property string configDir: (Quickshell.env("XDG_CONFIG_HOME") || (home + "/.config")) + "/lunaria"
