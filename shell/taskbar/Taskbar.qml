@@ -4,13 +4,15 @@ import Quickshell
 import Quickshell.Wayland
 import Quickshell.Services.Mpris
 import Quickshell.Networking
+import Lunaria.Ui
 import "../services"
 
 // Taskbar window wrapper (layer surfaces); visuals live in TaskbarContent.qml.
 Scope {
     id: root
 
-    readonly property int barHeight: 56
+    // 82px floating bar + 15px margin below it (Figma 248:283); the content draws the margins
+    readonly property int barHeight: Theme.size.taskbarHeight + Theme.size.taskbarMargin
 
     // ---- apps ----
     property var entries: []
@@ -125,7 +127,6 @@ Scope {
         for (const d of Networking.devices.values) if (d.connected) return true;
         return false;
     }
-    function symbolic(name) { return Quickshell.iconPath(name + "-symbolic", true); }
 
     // ---- taskbar bar ----
     PanelWindow {
@@ -149,16 +150,12 @@ Scope {
             charging: Battery.charging
             wifiConnected: root.wifiConnected
             timeText: Clock.format("HH:mm")
-            dateText: Clock.format("ddd d MMM")
+            dateText: Clock.format("ddd d")
             dnd: Notifs.dnd
             mediaVisible: root.player !== null
             mediaPlaying: root.player?.isPlaying ?? false
-            mediaTitle: root.player?.trackTitle ?? ""
-            wifiIcon: root.symbolic(root.wifiConnected ? "network-wireless-signal-good" : "network-wireless-offline")
-            volumeIcon: root.symbolic(muted || volume <= 0 ? "audio-volume-muted"
-                : volume < 0.34 ? "audio-volume-low" : volume < 0.67 ? "audio-volume-medium" : "audio-volume-high")
-            batteryIcon: root.symbolic(charging ? "battery-full-charging" : "battery-full")
-            mediaIcon: root.symbolic(root.player?.isPlaying ? "media-playback-pause" : "media-playback-start")
+            mediaTitle: root.player ? [root.player.trackTitle, root.player.trackArtist].filter(x => x).join(" - ") : ""
+            mediaArt: root.player?.trackArtUrl ?? ""
 
             onLauncherClicked: Compositor.launcherToggle()
             onEntryClicked: e => { preview.hide(); root.activateEntry(e); }
@@ -223,6 +220,7 @@ Scope {
             thumbnail: Component { ScreencopyView { live: true } }
             onHoverChanged: h => { preview.cardHovered = h; if (!h) hideTimer.restart(); }
             onWindowClicked: w => { w.source.minimized = false; w.source.activate(); preview.hide(); }
+            onWindowCloseClicked: w => w.source.close()
         }
     }
 
@@ -234,7 +232,7 @@ Scope {
             visible: player.shown && root.player !== null
             anchors { right: true; bottom: true }
             exclusionMode: ExclusionMode.Ignore
-            margins { bottom: root.barHeight + 8; right: 16 }
+            margins { bottom: root.barHeight + 25; right: 15 }
             implicitWidth: mini.implicitWidth
             implicitHeight: mini.implicitHeight
             color: "transparent"
@@ -250,15 +248,16 @@ Scope {
                 playing: root.player?.isPlaying ?? false
                 canPrev: root.player?.canGoPrevious ?? false
                 canNext: root.player?.canGoNext ?? false
-                prevIcon: root.symbolic("media-skip-backward")
-                nextIcon: root.symbolic("media-skip-forward")
-                playIcon: root.symbolic("media-playback-start")
-                pauseIcon: root.symbolic("media-playback-pause")
+                position: root.player?.position ?? 0
+                length: root.player?.length ?? 0
                 onPrev: root.player?.previous()
                 onNext: root.player?.next()
                 onToggle: root.player?.togglePlaying()
+                onSeek: f => { if (root.player && root.player.canSeek && root.player.length > 0) root.player.position = f * root.player.length }
                 HoverHandler { id: miniHover; onHoveredChanged: if (!hovered) miniHide.restart(); else miniHide.stop() }
             }
+            // MPRIS positions are polled, not pushed
+            Timer { interval: 1000; repeat: true; running: player.shown && (root.player?.isPlaying ?? false); onTriggered: root.player?.positionChanged() }
             Timer { id: miniHide; interval: 1500; onTriggered: player.shown = false }
         }
     }
