@@ -2,41 +2,41 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import Lunaria.Ui
 
+// Files sidebar (Figma 248:305): Recents, Favorites, Tags. Tag rows show a 16px dot.
 Item {
     id: root
     property string selected: "Documents"
     signal picked(string name)
+    signal addTag
 
-    component Heading: Text {
-        leftPadding: Theme.space.m
-        topPadding: Theme.space.m
-        bottomPadding: 2
-        font.family: Theme.font.family
-        font.pixelSize: Theme.font.sizeXs
-        color: Theme.colors.textMuted
-    }
+    readonly property string folderIcon: "material-symbols-folder-outline-rounded"
 
-    Column {
+    LSidebar {
         anchors.fill: parent
-        anchors.margins: Theme.space.s
-        spacing: 2
 
-        Repeater {
-            model: ["Recents"]
-            LSidebarItem { required property string modelData; text: modelData; selected: root.selected === modelData; onClicked: root.picked(modelData) }
+        LSidebarItem {
+            text: "Recents"
+            iconName: "folder-recents"
+            selected: root.selected === "Recents"
+            onClicked: root.picked("Recents")
         }
-        Heading { text: "Favorites" }
+        LSidebarItem { header: true; text: "Favorites" }
         Repeater {
             model: ["Applications", "Desktop", "Documents", "Folder 4"]
-            LSidebarItem { required property string modelData; text: modelData; selected: root.selected === modelData; onClicked: root.picked(modelData) }
+            LSidebarItem {
+                required property string modelData
+                text: modelData
+                iconName: root.folderIcon
+                selected: root.selected === modelData
+                onClicked: root.picked(modelData)
+            }
         }
-        Heading { text: "Tags" }
+        LSidebarItem { header: true; text: "Tags" }
         Repeater {
             model: [
-                { name: "Random", color: "#FF3B30" },
-                { name: "Designs", color: "#FF9500" },
-                { name: "Photos", color: "#FFCC00" },
-                { name: "Add", color: "#C7CDD3" }
+                { name: "Random", color: "#F32F23" },
+                { name: "Designs", color: "#F38800" },
+                { name: "Photos", color: "#F2BF00" }
             ]
             LSidebarItem {
                 required property var modelData
@@ -45,6 +45,11 @@ Item {
                 selected: root.selected === modelData.name
                 onClicked: root.picked(modelData.name)
             }
+        }
+        LSidebarItem {
+            text: "Add"
+            dotColor: "#BDBDBD"
+            onClicked: root.addTag()
         }
     }
 }

@@ -1,95 +1,165 @@
 pragma ComponentBehavior: Bound
 import QtQuick
+import QtQuick.Effects
 import Lunaria.Ui
 
+// Notes list (Figma 1173:3968): title + search, three pinned cards, then note rows.
+// The host frame pads the sidebar by 18px; Notes uses 13/17, so this fills the whole
+// panel and positions its own content (also lets the pinned row and list bleed to the edge).
 Item {
     id: root
     property int current: -1
     signal picked(int index)
+
     readonly property var pinned: [
-        { t: "Title", d: "Description or something similar", c: "#1B232B" },
-        { t: "Title", d: "Description or something similar", c: "#FF6A00" },
-        { t: "Title", d: "Description or something similar", c: "#2F6FE4" }
+        { t: "Title", d: "Description or a placeholder hehenuhu" },
+        { t: "Title", d: "Description or a placeholder hehenuhu" },
+        { t: "Title", d: "Description or a placeholder hehenuhu" }
     ]
     readonly property var notes: [
-        { t: "Title", d: "Description or something similar" },
-        { t: "Title", d: "This is a note without an email" },
-        { t: "Dev Note", d: "\"Dude, this concept is so unrealistic ..." },
+        { t: "Title", d: "Description or something similar", emoji: true },
+        { t: "Title", d: "This is a note without an emoji" },
+        { t: "Dev Note", d: "“dude this concept is so unrealistic ..." },
         { t: "Design Update", d: "Revised the color palette for better ..." },
         { t: "Bug Fix", d: "Resolved login issue on mobile devices" },
         { t: "User Feedback", d: "Users requested more customization" }
     ]
 
-    Row {
-        id: pins
-        x: Theme.space.s; y: 0
-        spacing: Theme.space.s
-        Repeater {
-            model: root.pinned
-            Rectangle {
-                required property var modelData
-                width: 82; height: 76
-                radius: Theme.radius.card
-                color: Theme.colors.surface
-                border.width: 1; border.color: Theme.colors.divider
-                Rectangle { x: 10; y: 10; width: 10; height: 10; radius: 2; color: parent.modelData.c }
-                Text {
-                    x: 10; y: 26; width: parent.width - 16
-                    text: parent.modelData.t; font.family: Theme.font.family; font.pixelSize: Theme.font.sizeXs; font.weight: Font.DemiBold; color: Theme.colors.text
-                }
-                Text {
-                    x: 10; y: 40; width: parent.width - 16; height: 30
-                    text: parent.modelData.d; wrapMode: Text.Wrap; elide: Text.ElideRight
-                    font.family: Theme.font.family; font.pixelSize: 9; color: Theme.colors.textMuted
-                }
-            }
-        }
-    }
-    ListView {
-        anchors.top: pins.bottom
-        anchors.topMargin: Theme.space.s
-        anchors.bottom: parent.bottom
-        anchors.left: parent.left
-        anchors.right: parent.right
-        anchors.leftMargin: Theme.space.s
-        anchors.rightMargin: Theme.space.s
-        spacing: 6
+    // the panel spans the whole sidebar, outside the host's 18px padding
+    Item {
+        id: panel
+        x: -Theme.space.sidebarPad
+        y: -Theme.space.sidebarPad
+        width: root.width + 2 * Theme.space.sidebarPad
+        height: root.height + 2 * Theme.space.sidebarPad
         clip: true
-        model: root.notes
-        delegate: Rectangle {
-            id: row
-            required property var modelData
-            required property int index
-            width: ListView.view.width
-            height: 52
-            radius: Theme.radius.card
-            color: root.current === index ? Theme.colors.accent : Theme.colors.surface
-            border.width: root.current === index ? 0 : 1
-            border.color: Theme.colors.divider
-            Column {
-                anchors.verticalCenter: parent.verticalCenter
-                x: Theme.space.m
-                width: parent.width - 2 * Theme.space.m
-                spacing: 2
-                Text {
-                    text: row.modelData.t; font.family: Theme.font.family; font.pixelSize: Theme.font.sizeS; font.weight: Font.DemiBold
-                    color: root.current === row.index ? Theme.colors.accentText : Theme.colors.text
-                }
-                Text {
-                    width: parent.width; elide: Text.ElideRight
-                    text: row.modelData.d; font.family: Theme.font.family; font.pixelSize: Theme.font.sizeXs
-                    color: root.current === row.index ? Theme.colors.accentText : Theme.colors.textMuted
+
+        component Card: Rectangle {
+            color: Theme.colors.surface
+            radius: 14
+            layer.enabled: true
+            layer.effect: MultiEffect {
+                shadowEnabled: true
+                shadowColor: "#14000000"
+                shadowBlur: 0.45
+                shadowOpacity: 1
+            }
+        }
+
+        Text {
+            x: 13; y: 17
+            text: "Notes"
+            font.family: Theme.font.family
+            font.pixelSize: Theme.font.sizeM
+            font.weight: Theme.font.weightStrong
+            color: Theme.colors.text
+        }
+        LIcon {
+            x: 267; y: 19
+            name: "iconamoon-search-bold"
+            size: 24
+            color: Theme.colors.text
+        }
+
+        Row {
+            id: pins
+            x: 13; y: 60
+            spacing: 7
+            Repeater {
+                model: root.pinned
+                Card {
+                    id: pin
+                    required property var modelData
+                    width: 108; height: 110
+                    LIcon {
+                        x: 12; y: 11
+                        name: "material-symbols-computer-rounded"
+                        size: 20
+                        color: Theme.colors.text
+                    }
+                    Column {
+                        x: 12; y: 37
+                        width: 85
+                        Text {
+                            text: pin.modelData.t
+                            font.family: Theme.font.family
+                            font.pixelSize: 14
+                            font.weight: Theme.font.weightBold
+                            color: "black"
+                        }
+                        Text {
+                            width: parent.width
+                            text: pin.modelData.d
+                            wrapMode: Text.Wrap
+                            font.family: Theme.font.family
+                            font.pixelSize: 12
+                            font.weight: Theme.font.weight
+                            color: "black"
+                        }
+                    }
                 }
             }
-            TapHandler { onTapped: root.picked(row.index) }
         }
-    }
-    LIconButton {
-        anchors.right: parent.right
-        anchors.bottom: parent.bottom
-        anchors.margins: Theme.space.m
-        width: 28; height: 28
-        background: Rectangle { radius: 14; color: Theme.colors.surface; border.width: 1; border.color: Theme.colors.divider }
-        contentItem: Text { text: "+"; horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter; color: Theme.colors.text; font.pixelSize: Theme.font.sizeL }
+
+        Column {
+            x: 13; y: 180
+            width: 278
+            spacing: 10
+            Repeater {
+                model: root.notes
+                Card {
+                    id: row
+                    required property var modelData
+                    required property int index
+                    width: 278; height: 59
+                    color: root.current === index ? Theme.colors.accent : Theme.colors.surface
+                    LIcon {
+                        visible: row.modelData.emoji === true
+                        x: 14; y: 20
+                        name: "material-symbols-computer-rounded"
+                        size: 21
+                        color: root.current === row.index ? Theme.colors.accentText : Theme.colors.text
+                    }
+                    Column {
+                        x: row.modelData.emoji === true ? 46 : 14
+                        y: 11
+                        width: parent.width - x - 14
+                        Text {
+                            text: row.modelData.t
+                            font.family: Theme.font.family
+                            font.pixelSize: 15
+                            font.weight: Theme.font.weightStrong
+                            color: root.current === row.index ? Theme.colors.accentText : "black"
+                        }
+                        Text {
+                            width: parent.width
+                            elide: Text.ElideRight
+                            text: row.modelData.d
+                            font.family: Theme.font.family
+                            font.pixelSize: 13
+                            font.weight: Theme.font.weight
+                            color: root.current === row.index ? Theme.colors.onDarkMuted : "#80000000"
+                        }
+                    }
+                    TapHandler { onTapped: root.picked(row.index) }
+                }
+            }
+        }
+
+        // new note
+        Rectangle {
+            x: 251; y: 517
+            width: 44; height: 44; radius: 22
+            color: Theme.colors.surface
+            layer.enabled: true
+            layer.effect: MultiEffect {
+                shadowEnabled: true
+                shadowColor: "#2E000000"
+                shadowBlur: 0.25
+                shadowOpacity: 1
+            }
+            LIcon { anchors.centerIn: parent; name: "material-symbols-add-rounded"; size: 34; color: Theme.colors.text }
+            TapHandler { onTapped: root.picked(-1) }
+        }
     }
 }

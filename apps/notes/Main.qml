@@ -5,8 +5,8 @@ import Lunaria.Ui
 
 ApplicationWindow {
     id: win
-    width: 780
-    height: 480
+    width: 898
+    height: 581
     visible: true
     title: "Notes"
     flags: Qt.Window | Qt.FramelessWindowHint
@@ -16,8 +16,7 @@ ApplicationWindow {
 
     AppWindowFrame {
         anchors.fill: parent
-        title: win.current < 0 ? "Notes" : "Note"
-        sidebarWidth: 290
+        sidebarWidth: 304
         sidebar: Component {
             Sidebar {
                 current: win.current
@@ -25,5 +24,8 @@ ApplicationWindow {
             }
         }
         content: Component { Content { noteIndex: win.current } }
+        titleBarLeading: [
+            LIcon { name: "pajamas-preferences"; size: 22; color: Theme.colors.text }
+        ]
     }
 }
