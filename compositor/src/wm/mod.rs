@@ -419,6 +419,7 @@ impl LunariaState {
                 }
             }
         }
+        self.refresh_output_management();
     }
 
     pub fn focused_toplevel(&self) -> Option<WindowId> {

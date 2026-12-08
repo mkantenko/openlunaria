@@ -1,5 +1,6 @@
-//! Output backends. C1 ships `winit` (nested); the DRM/KMS backend arrives with C2.
+//! Output backends: `winit` (nested in another session) and `udev` (native DRM/KMS).
 
+pub mod udev;
 pub mod winit;
 
 use std::{path::Path, time::Duration};
@@ -30,28 +31,32 @@ use smithay::{
     wayland::{dmabuf::DmabufState, presentation::Refresh},
 };
 
-use crate::state::LunariaState;
+use crate::{protocols::output_management::OutputChange, state::LunariaState};
 
 pub enum Backend {
-    Winit(winit::WinitData),
+    Winit(Box<winit::WinitData>),
+    Udev(Box<udev::UdevData>),
 }
 
 impl Backend {
     pub fn dmabuf_state(&mut self) -> &mut DmabufState {
         match self {
             Backend::Winit(w) => &mut w.dmabuf_state,
+            Backend::Udev(u) => &mut u.dmabuf_state,
         }
     }
 
     pub fn import_dmabuf(&mut self, dmabuf: &Dmabuf) -> bool {
         match self {
             Backend::Winit(w) => w.backend.renderer().import_dmabuf(dmabuf, None).is_ok(),
+            Backend::Udev(u) => u.renderer.import_dmabuf(dmabuf, None).is_ok(),
         }
     }
 
     pub fn renderer(&mut self) -> &mut GlesRenderer {
         match self {
             Backend::Winit(w) => w.backend.renderer(),
+            Backend::Udev(u) => &mut u.renderer,
         }
     }
 }
@@ -64,6 +69,7 @@ impl LunariaState {
     pub fn cursor_elements(
         &self,
         renderer: &mut GlesRenderer,
+        output_origin: smithay::utils::Point<f64, smithay::utils::Logical>,
     ) -> Vec<WaylandSurfaceRenderElement<GlesRenderer>> {
         use smithay::{
             backend::renderer::element::{Kind, surface::render_elements_from_surface_tree},
@@ -88,6 +94,7 @@ impl LunariaState {
             .get_pointer()
             .map(|p| p.current_location())
             .unwrap_or_default()
+            - output_origin
             - hotspot.to_f64();
         render_elements_from_surface_tree(
             renderer,
@@ -152,28 +159,83 @@ impl LunariaState {
             });
             layer.send_frame(output, time, Some(Duration::ZERO), surface_primary_scanout_output);
         }
+        drop(map);
         if presented {
-            let mut feedback = OutputPresentationFeedback::new(output);
-            for window in self.space.elements() {
-                window.take_presentation_feedback(
-                    &mut feedback,
-                    surface_primary_scanout_output,
-                    |surface, _| surface_presentation_feedback_flags_from_states(surface, None, states),
-                );
-            }
-            for layer in map.layers() {
-                layer.take_presentation_feedback(
-                    &mut feedback,
-                    surface_primary_scanout_output,
-                    |surface, _| surface_presentation_feedback_flags_from_states(surface, None, states),
-                );
-            }
+            let mut feedback = self.take_feedback(output, states);
             let refresh = output
                 .current_mode()
                 .map(|m| Refresh::fixed(Duration::from_secs_f64(1000.0 / m.refresh as f64)))
                 .unwrap_or(Refresh::Unknown);
             feedback.presented(now, refresh, 0, wp_presentation_feedback::Kind::Vsync);
         }
+    }
+
+    /// Collects the presentation-time feedback requested by surfaces on `output`.
+    pub fn take_feedback(&self, output: &Output, states: &RenderElementStates) -> OutputPresentationFeedback {
+        let mut feedback = OutputPresentationFeedback::new(output);
+        let map = layer_map_for_output(output);
+        for window in self.space.elements() {
+            window.take_presentation_feedback(
+                &mut feedback,
+                surface_primary_scanout_output,
+                |surface, _| surface_presentation_feedback_flags_from_states(surface, None, states),
+            );
+        }
+        for layer in map.layers() {
+            layer.take_presentation_feedback(
+                &mut feedback,
+                surface_primary_scanout_output,
+                |surface, _| surface_presentation_feedback_flags_from_states(surface, None, states),
+            );
+        }
+        feedback
+    }
+
+    /// Records user activity: resets the idle clock and wakes sleeping displays.
+    pub fn note_activity(&mut self) {
+        self.last_activity = std::time::Instant::now();
+        if self.dpms_is_off() {
+            self.set_dpms(true);
+        }
+    }
+}
+
+impl crate::protocols::output_management::OutputManagementHandler for LunariaState {
+    fn apply_output_config(&mut self, changes: Vec<OutputChange>, test_only: bool) -> bool {
+        let native = matches!(self.backend, Some(Backend::Udev(_)));
+        // Scale and transform are not implemented by the renderer yet, so only "unchanged" is valid.
+        for c in &changes {
+            let unsupported = !c.enabled
+                || c.scale.is_some_and(|s| (s - c.output.current_scale().fractional_scale()).abs() > 1e-3)
+                || c.transform.is_some_and(|t| t != c.output.current_transform())
+                || match c.mode {
+                    Some(Err(())) => true,
+                    Some(Ok(m)) => {
+                        !c.output.modes().contains(&m) || (!native && Some(m) != c.output.current_mode())
+                    }
+                    None => false,
+                };
+            if unsupported {
+                return false;
+            }
+        }
+        if test_only {
+            return true;
+        }
+        let mut ok = true;
+        for c in changes {
+            if let Some(Ok(mode)) = c.mode
+                && Some(mode) != c.output.current_mode()
+            {
+                ok &= self.native_set_mode(&c.output, mode);
+            }
+            if let Some(pos) = c.position {
+                c.output.change_current_state(None, None, None, Some(pos));
+                self.space.map_output(&c.output, pos);
+            }
+        }
+        self.output_changed();
+        ok
     }
 }
 

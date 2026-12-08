@@ -48,6 +48,7 @@ pub fn init(state: &mut LunariaState) -> anyhow::Result<()> {
     );
     output.create_global::<LunariaState>(&state.display_handle);
     output.change_current_state(Some(mode), Some(Transform::Flipped180), None, Some((0, 0).into()));
+    output.add_mode(mode);
     output.set_preferred(mode);
     state.space.map_output(&output, (0, 0));
 
@@ -68,12 +69,12 @@ pub fn init(state: &mut LunariaState) -> anyhow::Result<()> {
     };
 
     let damage_tracker = OutputDamageTracker::from_output(&output);
-    state.backend = Some(Backend::Winit(WinitData {
+    state.backend = Some(Backend::Winit(Box::new(WinitData {
         backend,
         damage_tracker,
         dmabuf_state,
         _dmabuf_global: dmabuf_global,
-    }));
+    })));
 
     state
         .loop_handle
@@ -81,6 +82,10 @@ pub fn init(state: &mut LunariaState) -> anyhow::Result<()> {
             WinitEvent::Resized { size, .. } => {
                 if let Some(output) = state.output().cloned() {
                     let mode = Mode { size, refresh: 60_000 };
+                    for old in output.modes() {
+                        output.delete_mode(old);
+                    }
+                    output.add_mode(mode);
                     output.change_current_state(Some(mode), None, None, None);
                     output.set_preferred(mode);
                     smithay::desktop::layer_map_for_output(&output).arrange();
@@ -111,7 +116,7 @@ fn redraw(state: &mut LunariaState) {
         }
     }
 
-    let elements = state.cursor_elements(data.backend.renderer());
+    let elements = state.cursor_elements(data.backend.renderer(), Default::default());
     let age = data.backend.buffer_age().unwrap_or(0);
     let rendered = data.backend.bind().map(|(renderer, mut fb)| {
         render_output::<_, WaylandSurfaceRenderElement<GlesRenderer>, _, _>(

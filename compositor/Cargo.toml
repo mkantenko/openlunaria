@@ -17,6 +17,8 @@ png = "0.17"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"
+xcursor = "0.3"
+zbus = "5"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
@@ -24,4 +26,11 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 git = "https://github.com/Smithay/smithay"
 rev = "0eee9828df7e036d9235caf445ff68b286b3fb6a"
 default-features = false
-features = ["backend_winit", "backend_drm", "wayland_frontend", "desktop", "renderer_gl"]
+features = [
+    "backend_winit", "backend_drm", "backend_gbm", "backend_egl", "backend_libinput", "backend_udev",
+    "backend_session_libseat", "wayland_frontend", "desktop", "renderer_gl",
+]
+
+[dependencies.smithay-drm-extras]
+git = "https://github.com/Smithay/smithay"
+rev = "0eee9828df7e036d9235caf445ff68b286b3fb6a"

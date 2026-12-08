@@ -29,6 +29,7 @@ use crate::{
 impl LunariaState {
     pub fn process_input_event<I: InputBackend>(&mut self, event: InputEvent<I>) {
         self.idle_notifier_state.notify_activity(&self.seat);
+        self.note_activity();
         match event {
             InputEvent::Keyboard { event } => self.on_keyboard::<I>(event),
             InputEvent::PointerMotion { event } => {
@@ -46,9 +47,12 @@ impl LunariaState {
             _ => {}
         }
         self.run_pending_actions();
+        if let Some(vt) = self.vt_switch.take() {
+            self.change_vt(vt);
+        }
     }
 
-    fn pointer_location(&self) -> Point<f64, Logical> {
+    pub(crate) fn pointer_location(&self) -> Point<f64, Logical> {
         self.seat
             .get_pointer()
             .map(|p| p.current_location())
@@ -98,6 +102,13 @@ impl LunariaState {
         let state = event.state();
         let code = event.key_code();
         keyboard.input::<(), _>(self, code, state, serial, event.time(), |st, mods, handle| {
+            // Ctrl+Alt+Fn arrives as XF86Switch_VT_n once xkb has modified the key.
+            let vt = (0x1008fe01..=0x1008fe0c).contains(&handle.modified_sym().raw());
+            if vt && state == KeyState::Pressed {
+                st.vt_switch = Some((handle.modified_sym().raw() - 0x1008fe01 + 1) as i32);
+                st.keys.swallowed.insert(code.raw());
+                return FilterResult::Intercept(());
+            }
             st.key_filter(mods, handle.raw_latin_sym_or_raw_current_sym(), state == KeyState::Pressed, code.raw())
         });
     }

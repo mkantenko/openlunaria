@@ -79,6 +79,7 @@ impl LunariaState {
         }
         self.config_mtime = std::fs::metadata(Config::path()).and_then(|m| m.modified()).ok();
         self.config = config;
+        self.apply_input_config();
         tracing::info!("configuration reloaded");
     }
 

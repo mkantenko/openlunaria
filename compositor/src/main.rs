@@ -6,6 +6,8 @@ mod config;
 mod handlers;
 mod input;
 mod ipc;
+mod logind;
+mod protocols;
 mod spawn;
 mod state;
 mod wm;
@@ -66,9 +68,8 @@ fn run(nested: bool) -> anyhow::Result<()> {
         )
         .init();
 
-    if !nested {
-        bail!("the native DRM/KMS backend is not built yet; run with --nested inside another Wayland session");
-    }
+    // Take the seat before anything else so a missing seat fails cleanly, without sockets left behind.
+    let native_session = if nested { None } else { Some(backend::udev::open_session()?) };
 
     config::Config::install_default_if_missing();
     let config = config::Config::load();
@@ -77,7 +78,10 @@ fn run(nested: bool) -> anyhow::Result<()> {
     let display: Display<LunariaState> = Display::new()?;
     let mut state = LunariaState::new(event_loop.handle(), event_loop.get_signal(), display, config, nested)?;
 
-    backend::winit::init(&mut state)?;
+    match native_session {
+        None => backend::winit::init(&mut state)?,
+        Some((session, notifier)) => backend::udev::init(&mut state, session, notifier)?,
+    }
 
     let socket_path = ipc::socket_path(&state.socket_name);
     ipc::start(&event_loop.handle(), &socket_path)?;

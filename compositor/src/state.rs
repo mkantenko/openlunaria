@@ -51,6 +51,7 @@ use crate::{
     config::Config,
     input::{keybinds::BindTable, layout::PerAppLayouts},
     ipc::Ipc,
+    protocols::output_management::OutputManagementState,
     spawn::Procs,
     wm::Wm,
 };
@@ -130,6 +131,13 @@ pub struct LunariaState {
     pub cursor_status: CursorImageStatus,
     pub idle_inhibitors: HashSet<WlSurface>,
     pub pending_actions: Vec<crate::input::keybinds::Action>,
+    /// Last user input; drives DPMS on the native backend.
+    pub last_activity: std::time::Instant,
+    /// Set by the ext-session-lock handler while a lock client holds the lock.
+    pub session_locked: bool,
+    /// A Ctrl+Alt+Fn press asked for this VT; carried out after the key event is handled.
+    pub vt_switch: Option<i32>,
+    pub output_management: OutputManagementState,
 
     pub compositor_state: CompositorState,
     pub xdg_shell_state: XdgShellState,
@@ -213,6 +221,7 @@ impl LunariaState {
         seat.add_keyboard(xkb, 200, 25)
             .map_err(|e| anyhow::anyhow!("keyboard init failed: {e:?}"))?;
 
+        let output_management = OutputManagementState::new(&dh);
         let socket_name = Self::init_wayland_listener(display, &loop_handle)?;
         let binds = BindTable::from_config(&config.bind);
         let layouts = Layouts::from_config(&config);
@@ -238,6 +247,10 @@ impl LunariaState {
             cursor_status: CursorImageStatus::default_named(),
             idle_inhibitors: HashSet::new(),
             pending_actions: Vec::new(),
+            last_activity: std::time::Instant::now(),
+            session_locked: false,
+            vt_switch: None,
+            output_management,
             compositor_state,
             xdg_shell_state,
             xdg_decoration_state,
@@ -295,6 +308,13 @@ impl LunariaState {
             })
             .map_err(|e| anyhow::anyhow!("display source: {e}"))?;
         Ok(name)
+    }
+
+    /// Re-announces outputs to `wlr-output-management` clients.
+    pub fn refresh_output_management(&mut self) {
+        let outputs: Vec<Output> = self.space.outputs().cloned().collect();
+        let dh = self.display_handle.clone();
+        self.output_management.refresh(&dh, &outputs);
     }
 
     pub fn output(&self) -> Option<&Output> {
