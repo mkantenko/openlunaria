@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Calculator
+Comment=Lunaria calculator
+Exec=lunaria-app calculator
+Icon=calculator
+Categories=Utility;Calculator;
+StartupWMClass=lunaria-calculator

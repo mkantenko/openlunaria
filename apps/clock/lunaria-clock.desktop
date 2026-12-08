@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Clock
+Comment=Lunaria clock
+Exec=lunaria-app clock
+Icon=clock
+Categories=Utility;Clock;
+StartupWMClass=lunaria-clock
