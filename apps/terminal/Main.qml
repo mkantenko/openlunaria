@@ -4,8 +4,8 @@ import Lunaria.Ui
 
 ApplicationWindow {
     id: win
-    width: 640
-    height: 380
+    width: 791
+    height: 477
     visible: true
     title: "Console"
     flags: Qt.Window | Qt.FramelessWindowHint
@@ -15,7 +15,6 @@ ApplicationWindow {
         anchors.fill: parent
         title: win.title
         sidebar: null
-        bodyColor: "#D9F5F8FB"
         content: Component { Content {} }
     }
 }

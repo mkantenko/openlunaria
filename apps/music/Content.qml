@@ -1,131 +1,147 @@
-pragma ComponentBehavior: Bound
 import QtQuick
+import QtQuick.Effects
 import Lunaria.Ui
 
-// Album grid with a now-playing bar. Static sample data.
+// Now-playing card (Figma 253:44): album art, artist / title / source, progress, transport.
 Item {
     id: root
-    property int current: 1
-    property bool playing: true
-    readonly property var albums: [
-        { title: "Night Drive", artist: "Neon Harbor", a: "#2B3A67", b: "#7B8CDE" },
-        { title: "Soft Orbit", artist: "Luna Reyes", a: "#FF6FB5", b: "#FFC1DD" },
-        { title: "Glass Rivers", artist: "Alder & Moss", a: "#1F6E9C", b: "#BFE3F5" },
-        { title: "Paper Moons", artist: "Hollow Pines", a: "#F4B860", b: "#F7E3B5" },
-        { title: "Static Bloom", artist: "Vela", a: "#3F8A3A", b: "#B7D98A" },
-        { title: "Low Tide", artist: "Marlow", a: "#20242B", b: "#5B6573" }
-    ]
+    property string title: "Music"
+    property bool playing: false
+    property real progress: 168 / 533
 
-    component Ctl: Text {
-        id: ctl
-        signal tapped()
+    // window title, centred between the leading pill and the controls (Figma x=220 in the title bar)
+    Text {
+        x: Theme.space.framePad + 220
+        y: -(Theme.space.framePad + Theme.size.titleBar / 2) - height / 2
+        text: root.title
+        font.family: Theme.font.family
         font.pixelSize: Theme.font.sizeL
-        color: tap.pressed ? Theme.colors.textMuted : Theme.colors.text
-        TapHandler { id: tap; onTapped: ctl.tapped() }
+        font.weight: Theme.font.weightStrong
+        color: Theme.colors.text
     }
 
-    GridView {
-        id: grid
-        anchors.fill: parent
-        anchors.margins: Theme.space.m
-        anchors.bottomMargin: bar.height + Theme.space.m
-        cellWidth: Math.floor(width / 3)
-        cellHeight: 190
-        clip: true
-        model: root.albums
-        delegate: Item {
-            id: cell
-            required property var modelData
-            required property int index
-            width: grid.cellWidth
-            height: grid.cellHeight
-            Rectangle {
-                anchors.fill: parent
-                anchors.margins: 2
-                radius: Theme.radius.control
-                color: root.current === cell.index ? Theme.colors.surfaceAlt : hover.hovered ? "#F2F7FB" : "transparent"
-            }
-            Column {
-                anchors.horizontalCenter: parent.horizontalCenter
-                anchors.top: parent.top
-                anchors.topMargin: 10
-                spacing: 4
-                width: parent.width - 20
-                Rectangle {
-                    width: parent.width
-                    height: 110
-                    radius: Theme.radius.control
-                    gradient: Gradient {
-                        orientation: Gradient.Horizontal
-                        GradientStop { position: 0; color: cell.modelData.a }
-                        GradientStop { position: 1; color: cell.modelData.b }
-                    }
-                }
-                Text {
-                    width: parent.width
-                    text: cell.modelData.title
-                    elide: Text.ElideRight
-                    font.family: Theme.font.family
-                    font.pixelSize: Theme.font.sizeS
-                    font.weight: Font.Medium
-                    color: Theme.colors.text
-                }
-                Text {
-                    width: parent.width
-                    text: cell.modelData.artist
-                    elide: Text.ElideRight
-                    font.family: Theme.font.family
-                    font.pixelSize: Theme.font.sizeXs
-                    color: Theme.colors.textMuted
-                }
-            }
-            HoverHandler { id: hover }
-            TapHandler { onTapped: root.current = cell.index }
+    Image {
+        id: art
+        x: 14; y: 14
+        width: 136; height: 136
+        source: "assets/album-art.jpg"
+        sourceSize: Qt.size(272, 272)
+        fillMode: Image.PreserveAspectCrop
+        smooth: true
+        visible: false
+    }
+    Rectangle {
+        id: artMask
+        x: 14; y: 14
+        width: 136; height: 136
+        radius: Theme.radius.card
+        layer.enabled: true
+        visible: false
+    }
+    MultiEffect {
+        x: 14; y: 14
+        width: 136; height: 136
+        source: art
+        maskEnabled: true
+        maskSource: artMask
+    }
+
+    component Meta: Text {
+        font.family: Theme.font.family
+        font.pixelSize: 20
+        font.weight: Theme.font.weightMedium
+        color: "#000000"
+        opacity: 0.7
+    }
+
+    Column {
+        x: 172; y: 32
+        spacing: 5
+        Meta { text: "Taco Hemingway" }
+        Text {
+            text: "OSTATNI?"
+            font.family: Theme.font.family
+            font.pixelSize: 32
+            font.weight: Font.ExtraBold
+            color: "#373131"
         }
+        Row {
+            spacing: 5
+            topPadding: -4
+            opacity: 0.7
+            LIcon { name: "material-symbols-folder-outline-rounded"; size: 22; color: "#000000" }
+            Meta { text: "View file source"; opacity: 1 }
+        }
+    }
+
+    Text {
+        x: 14; y: 171
+        text: "0:32"
+        font.family: Theme.font.family; font.pixelSize: 16; font.weight: Theme.font.weightMedium
+        color: "#000000"; opacity: 0.7
+    }
+    Text {
+        anchors.right: track.right
+        y: 171
+        text: "3:21"
+        font.family: Theme.font.family; font.pixelSize: 16; font.weight: Theme.font.weightMedium
+        color: "#000000"; opacity: 0.7
     }
 
     Rectangle {
-        id: bar
-        anchors.left: parent.left
-        anchors.right: parent.right
-        anchors.bottom: parent.bottom
-        height: 72
-        color: Theme.colors.windowBg
-        Rectangle { width: parent.width; height: 1; color: Theme.colors.divider }
-
-        readonly property var track: root.albums[root.current]
-
+        id: track
+        x: 14; y: 203
+        width: 533; height: 9
+        radius: 52
+        color: "#6B000000"
         Rectangle {
-            id: art
-            x: Theme.space.m
-            anchors.verticalCenter: parent.verticalCenter
-            width: 48; height: 48
-            radius: Theme.radius.small
+            id: fill
+            y: -3
+            width: Math.max(25, root.progress * parent.width)
+            height: 15
+            radius: 52
             gradient: Gradient {
-                GradientStop { position: 0; color: bar.track.a }
-                GradientStop { position: 1; color: bar.track.b }
+                GradientStop { position: 0; color: Theme.colors.accentTop }
+                GradientStop { position: 1; color: Theme.colors.accentBottom }
             }
         }
-        Column {
-            anchors.left: art.right
-            anchors.leftMargin: Theme.space.m
-            anchors.verticalCenter: parent.verticalCenter
-            Text { text: bar.track.title; font.family: Theme.font.family; font.pixelSize: Theme.font.sizeS; font.weight: Font.Medium; color: Theme.colors.text }
-            Text { text: bar.track.artist; font.family: Theme.font.family; font.pixelSize: Theme.font.sizeXs; color: Theme.colors.textMuted }
+        Rectangle {
+            x: fill.width - width
+            y: -8
+            width: 25; height: 25
+            radius: 13
+            gradient: Gradient {
+                GradientStop { position: 0; color: Theme.colors.accentTop }
+                GradientStop { position: 1; color: Theme.colors.accentBottom }
+            }
         }
-        Row {
-            anchors.centerIn: parent
-            spacing: Theme.space.s
-            Ctl { text: "⏮"; onTapped: root.current = (root.current + root.albums.length - 1) % root.albums.length }
-            Ctl { text: root.playing ? "⏸" : "▶"; onTapped: root.playing = !root.playing }
-            Ctl { text: "⏭"; onTapped: root.current = (root.current + 1) % root.albums.length }
+        MouseArea {
+            anchors.fill: parent
+            anchors.topMargin: -10
+            anchors.bottomMargin: -10
+            onPressed: m => root.progress = Math.max(0, Math.min(1, m.x / width))
+            onPositionChanged: m => root.progress = Math.max(0, Math.min(1, m.x / width))
         }
-        LSlider {
-            anchors.right: parent.right
-            anchors.rightMargin: Theme.space.m
-            anchors.verticalCenter: parent.verticalCenter
-            width: 110
-            value: 0.4
+    }
+
+    Row {
+        x: 14 + 266.5 - width / 2   // centred under the track
+        y: 239
+        spacing: 30
+        LIcon {
+            name: "solar-skip-next-bold"; size: 30; color: "#30353B"
+            transform: Scale { origin.x: 15; xScale: -1 }
         }
+        Item {
+            width: 30; height: 30
+            LIcon {
+                anchors.centerIn: parent
+                name: root.playing ? "material-symbols-pause-rounded" : "solar-play-bold"
+                size: root.playing ? 30 : 26
+                color: "#FE9393"
+            }
+            TapHandler { onTapped: root.playing = !root.playing }
+        }
+        LIcon { name: "solar-skip-next-bold"; size: 30; color: "#30353B" }
     }
 }

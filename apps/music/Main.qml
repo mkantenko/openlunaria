@@ -5,25 +5,21 @@ import Lunaria.Ui
 
 ApplicationWindow {
     id: win
-    width: 820
-    height: 540
+    width: 573
+    height: 366
     visible: true
     title: "Music"
     flags: Qt.Window | Qt.FramelessWindowHint
     color: "transparent"
 
-    property string place: "Albums"
-
     AppWindowFrame {
         anchors.fill: parent
-        title: win.place
-        sidebarWidth: 190
-        sidebar: Component {
-            Sidebar {
-                selected: win.place
-                onPicked: name => win.place = name
-            }
-        }
-        content: Component { Content {} }
+        title: ""   // the Figma title sits between the pills, drawn by Content
+        sidebar: null
+        titleBarLeading: [
+            LIcon { name: "fa7-solid-file-import"; size: Theme.size.iconSm; color: Theme.colors.text },
+            LIcon { name: "carbon-shrink-screen-filled"; size: Theme.size.iconSm; color: Theme.colors.text }
+        ]
+        content: Component { Content { title: win.title } }
     }
 }
