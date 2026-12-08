@@ -52,8 +52,7 @@ Scope {
         id: card
         visible: root.open
         color: "transparent"
-        anchors.top: true
-        margins.top: Math.round((screen ? screen.height : 1080) * 0.22)
+        // unanchored: the compositor centres the card on screen, as in the design
         implicitWidth: content.implicitWidth
         implicitHeight: content.implicitHeight
         exclusionMode: ExclusionMode.Ignore
