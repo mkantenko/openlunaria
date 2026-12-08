@@ -1,0 +1,152 @@
+# LunariaOS compositor configuration.
+# Installed to ~/.config/lunaria/compositor.toml on first run if missing.
+
+[input.keyboard]
+layout = "us,ua"
+options = "compose:rctrl"
+
+[input.touchpad]
+natural_scroll = true
+tap = true
+click_method = "clickfinger" # clickfinger | button_areas
+
+[animations]
+enabled = true
+speed = 1.0
+
+[blur]
+enabled = true
+passes = 3
+
+[border]
+enabled = false
+width = 2
+
+# Window decoration values mirror ui/Lunaria/Ui/Theme.qml (docs/design-tokens.md).
+# ESTIMATED: Figma layer reads were blocked by the MCP rate limit.
+[decoration]
+radius = 16 # Theme.radius.window
+shadow_radius = 32 # Theme.shadow.radius
+shadow_offset_y = 8 # Theme.shadow.offsetY
+shadow_color = "#40000000" # Theme.shadow.color
+
+[idle]
+dpms_timeout = 600 # seconds of inactivity before the screen is switched off; 0 disables
+
+[[layer_rule]]
+namespace = "lunaria-taskbar"
+radius = 16
+blur = true
+shadow = true
+
+[[layer_rule]]
+namespace = "lunaria-popup"
+radius = 16
+blur = true
+shadow = true
+
+[[layer_rule]]
+namespace = "lunaria-switcher"
+radius = 16
+blur = true
+shadow = true
+
+[[window_rule]]
+app_id = "lunaria-terminal"
+blur = true
+
+# Bind values: "shell:<action>", "spawn:<shell command>" or a builtin.
+[[bind]]
+keys = "Super"
+action = "shell:launcher.toggle"
+
+[[bind]]
+keys = "Alt+Tab"
+action = "shell:switcher.next"
+
+[[bind]]
+keys = "Alt+Shift+Tab"
+action = "shell:switcher.prev"
+
+[[bind]]
+keys = "Super+L"
+action = "shell:lock"
+
+[[bind]]
+keys = "Super+Up"
+action = "maximize"
+
+[[bind]]
+keys = "Super+Down"
+action = "minimize"
+
+[[bind]]
+keys = "Alt+F4"
+action = "close"
+
+[[bind]]
+keys = "Super+N"
+action = "shell:notifications.toggle"
+
+[[bind]]
+keys = "Super+A"
+action = "shell:controlcenter.toggle"
+
+[[bind]]
+keys = "Ctrl+Alt+Delete"
+action = "shell:power.show"
+
+[[bind]]
+keys = "Super+Return"
+action = "spawn:konsole"
+
+[[bind]]
+keys = "Super+Shift+E"
+action = "quit"
+
+[[bind]]
+keys = "Super+space"
+action = "layout_next"
+
+[[bind]]
+keys = "Super+Alt+L"
+action = "layout_last"
+
+[[bind]]
+keys = "XF86AudioRaiseVolume"
+action = "volume_up"
+
+[[bind]]
+keys = "XF86AudioLowerVolume"
+action = "volume_down"
+
+[[bind]]
+keys = "XF86AudioMute"
+action = "volume_mute"
+
+[[bind]]
+keys = "XF86MonBrightnessUp"
+action = "brightness_up"
+
+[[bind]]
+keys = "XF86MonBrightnessDown"
+action = "brightness_down"
+
+[[bind]]
+keys = "XF86AudioPlay"
+action = "media_play_pause"
+
+[[bind]]
+keys = "XF86AudioNext"
+action = "media_next"
+
+[[bind]]
+keys = "XF86AudioPrev"
+action = "media_prev"
+
+# Autostart (only in the real session, never with --nested).
+[[spawn]]
+command = "/usr/libexec/kf6/polkit-kde-authentication-agent-1"
+
+[[spawn]]
+command = "/usr/libexec/xdg-desktop-portal-gtk"

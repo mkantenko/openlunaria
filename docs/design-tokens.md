@@ -55,12 +55,23 @@ App icons, PNG 1024x1024 (2x of the 512 frames), transparent, from section
   `553:1398`, battery `553:1370`, bluetooth `553:2042`, power, etc.).
 - Wallpapers (section `395:580`; the light default is probably in "Text"
   `395:727`, e.g. `codename_nxt_text_generic` `395:581`).
-- `config/compositor.toml` does not exist yet (owned by C1); radii and
-  decoration values were not written.
+- Figma access was re-tried in the fix pass and is still blocked by the same
+  Starter-plan limit, so none of the assets above, nor the layer-level values,
+  could be fetched. No Figma token is available for the REST API.
 - Layer-level token verification (fonts, radii, shadows).
+
+## compositor.toml
+
+`config/compositor.toml` `[[layer_rule]]` radii stay 16 (= `radius.window`) and
+a `[decoration]` section (`radius 16`, `shadow_radius 32`, `shadow_offset_y 8`,
+`shadow_color #40000000`) mirrors `Theme.radius.window` and `Theme.shadow`. All
+are *estimated* like the Theme values; change both together once Figma is readable.
 
 ## Verification
 
+Re-run in the fix pass: `qmllint -I ui ui/Lunaria/Ui/Theme.qml` is clean
+(`/usr/lib64/qt6/bin/qmllint`, not on PATH), and `qml -I ui` prints
+`#007fff 16 true` for accent, radius.window and the easing check.
 `Theme` singleton instantiated from QML with `qml -I ui` (offscreen): the
 `Lunaria.Ui` import resolves, `Theme.colors.accent`, `Theme.radius.window` and
 `Theme.motion.easing === Easing.OutCubic` read back as expected.
