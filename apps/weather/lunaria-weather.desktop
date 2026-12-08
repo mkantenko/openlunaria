@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Weather
+Comment=Weather forecast
+Exec=lunaria-app weather
+Icon=weather-few-clouds
+Categories=Utility;
+StartupWMClass=lunaria-weather
