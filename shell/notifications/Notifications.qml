@@ -66,7 +66,7 @@ Scope {
         id: popupWin
         visible: root.popupCount > 0 && !root.centerOpen
         anchors { right: true; bottom: true }
-        margins { right: 8; bottom: 8 }
+        margins { right: 15; bottom: 13 }
         implicitWidth: popups.width
         implicitHeight: Math.max(1, popups.height)
         color: "transparent"
@@ -87,7 +87,7 @@ Scope {
         id: centerWin
         visible: root.centerOpen
         anchors { right: true; bottom: true }
-        margins { right: 8; bottom: 8 }
+        margins { right: 15; bottom: 13 }
         implicitWidth: center.implicitWidth
         implicitHeight: center.implicitHeight
         color: "transparent"

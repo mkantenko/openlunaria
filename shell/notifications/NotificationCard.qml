@@ -3,13 +3,14 @@ import QtQuick
 import QtQuick.Layouts
 import Lunaria.Ui
 
-// One notification row/card. `n` is a Quickshell Notification (or any object
-// with appName, appIcon, image, summary, body, actions[{text, invoke()}], and
-// optionally `time`).
+// One notification card (Figma 270:737 "Frame 2106667232": 479 wide, radius 22,
+// black@0.70 with a white@0.30 stroke, 16px padding, 39px icon, 19px gap).
+// `n` is a Quickshell Notification (or any object with appName, appIcon, image,
+// summary, body, actions[{text, invoke()}], and optionally `time`).
 Rectangle {
     id: root
     property var n
-    // popup cards use a stronger fill because they float over the wallpaper
+    // kept for callers; popup and centre cards share the same look
     property bool floating: false
     property date stamp: (n && n.time) ? n.time : new Date()
     signal dismissed()
@@ -22,74 +23,75 @@ Rectangle {
         return "image://icon/" + name;
     }
     readonly property string shownImage: n ? iconSource(n.image || n.appIcon) : ""
+    readonly property url fallbackIcon: Qt.resolvedUrl("app-icon-default.png")
 
-    implicitHeight: col.implicitHeight + Theme.space.m * 2
-    radius: Theme.radius.card
-    color: floating ? "#E02D3E4D" : "#26FFFFFF"
+    implicitWidth: 479
+    implicitHeight: col.implicitHeight + 32
+    radius: 22
+    color: "#B3000000"
+    border.width: 1
+    border.color: Theme.colors.glassTile
 
     ColumnLayout {
         id: col
-        anchors.fill: parent
-        anchors.margins: Theme.space.m
-        spacing: Theme.space.s
+        anchors { left: parent.left; right: parent.right; top: parent.top; margins: 16 }
+        spacing: 8
 
         RowLayout {
             Layout.fillWidth: true
-            spacing: Theme.space.m
+            spacing: 19
 
-            Item {
+            Image {
+                id: img
                 Layout.alignment: Qt.AlignTop
-                Layout.preferredWidth: 28
-                Layout.preferredHeight: 28
-                Rectangle {
-                    anchors.fill: parent
-                    radius: width / 2
-                    color: "#33FFFFFF"
-                    visible: img.status !== Image.Ready
-                    Text {
-                        anchors.centerIn: parent
-                        text: root.n && root.n.appName ? root.n.appName.charAt(0).toUpperCase() : ""
-                        color: Theme.colors.taskbarText
-                        font.family: Theme.font.family
-                        font.pixelSize: Theme.font.sizeS
-                        font.bold: true
-                    }
-                }
-                Image {
-                    id: img
-                    anchors.fill: parent
-                    source: root.shownImage
-                    sourceSize: Qt.size(56, 56)
-                    fillMode: Image.PreserveAspectCrop
-                    smooth: true
-                }
+                Layout.preferredWidth: 39
+                Layout.preferredHeight: 39
+                source: root.shownImage !== "" ? root.shownImage : root.fallbackIcon
+                sourceSize: Qt.size(78, 78)
+                fillMode: Image.PreserveAspectFit
+                smooth: true
+                mipmap: true
+                onStatusChanged: if (status === Image.Error && source !== root.fallbackIcon) source = root.fallbackIcon
             }
 
             ColumnLayout {
                 Layout.fillWidth: true
-                spacing: 2
+                Layout.alignment: Qt.AlignTop
+                spacing: 6
+
                 RowLayout {
                     Layout.fillWidth: true
+                    Layout.topMargin: 2
+                    Layout.preferredHeight: 24
+                    spacing: 0
                     Text {
                         Layout.fillWidth: true
                         text: root.n ? root.n.summary : ""
                         elide: Text.ElideRight
-                        color: Theme.colors.taskbarText
+                        color: Theme.colors.onDark
                         font.family: Theme.font.family
-                        font.pixelSize: Theme.font.sizeM
-                        font.weight: Font.Medium
+                        font.pixelSize: 18
+                        font.weight: Theme.font.weightMedium
                     }
                     Text {
+                        Layout.rightMargin: root.floating ? 0 : 16
                         text: Qt.formatTime(root.stamp, "hh:mm")
-                        color: "#99FFFFFF"
+                        color: "#8CD3E3F2"
                         font.family: Theme.font.family
-                        font.pixelSize: Theme.font.sizeS
+                        font.pixelSize: 18
+                        font.weight: Theme.font.weightMedium
                     }
-                    Text {
-                        id: closeX
-                        text: "×"
-                        color: closeArea.containsMouse ? Theme.colors.taskbarText : "#99FFFFFF"
-                        font.pixelSize: Theme.font.sizeL
+                    Item {
+                        visible: !root.floating
+                        Layout.preferredWidth: 23
+                        Layout.preferredHeight: 24
+                        LIcon {
+                            anchors.centerIn: parent
+                            name: "lucide-x"
+                            size: 23
+                            color: Theme.colors.onDark
+                            opacity: closeArea.containsMouse ? 1 : 0.72
+                        }
                         MouseArea {
                             id: closeArea
                             anchors.fill: parent
@@ -108,36 +110,39 @@ Rectangle {
                     wrapMode: Text.Wrap
                     maximumLineCount: 4
                     elide: Text.ElideRight
-                    color: "#CCFFFFFF"
+                    color: Theme.colors.onDark
                     font.family: Theme.font.family
-                    font.pixelSize: Theme.font.sizeS
+                    font.pixelSize: 18
+                    font.weight: Theme.font.weightRegular
                 }
             }
         }
 
         RowLayout {
             Layout.fillWidth: true
-            Layout.leftMargin: 28 + Theme.space.m
+            Layout.leftMargin: 39 + 19
             visible: actionRep.count > 0
-            spacing: Theme.space.s
+            spacing: 8
             Repeater {
                 id: actionRep
                 model: root.n && root.n.actions ? root.n.actions : []
                 delegate: Rectangle {
                     required property var modelData
-                    implicitWidth: lbl.implicitWidth + Theme.space.l * 2
-                    implicitHeight: 26
-                    radius: Theme.radius.pill
-                    color: ma.containsMouse ? "#33FFFFFF" : "transparent"
+                    implicitWidth: lbl.implicitWidth + 26
+                    implicitHeight: 32
+                    radius: 23
+                    color: ma.containsMouse ? "#8F000000" : "#8F000000"
                     border.width: 1
-                    border.color: "#4DFFFFFF"
+                    border.color: Theme.colors.glassTileStroke
+                    opacity: ma.containsMouse ? 0.85 : 1
                     Text {
                         id: lbl
                         anchors.centerIn: parent
                         text: parent.modelData.text
-                        color: Theme.colors.taskbarText
+                        color: Theme.colors.onDark
                         font.family: Theme.font.family
-                        font.pixelSize: Theme.font.sizeS
+                        font.pixelSize: 18
+                        font.weight: Theme.font.weightMedium
                     }
                     MouseArea {
                         id: ma

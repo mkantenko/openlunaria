@@ -3,7 +3,8 @@ import QtQuick
 import QtQuick.Layouts
 import Lunaria.Ui
 
-// Notification centre panel (Figma "Notification": list with footer, empty state).
+// Notification centre panel (Figma 270:737 with items, 1170:2193 empty):
+// 511x542, black@0.70, radius 32, white@0.30 stroke, 16/14 padding, 13 gap.
 Rectangle {
     id: root
     property var model: []
@@ -12,38 +13,42 @@ Rectangle {
     signal clearAll()
     signal openSettings()
 
-    implicitWidth: 400
-    implicitHeight: count === 0 ? 300 : Math.max(200, Math.min(560, list.contentHeight + footer.height + Theme.space.m * 3 + Theme.space.s))
-    radius: Theme.radius.window
-    color: "#EB2D3E4D"
+    implicitWidth: 511
+    implicitHeight: 542
+    radius: 32
+    color: Theme.colors.glassDark
+    border.width: 1
+    border.color: Theme.colors.glassTile
 
     component FooterButton: Rectangle {
         id: fb
         property string label
-        property string glyph
+        property url iconSource
         signal clicked()
-        implicitWidth: row.implicitWidth + Theme.space.l * 2
-        implicitHeight: 30
-        radius: Theme.radius.pill
-        color: ma.containsMouse ? "#33FFFFFF" : "transparent"
+        implicitWidth: row.implicitWidth + 26
+        implicitHeight: 40
+        radius: 23
+        color: "#8F000000"
         border.width: 1
-        border.color: "#4DFFFFFF"
+        border.color: Theme.colors.glassTileStroke
+        opacity: ma.containsMouse ? 0.85 : 1
         Row {
             id: row
             anchors.centerIn: parent
             spacing: 6
-            Text {
-                text: fb.glyph
-                color: Theme.colors.taskbarText
-                font.pixelSize: Theme.font.sizeS
+            LIcon {
                 anchors.verticalCenter: parent.verticalCenter
+                source: fb.iconSource
+                size: 20
+                color: Theme.colors.onDark
             }
             Text {
-                text: fb.label
-                color: Theme.colors.taskbarText
-                font.family: Theme.font.family
-                font.pixelSize: Theme.font.sizeS
                 anchors.verticalCenter: parent.verticalCenter
+                text: fb.label
+                color: Theme.colors.onDark
+                font.family: Theme.font.family
+                font.pixelSize: 18
+                font.weight: Theme.font.weightMedium
             }
         }
         MouseArea {
@@ -55,16 +60,15 @@ Rectangle {
         }
     }
 
-    // list
     ListView {
         id: list
         anchors {
             left: parent.left; right: parent.right; top: parent.top; bottom: footer.top
-            margins: Theme.space.m
+            leftMargin: 16; rightMargin: 16; topMargin: 14; bottomMargin: 13
         }
         visible: root.count > 0
         clip: true
-        spacing: Theme.space.s
+        spacing: 13
         model: root.model
         boundsBehavior: Flickable.StopAtBounds
         delegate: NotificationCard {
@@ -75,34 +79,36 @@ Rectangle {
         }
     }
 
-    // empty state
     ColumnLayout {
         anchors.centerIn: parent
         visible: root.count === 0
-        spacing: Theme.space.xs
-        Text {
+        spacing: 10
+        LIcon {
             Layout.alignment: Qt.AlignHCenter
-            text: "✦"
-            color: Theme.colors.taskbarText
-            font.pixelSize: 32
+            Layout.preferredWidth: 45
+            Layout.preferredHeight: 47
+            source: Qt.resolvedUrl("sparkle.svg")
+            size: 47
+            color: Theme.colors.onDark
         }
         Text {
             Layout.alignment: Qt.AlignHCenter
             text: "No new notifications"
-            color: Theme.colors.taskbarText
+            color: Theme.colors.onDark
             font.family: Theme.font.family
-            font.pixelSize: Theme.font.sizeM
-            font.weight: Font.Medium
+            font.pixelSize: 18
+            font.weight: Theme.font.weightMedium
         }
         Text {
             Layout.alignment: Qt.AlignHCenter
-            Layout.preferredWidth: 240
+            Layout.preferredWidth: 324
             horizontalAlignment: Text.AlignHCenter
             wrapMode: Text.Wrap
             text: "You have not received any new notifications."
-            color: "#99FFFFFF"
+            color: "#B3FFFFFF"
             font.family: Theme.font.family
-            font.pixelSize: Theme.font.sizeS
+            font.pixelSize: 18
+            font.weight: Theme.font.weightMedium
         }
     }
 
@@ -110,17 +116,17 @@ Rectangle {
         id: footer
         anchors {
             left: parent.left; right: parent.right; bottom: parent.bottom
-            margins: Theme.space.m
+            leftMargin: 16; rightMargin: 16; bottomMargin: 13
         }
-        height: 30
+        height: 40
         FooterButton {
-            glyph: "⚙"
+            iconSource: Theme.icon("lsicon-setting-filled")
             label: "Notification Settings"
             onClicked: root.openSettings()
         }
         Item { Layout.fillWidth: true }
         FooterButton {
-            glyph: "✕"
+            iconSource: Qt.resolvedUrl("clear-all.svg")
             label: "Clear all"
             onClicked: root.clearAll()
         }

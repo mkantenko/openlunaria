@@ -1,16 +1,15 @@
 pragma ComponentBehavior: Bound
 import QtQuick
-import Lunaria.Ui
 
-// Transient notification popups (Figma "Notification": single dark card above
-// the taskbar). `model` is any list/ObjectModel of notifications.
+// Transient notification popups (Figma 1169:1937: a single card, same look as
+// a centre card). `model` is any list/ObjectModel of notifications.
 Column {
     id: root
     property var model: []
     signal dismissRequested(var n)
 
-    width: 400
-    spacing: Theme.space.s
+    width: 479
+    spacing: 13
 
     Repeater {
         model: root.model
