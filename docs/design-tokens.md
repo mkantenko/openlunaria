@@ -58,3 +58,9 @@ App icons, PNG 1024x1024 (2x of the 512 frames), transparent, from section
 - `config/compositor.toml` does not exist yet (owned by C1); radii and
   decoration values were not written.
 - Layer-level token verification (fonts, radii, shadows).
+
+## Verification
+
+`Theme` singleton instantiated from QML with `qml -I ui` (offscreen): the
+`Lunaria.Ui` import resolves, `Theme.colors.accent`, `Theme.radius.window` and
+`Theme.motion.easing === Easing.OutCubic` read back as expected.
