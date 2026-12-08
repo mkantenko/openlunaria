@@ -6,6 +6,7 @@ import "../services"
 Variants {
     model: Quickshell.screens
     PanelWindow {
+        id: win
         required property var modelData
         screen: modelData
         anchors { top: true; bottom: true; left: true; right: true }
@@ -19,7 +20,7 @@ Variants {
                 ? "file://" + Quickshell.env("LUNARIA_WALLPAPER") : Paths.asset("wallpapers/default.png")
             fillMode: Image.PreserveAspectCrop
             asynchronous: true
-            sourceSize: Qt.size(modelData.width, modelData.height)
+            sourceSize: Qt.size(win.modelData.width, win.modelData.height)
         }
     }
 }
