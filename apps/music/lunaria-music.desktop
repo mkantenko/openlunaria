@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Music
+Comment=Play music
+Exec=lunaria-app music
+Icon=/home/miley/.local/share/lunaria/assets/icons/apps/music.png
+Categories=AudioVideo;Audio;Player;
+StartupWMClass=lunaria-music

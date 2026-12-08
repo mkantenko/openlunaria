@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Terminal
+Comment=Command line
+Exec=lunaria-app terminal
+Icon=/home/miley/.local/share/lunaria/assets/icons/apps/terminal.png
+Categories=System;TerminalEmulator;
+StartupWMClass=lunaria-terminal
