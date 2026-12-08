@@ -1,19 +1,21 @@
 import QtQuick
 import QtQuick.Controls.Basic as C
 
+// Round icon button. Hover = soft circle; `active` = accent fill.
 C.AbstractButton {
     id: root
     property url iconSource
-    property int iconSize: 18
+    property string iconName            // shortcut for assets/icons/ui/<name>.svg
+    property int iconSize: Theme.size.iconSm
     property color iconColor: "transparent"   // transparent = untinted
     property bool active: false
 
-    implicitWidth: 32
-    implicitHeight: 32
+    implicitWidth: iconSize + 2 * Theme.space.s
+    implicitHeight: implicitWidth
     hoverEnabled: true
 
     background: Rectangle {
-        radius: Theme.radius.control
+        radius: height / 2
         color: root.active ? Theme.colors.accent
             : root.down ? Theme.colors.divider
             : root.hovered ? Theme.colors.surfaceAlt : "transparent"
@@ -21,6 +23,7 @@ C.AbstractButton {
     }
     contentItem: LIcon {
         source: root.iconSource
+        name: root.iconName
         size: root.iconSize
         color: root.iconColor.a === 0 ? "transparent" : root.active ? Theme.colors.accentText : root.iconColor
         opacity: root.enabled ? 1 : 0.4

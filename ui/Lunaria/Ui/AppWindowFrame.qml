@@ -11,9 +11,10 @@ Item {
     property Component sidebar
     property Component content
     property bool showSidebar: sidebar !== null
-    property int sidebarWidth: 200
-    property alias titleBarExtras: extras.data   // items placed left of the window controls
-    property color bodyColor: Theme.colors.surface
+    property int sidebarWidth: Theme.size.sidebarWidth
+    property alias titleBarExtras: extras.data   // icons placed in a white pill left of the window controls
+    property alias titleBarLeading: leading.data // icons in a white pill at the left (e.g. back/forward)
+    property color bodyColor: Theme.colors.panelBg
     property bool resizable: true
     readonly property var win: Window.window
     readonly property bool maximized: win && win.visibility === Window.Maximized
@@ -23,83 +24,106 @@ Item {
         id: frame
         anchors.fill: parent
         radius: root.maximized ? 0 : Theme.radius.window
-        color: root.bodyColor
-        clip: true
-        border.width: 1
-        border.color: Theme.colors.divider
+        color: Theme.colors.windowGlass
+        clip: false
+
+        // dragging anywhere on the glass frame / empty chrome moves the window
+        DragHandler {
+            target: null
+            onActiveChanged: if (active && root.win) root.win.startSystemMove()
+        }
 
         Rectangle {
             id: side
             visible: root.showSidebar
+            x: Theme.space.framePad
+            y: Theme.space.framePad
             width: visible ? root.sidebarWidth : 0
-            anchors.top: parent.top
-            anchors.bottom: parent.bottom
-            radius: frame.radius
+            height: parent.height - 2 * Theme.space.framePad
+            radius: Theme.radius.panel
             color: Theme.colors.sidebarBg
-            Rectangle {   // square off the right-hand corners
-                anchors.right: parent.right
-                anchors.top: parent.top
-                anchors.bottom: parent.bottom
-                width: parent.radius
-                color: parent.color
+            Loader {
+                anchors.fill: parent
+                anchors.margins: Theme.space.sidebarPad
+                sourceComponent: root.sidebar
             }
-            Loader { anchors.fill: parent; anchors.topMargin: 44; sourceComponent: root.sidebar }
         }
         Rectangle {
-            visible: root.showSidebar
-            x: side.width
-            width: 1
-            height: parent.height
-            color: Theme.colors.divider
-        }
-        Loader {
-            id: contentLoader
-            anchors.left: side.right
-            anchors.right: parent.right
-            anchors.top: parent.top
-            anchors.bottom: parent.bottom
-            anchors.topMargin: 44
-            sourceComponent: root.content
-        }
+            id: panel
+            x: root.showSidebar ? side.x + side.width + Theme.space.framePad : Theme.space.framePad
+            y: Theme.space.framePad
+            width: parent.width - x - Theme.space.framePad
+            height: parent.height - 2 * Theme.space.framePad
+            radius: Theme.radius.content
+            color: root.bodyColor
+            clip: true
 
-        // title bar
-        Item {
-            id: titleBar
-            anchors.left: parent.left
-            anchors.right: parent.right
-            height: 44
-            DragHandler {
-                target: null
-                onActiveChanged: if (active && root.win) root.win.startSystemMove()
+            Loader {
+                id: contentLoader
+                anchors.fill: parent
+                anchors.topMargin: Theme.space.framePad + Theme.size.titleBar + Theme.space.framePad
+                sourceComponent: root.content
             }
-            TapHandler {
-                acceptedButtons: Qt.LeftButton
-                onDoubleTapped: root.toggleMaximize()
-            }
-            Text {
-                anchors.centerIn: parent
-                text: root.title
-                font.family: Theme.font.family
-                font.pixelSize: Theme.font.sizeS
-                font.weight: Font.Medium
-                color: Theme.colors.text
-            }
-            Row {
-                id: extras
-                anchors.right: controls.left
-                anchors.rightMargin: Theme.space.m
-                anchors.verticalCenter: parent.verticalCenter
-                spacing: Theme.space.s
-            }
-            LWindowControls {
-                id: controls
-                anchors.right: parent.right
-                anchors.rightMargin: Theme.space.m
-                anchors.verticalCenter: parent.verticalCenter
-                showMaximize: root.resizable
-                onMinimizeClicked: if (root.win) root.win.showMinimized()
-                onMaximizeClicked: root.toggleMaximize()
-                onCloseClicked: if (root.win) root.win.close()
+
+            // title bar: [leading pill] title ............ [extras pill] [window controls]
+            Item {
+                id: titleBar
+                x: Theme.space.framePad
+                y: Theme.space.framePad
+                width: parent.width - 2 * Theme.space.framePad
+                height: Theme.size.titleBar
+                TapHandler {
+                    acceptedButtons: Qt.LeftButton
+                    onDoubleTapped: root.toggleMaximize()
+                }
+                Rectangle {
+                    id: leadingPill
+                    visible: leading.children.length > 0
+                    height: Theme.size.titlePill
+                    width: leading.implicitWidth + 22
+                    radius: height / 2
+                    color: Theme.colors.surface
+                    Row {
+                        id: leading
+                        anchors.centerIn: parent
+                        spacing: 29
+                    }
+                }
+                Text {
+                    // left-aligned after the leading pill (Files) or centred (Settings)
+                    x: leadingPill.visible ? leadingPill.width + 82
+                        : Math.max(0, (parent.width - width) / 2)
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: root.title
+                    font.family: Theme.font.family
+                    font.pixelSize: Theme.font.sizeL
+                    font.weight: Theme.font.weightStrong
+                    color: Theme.colors.text
+                }
+                LWindowControls {
+                    id: controls
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
+                    showMaximize: root.resizable
+                    onMinimizeClicked: if (root.win) root.win.showMinimized()
+                    onMaximizeClicked: root.toggleMaximize()
+                    onCloseClicked: if (root.win) root.win.close()
+                }
+                Rectangle {
+                    id: extrasPill
+                    visible: extras.children.length > 0
+                    anchors.right: controls.left
+                    anchors.rightMargin: 23
+                    height: Theme.size.titlePill
+                    width: extras.implicitWidth + 22
+                    radius: height / 2
+                    color: Theme.colors.surface
+                    Row {
+                        id: extras
+                        anchors.centerIn: parent
+                        spacing: 29
+                    }
+                }
             }
         }
     }

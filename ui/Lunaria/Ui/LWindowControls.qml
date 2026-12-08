@@ -1,8 +1,9 @@
 pragma ComponentBehavior: Bound
 import QtQuick
 
-// Minimize / maximize / close glyphs, drawn so no icon font is needed.
-Row {
+// Minimise / maximise / close in a white pill (Figma title bar "right" group, 146x44 for
+// three 22px icons with 29px gaps and 11px padding).
+Rectangle {
     id: root
     property bool showMinimize: true
     property bool showMaximize: true
@@ -11,43 +12,43 @@ Row {
     signal maximizeClicked
     signal closeClicked
 
-    spacing: 2
+    readonly property int _n: 1 + (showMinimize ? 1 : 0) + (showMaximize ? 1 : 0)
+    implicitHeight: Theme.size.titlePill
+    implicitWidth: 2 * 11 + _n * Theme.size.iconSm + (_n - 1) * 29
+    width: implicitWidth
+    height: implicitHeight
+    radius: height / 2
+    color: Theme.colors.surface
 
-    component Cell: Rectangle {
+    component Cell: Item {
         id: cell
+        property string iconName
         property bool isClose: false
         signal clicked
-        default property alias glyph: holder.data
-        width: 28
-        height: 24
-        radius: Theme.radius.small
-        color: area.pressed ? (isClose ? Qt.darker(Theme.colors.danger, 1.1) : Theme.colors.divider)
-            : area.containsMouse ? (isClose ? Theme.colors.danger : Theme.colors.surfaceAlt) : "transparent"
-        Item { id: holder; anchors.centerIn: parent; width: 10; height: 10 }
-        MouseArea { id: area; anchors.fill: parent; hoverEnabled: true; onClicked: cell.clicked() }
-    }
-
-    Cell {
-        visible: root.showMinimize
-        onClicked: root.minimizeClicked()
-        Rectangle { anchors.centerIn: parent; width: 10; height: 1.5; color: root.glyphColor }
-    }
-    Cell {
-        visible: root.showMaximize
-        onClicked: root.maximizeClicked()
+        width: Theme.size.iconSm
+        height: Theme.size.iconSm
         Rectangle {
             anchors.centerIn: parent
-            width: 9; height: 9
-            color: "transparent"
-            border.width: 1.5
-            border.color: root.glyphColor
+            width: cell.width + 14
+            height: width
+            radius: width / 2
+            color: area.pressed ? (cell.isClose ? Qt.darker(Theme.colors.danger, 1.1) : Theme.colors.divider)
+                : area.containsMouse ? (cell.isClose ? Theme.colors.danger : Theme.colors.surfaceAlt) : "transparent"
         }
+        LIcon {
+            anchors.centerIn: parent
+            name: cell.iconName
+            size: Theme.size.iconSm
+            color: area.containsMouse && cell.isClose ? Theme.colors.accentText : root.glyphColor
+        }
+        MouseArea { id: area; anchors.fill: parent; anchors.margins: -7; hoverEnabled: true; onClicked: cell.clicked() }
     }
-    Cell {
-        id: closeCell
-        isClose: true
-        onClicked: root.closeClicked()
-        Rectangle { anchors.centerIn: parent; width: 12; height: 1.5; rotation: 45; color: root.glyphColor }
-        Rectangle { anchors.centerIn: parent; width: 12; height: 1.5; rotation: -45; color: root.glyphColor }
+
+    Row {
+        anchors.centerIn: parent
+        spacing: 29
+        Cell { visible: root.showMinimize; iconName: "window-minimize"; onClicked: root.minimizeClicked() }
+        Cell { visible: root.showMaximize; iconName: "window-maximize"; onClicked: root.maximizeClicked() }
+        Cell { isClose: true; iconName: "window-close"; onClicked: root.closeClicked() }
     }
 }

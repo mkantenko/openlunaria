@@ -1,33 +1,43 @@
 import QtQuick
 import QtQuick.Controls.Basic as C
 
+// Control-centre slider: 15px track, fill and 25px knob share the blue gradient,
+// knob has a 4px #E8F1FF ring. `onDark` (default) uses the dark glass track.
 C.Slider {
     id: root
-    implicitHeight: 24
-    implicitWidth: 200
+    property bool onDark: true
+    implicitHeight: Theme.size.sliderKnob
+    implicitWidth: 315
+    padding: 0
 
     background: Rectangle {
         x: root.leftPadding
         y: root.topPadding + root.availableHeight / 2 - height / 2
         width: root.availableWidth
-        height: 6
-        radius: 3
-        color: Theme.colors.divider
+        height: Theme.size.sliderTrack
+        radius: 52
+        color: root.onDark ? Theme.colors.glassTrack : Theme.colors.buttonNeutral
         Rectangle {
-            width: root.visualPosition * parent.width
+            width: root.handle.x + root.handle.width
             height: parent.height
-            radius: 3
-            color: Theme.colors.accent
+            radius: 52
+            gradient: Gradient {
+                GradientStop { position: 0; color: Theme.colors.accentTop }
+                GradientStop { position: 1; color: Theme.colors.accentBottom }
+            }
         }
     }
     handle: Rectangle {
         x: root.leftPadding + root.visualPosition * (root.availableWidth - width)
         y: root.topPadding + root.availableHeight / 2 - height / 2
-        width: 18
-        height: 18
-        radius: 9
-        color: Theme.colors.surface
-        border.width: 1
-        border.color: root.pressed ? Theme.colors.accent : Theme.colors.divider
+        width: Theme.size.sliderKnob
+        height: Theme.size.sliderKnob
+        radius: width / 2
+        gradient: Gradient {
+            GradientStop { position: 0; color: Theme.colors.accentTop }
+            GradientStop { position: 1; color: Theme.colors.accentBottom }
+        }
+        border.width: 4.2
+        border.color: Theme.colors.knobStroke
     }
 }
