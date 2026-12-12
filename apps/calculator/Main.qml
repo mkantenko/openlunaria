@@ -17,5 +17,5 @@ ApplicationWindow {
     flags: Qt.Window | Qt.FramelessWindowHint
     color: "transparent"
 
-    Frame { anchors.fill: parent }
+    CalculatorFrame { anchors.fill: parent }
 }
