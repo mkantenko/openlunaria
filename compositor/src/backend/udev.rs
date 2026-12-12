@@ -20,12 +20,11 @@ use smithay::{
         input::InputEvent,
         libinput::{LibinputInputBackend, LibinputSessionInterface},
         renderer::{
-            ImportAll, ImportDma, ImportMem, ImportMemWl,
+            ImportDma, ImportMemWl,
             element::{
-                Kind, Wrap,
+                Kind,
                 memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement},
                 render_elements,
-                surface::WaylandSurfaceRenderElement,
             },
             gles::GlesRenderer,
         },
@@ -36,8 +35,6 @@ use smithay::{
         udev::{UdevBackend, UdevEvent, all_gpus, primary_gpu},
     },
     desktop::{
-        Window,
-        space::{SpaceRenderElements, space_render_elements},
         utils::OutputPresentationFeedback,
     },
     input::pointer::CursorImageStatus,
@@ -69,7 +66,7 @@ use xcursor::{
 };
 
 use super::{Backend, CLEAR_COLOR};
-use crate::state::LunariaState;
+use crate::{render::SceneElement, state::LunariaState};
 
 /// Formats tried in order for the scanout swapchain (10-bit first, 8-bit as the fallback).
 const COLOR_FORMATS: &[Fourcc] = &[
@@ -80,13 +77,10 @@ const COLOR_FORMATS: &[Fourcc] = &[
 ];
 
 render_elements! {
-    pub NativeElement<R, E> where R: ImportAll + ImportMem;
-    Cursor = MemoryRenderBufferRenderElement<R>,
-    Surface = Wrap<E>,
-    Space = SpaceRenderElements<R, E>,
+    pub Element<=GlesRenderer>;
+    Cursor = MemoryRenderBufferRenderElement<GlesRenderer>,
+    Scene = SceneElement,
 }
-
-type Element = NativeElement<GlesRenderer, WaylandSurfaceRenderElement<GlesRenderer>>;
 type Feedback = Option<OutputPresentationFeedback>;
 type NativeDrmOutput = DrmOutput<GbmAllocator<DrmDeviceFd>, GbmFramebufferExporter<DrmDeviceFd>, Feedback, DrmDeviceFd>;
 type NativeManager =
@@ -463,6 +457,7 @@ impl LunariaState {
         let frame_duration = frame_duration(&output);
 
         let Some(out_geo) = self.space.output_geometry(&output) else { return };
+        let started = std::time::Instant::now();
         let mut elements: Vec<Element> = Vec::new();
         let pointer = self.pointer_location();
         if out_geo.to_f64().contains(pointer) {
@@ -472,7 +467,7 @@ impl LunariaState {
                 CursorImageStatus::Surface(_) => elements.extend(
                     self.cursor_elements(&mut data.renderer, out_geo.loc.to_f64())
                         .into_iter()
-                        .map(|e| Element::Surface(Wrap::from(e))),
+                        .map(|e| Element::Scene(e.into())),
                 ),
                 CursorImageStatus::Named(icon) => {
                     if let Some((buffer, hotspot)) = data.cursors.get(*icon)
@@ -496,22 +491,21 @@ impl LunariaState {
             elements.extend(
                 super::capture::lock_elements(&mut data.renderer, &self.lock_surfaces)
                     .into_iter()
-                    .map(|e| Element::Surface(Wrap::from(e))),
+                    .map(|e| Element::Scene(e.into())),
             );
         } else {
-            match space_render_elements::<_, Window, _>(&mut data.renderer, [&self.space], &output, 1.0) {
-                Ok(space) => elements.extend(space.into_iter().map(Element::from)),
-                Err(err) => {
-                    tracing::warn!(?err, "output has no mode");
-                    return;
-                }
-            }
+            elements.extend(
+                self.scene_elements(&mut data.renderer, &output)
+                    .into_iter()
+                    .map(Element::Scene),
+            );
         }
 
         let surface = data.surfaces.get_mut(&crtc).expect("checked above");
         let result = surface
             .drm_output
             .render_frame(&mut data.renderer, &elements, CLEAR_COLOR, FrameFlags::DEFAULT);
+        super::log_slow_frame(self, started);
         let (rendered, states) = match result {
             Ok(r) => (!r.is_empty, r.states),
             Err(err) => {

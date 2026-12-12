@@ -13,10 +13,7 @@ use smithay::{
             gles::{GlesRenderer, GlesTexture},
         },
     },
-    desktop::{
-        Space, Window,
-        space::{SpaceRenderElements, space_render_elements},
-    },
+    desktop::Window,
     output::Output,
     reexports::wayland_server::protocol::{wl_buffer::WlBuffer, wl_shm},
     utils::{Buffer, Physical, Rectangle, Scale, Size, Transform},
@@ -27,14 +24,7 @@ use smithay::{
     },
 };
 
-smithay::backend::renderer::element::render_elements! {
-    /// Everything a capture of an output can contain.
-    pub CaptureElement<=GlesRenderer>;
-    Surface = WaylandSurfaceRenderElement<GlesRenderer>,
-    Space = SpaceRenderElements<GlesRenderer, WaylandSurfaceRenderElement<GlesRenderer>>,
-}
-
-type Element = CaptureElement;
+use crate::render::SceneElement;
 
 /// Surface-tree elements of the live lock surfaces, each at its output's origin.
 pub fn lock_elements(
@@ -54,18 +44,14 @@ pub fn lock_elements(
         .collect()
 }
 
-/// The pixels of `output` as a client would see them: the locked scene while the session is locked.
-pub fn output_elements(
-    renderer: &mut GlesRenderer,
-    space: &Space<Window>,
-    output: &Output,
-    lock_surfaces: Option<&[(Output, LockSurface)]>,
-) -> Vec<Element> {
-    match lock_surfaces {
-        Some(locks) => lock_elements(renderer, locks).into_iter().map(Element::from).collect(),
-        None => space_render_elements::<_, Window, _>(renderer, [space], output, 1.0)
-            .map(|v| v.into_iter().map(Element::from).collect())
-            .unwrap_or_default(),
+impl crate::state::LunariaState {
+    /// The pixels of `output` as a client would see them: the locked scene while the session is locked.
+    pub fn output_scene(&mut self, renderer: &mut GlesRenderer, output: &Output) -> Vec<SceneElement> {
+        if self.session_locked {
+            lock_elements(renderer, &self.lock_surfaces).into_iter().map(SceneElement::from).collect()
+        } else {
+            self.scene_elements(renderer, output)
+        }
     }
 }
 

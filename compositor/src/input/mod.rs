@@ -82,6 +82,7 @@ impl LunariaState {
             .is_some_and(|f| crate::handlers::pointer_locked(&f, &pointer));
         let pos = if locked { pointer.current_location() } else { self.clamp_to_output(pos) };
         let under = self.surface_under(pos);
+        self.update_ssd_hover(pos);
         pointer.motion(self, under.clone(), &MotionEvent { location: pos, serial, time });
         if let Some((delta, delta_unaccel)) = relative {
             pointer.relative_motion(
@@ -229,6 +230,10 @@ impl LunariaState {
                         return;
                     }
                 }
+                if let Some((id, hit)) = self.ssd_hit(loc) {
+                    self.on_ssd_press(id, hit, button, loc, serial);
+                    return;
+                }
                 match target {
                     Some(id) => {
                         if let Some(w) = self.wm.get(id).map(|m| m.window.clone()) {
@@ -247,6 +252,47 @@ impl LunariaState {
 
         pointer.button(self, &ButtonEvent { button, state, serial, time: event.time() });
         pointer.frame(self);
+    }
+
+    /// Remembers which titlebar button the pointer is over so it is drawn highlighted.
+    fn update_ssd_hover(&mut self, pos: Point<f64, Logical>) {
+        let hover = match self.ssd_hit(pos) {
+            Some((id, crate::render::ssd::Hit::Button(b))) if !self.session_locked => Some((id, b)),
+            _ => None,
+        };
+        self.wm.ssd_hover = hover;
+    }
+
+    /// A press on a server-side titlebar, button or edge.
+    fn on_ssd_press(&mut self, id: WindowId, hit: crate::render::ssd::Hit, button: u32, loc: Point<f64, Logical>, serial: smithay::utils::Serial) {
+        use crate::render::ssd::{Button, Hit};
+        if let Some(w) = self.wm.get(id).map(|m| m.window.clone()) {
+            self.focus_window(&w);
+        }
+        if button != BUTTON_LEFT {
+            return;
+        }
+        let start_data = GrabStartData { focus: None, button, location: loc };
+        match hit {
+            Hit::Button(Button::Close) => self.close_window(id),
+            Hit::Button(Button::Minimize) => self.minimize_window(id),
+            Hit::Button(Button::Maximize) => self.toggle_maximize(id),
+            Hit::Edge(edges) => self.start_resize(id, start_data, serial, edges, button),
+            Hit::Titlebar => {
+                let now = std::time::Instant::now();
+                let double = self
+                    .wm
+                    .last_title_click
+                    .is_some_and(|(last, at)| last == id && now.duration_since(at) < std::time::Duration::from_millis(400));
+                if double {
+                    self.wm.last_title_click = None;
+                    self.toggle_maximize(id);
+                } else {
+                    self.wm.last_title_click = Some((id, now));
+                    self.start_move(id, start_data, serial, button);
+                }
+            }
+        }
     }
 
     fn on_pointer_axis<I: InputBackend>(&mut self, event: I::PointerAxisEvent) {

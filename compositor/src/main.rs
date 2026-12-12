@@ -8,6 +8,7 @@ mod input;
 mod ipc;
 mod logind;
 mod protocols;
+mod render;
 mod spawn;
 mod state;
 mod wm;

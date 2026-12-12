@@ -1,5 +1,6 @@
 //! Floating window management: window table, focus, maximize / fullscreen / minimize.
 
+pub mod animations;
 pub mod grabs;
 pub mod placement;
 
@@ -35,6 +36,9 @@ pub struct Managed {
     pub minimize_rect: Option<Rectangle<i32, Logical>>,
     /// Counts commits of the window's surface tree; window capture uses it to wait for new content.
     pub commit_seq: u64,
+    /// Running open / restore / maximize animation.
+    pub anim: Option<animations::WinAnim>,
+    pub deco: crate::render::Deco,
 }
 
 #[derive(Default)]
@@ -46,6 +50,12 @@ pub struct Wm {
     pub focused: Option<WindowId>,
     /// Window currently being moved / resized by a pointer grab.
     pub grab_window: Option<WindowId>,
+    /// Pictures of closed / minimized windows fading away.
+    pub ghosts: Vec<animations::Ghost>,
+    /// Titlebar button under the pointer.
+    pub ssd_hover: Option<(WindowId, crate::render::ssd::Button)>,
+    /// Last titlebar click, for double-click maximize.
+    pub last_title_click: Option<(WindowId, std::time::Instant)>,
 }
 
 impl Wm {
@@ -63,6 +73,8 @@ impl Wm {
             minimized_loc: None,
             minimize_rect: None,
             commit_seq: 0,
+            anim: None,
+            deco: Default::default(),
         });
         id
     }
@@ -126,7 +138,7 @@ impl LunariaState {
             return;
         }
         let (maximized, fullscreen) = (m.maximized, m.fullscreen);
-        let usable = self.usable_area();
+        let usable = self.content_area(id);
         let loc = if fullscreen {
             self.output_rect().loc
         } else if maximized {
@@ -147,7 +159,19 @@ impl LunariaState {
         if let Some(m) = self.wm.get_mut(id) {
             m.placed = true;
         }
+        self.start_window_anim(id, animations::Kind::Open, self.config.decoration.open_ms);
         self.focus_window(&window);
+    }
+
+    /// Where a window's content may live: the usable area minus the titlebar a server-side
+    /// frame needs above it.
+    pub fn content_area(&self, id: WindowId) -> Rectangle<i32, Logical> {
+        let usable = self.usable_area();
+        let top = self.deco_top(id);
+        Rectangle::new(
+            (usable.loc.x, usable.loc.y + top).into(),
+            (usable.size.w, (usable.size.h - top).max(1)).into(),
+        )
     }
 
     /// Raises and focuses `window` (it must be mapped).
@@ -262,6 +286,18 @@ impl LunariaState {
             ptr.unset_grab(self, SERIAL_COUNTER.next_serial(), InputTime::now());
         }
         let was_focused = self.wm.focused == Some(id);
+        if self.wm.get(id).is_some_and(|m| m.placed && !m.minimized)
+            && smithay::utils::IsAlive::alive(surface)
+        {
+            if let Some(from) = self.frame_f64(id) {
+                let c = (from.loc.x + from.size.w / 2.0, from.loc.y + from.size.h / 2.0);
+                let to = Rectangle::new(
+                    (c.0 - from.size.w * 0.45, c.1 - from.size.h * 0.45).into(),
+                    (from.size.w * 0.9, from.size.h * 0.9).into(),
+                );
+                self.add_ghost(id, to, 0.0, self.config.decoration.close_ms);
+            }
+        }
         if let Some(m) = self.wm.get(id) {
             let window = m.window.clone();
             self.space.unmap_elem(&window);
@@ -287,9 +323,14 @@ impl LunariaState {
         }
         let window = m.window.clone();
         let loc = self.space.element_location(&window);
+        if m.placed {
+            let target = self.minimize_target(id);
+            self.add_ghost(id, target, 0.0, self.config.decoration.minimize_ms);
+        }
         if let Some(m) = self.wm.get_mut(id) {
             m.minimized = true;
             m.minimized_loc = loc;
+            m.anim = None;
         }
         self.space.unmap_elem(&window);
         if self.wm.focused == Some(id) {
@@ -309,6 +350,8 @@ impl LunariaState {
             m.minimized = false;
         }
         self.space.map_element(window.clone(), loc, false);
+        let from = self.minimize_target(id);
+        self.start_window_anim(id, animations::Kind::Restore { from }, self.config.decoration.minimize_ms);
         self.focus_window(&window);
     }
 
@@ -333,7 +376,8 @@ impl LunariaState {
         let window = m.window.clone();
         let placed = m.placed;
         let Some(toplevel) = self.toplevel_of(id) else { return };
-        let usable = self.usable_area();
+        let usable = self.content_area(id);
+        let from = placed.then(|| self.frame_f64(id)).flatten();
         if on {
             let current = placed
                 .then(|| self.space.element_geometry(&window))
@@ -365,6 +409,9 @@ impl LunariaState {
         if toplevel.is_initial_configure_sent() {
             toplevel.send_pending_configure();
         }
+        if let Some(from) = from {
+            self.start_window_anim(id, animations::Kind::Tween { from }, self.config.decoration.maximize_ms);
+        }
     }
 
     pub fn set_fullscreen(&mut self, id: WindowId, on: bool) {
@@ -380,6 +427,7 @@ impl LunariaState {
         let was_maximized = m.maximized;
         let Some(toplevel) = self.toplevel_of(id) else { return };
         let out = self.output_rect();
+        let from = placed.then(|| self.frame_f64(id)).flatten();
         if on {
             let current = placed
                 .then(|| self.space.element_geometry(&window))
@@ -399,7 +447,10 @@ impl LunariaState {
                 self.focus_window(&window);
             }
         } else {
-            let usable = self.usable_area();
+            if let Some(m) = self.wm.get_mut(id) {
+                m.fullscreen = false;
+            }
+            let usable = self.content_area(id);
             let restore = self.wm.get_mut(id).and_then(|m| {
                 m.fullscreen = false;
                 if m.maximized { None } else { m.restore.take() }
@@ -418,15 +469,18 @@ impl LunariaState {
         if toplevel.is_initial_configure_sent() {
             toplevel.send_pending_configure();
         }
+        if let Some(from) = from {
+            self.start_window_anim(id, animations::Kind::Tween { from }, self.config.decoration.maximize_ms);
+        }
     }
 
     /// Re-applies maximized / fullscreen geometry and pulls stray windows back on screen.
     /// Called when the output size or the layer-shell exclusive zones change.
     pub fn output_changed(&mut self) {
-        let usable = self.usable_area();
         let out = self.output_rect();
         let ids: Vec<WindowId> = self.wm.windows.iter().map(|m| m.id).collect();
         for id in ids {
+            let usable = self.content_area(id);
             let Some(m) = self.wm.get(id) else { continue };
             let (window, maximized, fullscreen, placed) =
                 (m.window.clone(), m.maximized, m.fullscreen, m.placed);

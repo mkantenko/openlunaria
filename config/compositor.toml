@@ -22,26 +22,79 @@ passes = 3
 enabled = false
 width = 2
 
-# Window decoration values mirror ui/Lunaria/Ui/Theme.qml (docs/design-tokens.md).
-# ESTIMATED: Figma layer reads were blocked by the MCP rate limit.
+# Window frame look, exact Figma values (Files window, node 248:305; docs/design-tokens.md).
+# Colours are #RRGGBB or #AARRGGBB. Durations are in milliseconds (animations.enabled = false skips them).
 [decoration]
-radius = 16 # Theme.radius.window
-shadow_radius = 32 # Theme.shadow.radius
-shadow_offset_y = 8 # Theme.shadow.offsetY
-shadow_color = "#40000000" # Theme.shadow.color
+radius = 29 # Theme.radius.window
+shadow_radius = 68 # Theme.shadow.radius
+shadow_spread = 2
+shadow_offset_y = 0
+shadow_color = "#21000000" # #000000 @ 13%
+outer_shadow_radius = 45 # group shadow
+outer_shadow_spread = 1
+outer_shadow_color = "#21000000"
+titlebar_color = "#CCF6FBFF" # #F6FBFF @ 80%, the app window body
+titlebar_text_color = "#1C1C1C"
+open_ms = 180
+close_ms = 140
+minimize_ms = 220
+maximize_ms = 200
+layer_fade_ms = 150
 
 [idle]
 dpms_timeout = 600 # seconds of inactivity before the screen is switched off; 0 disables
 
 [[layer_rule]]
 namespace = "lunaria-taskbar"
-radius = 16
+radius = 23 # Figma 248:283
+blur = true
+shadow = true
+shadow_radius = 9
+shadow_spread = 2
+shadow_offset_y = 3
+shadow_color = "#40000000" # #000000 @ 25%
+
+# Shell popups: radius matches each card's own corner radius, so the clip and shadow hug the card.
+# lunaria-notifications (a stack of separate cards) has no rule.
+[[layer_rule]]
+namespace = "lunaria-controlcenter"
+radius = 24 # ControlCenterContent
 blur = true
 shadow = true
 
 [[layer_rule]]
-namespace = "lunaria-popup"
-radius = 16
+namespace = "lunaria-launcher"
+radius = 22 # LauncherContent (19 collapsed, 22 open)
+blur = true
+shadow = true
+
+[[layer_rule]]
+namespace = "lunaria-osd"
+radius = 26 # VolumeOsdContent
+blur = true
+shadow = true
+
+[[layer_rule]]
+namespace = "lunaria-power"
+radius = 32 # PowerContent (27 while pending, 32 otherwise)
+blur = true
+shadow = true
+
+[[layer_rule]]
+namespace = "lunaria-preview"
+radius = 20 # WindowPreviewContent
+blur = true
+shadow = true
+
+[[layer_rule]]
+namespace = "lunaria-miniplayer"
+radius = 33 # MiniPlayerContent
+blur = true
+shadow = true
+
+[[layer_rule]]
+namespace = "lunaria-notification-center"
+radius = 32 # notifications/CenterContent
 blur = true
 shadow = true
 

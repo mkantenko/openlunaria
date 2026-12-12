@@ -14,9 +14,11 @@ anyhow = "1"
 calloop = { version = "0.14", features = ["signals"] }
 bitflags = "2"
 png = "0.17"
+resvg = { version = "0.45", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"
+ttf-parser = "0.25"
 xcursor = "0.3"
 zbus = "5"
 wayland-server = "0.31"

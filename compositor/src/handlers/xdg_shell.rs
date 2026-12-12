@@ -189,23 +189,29 @@ fn check_grab(
 
 impl XdgDecorationHandler for LunariaState {
     fn new_decoration(&mut self, toplevel: ToplevelSurface) {
-        // Client-side decorations are preferred; server-side titlebars come with C4.
+        // Clients draw their own frame until they ask for ours.
         toplevel.with_pending_state(|state| state.decoration_mode = Some(DecorationMode::ClientSide));
     }
 
-    fn request_mode(&mut self, toplevel: ToplevelSurface, _mode: DecorationMode) {
-        toplevel.with_pending_state(|state| state.decoration_mode = Some(DecorationMode::ClientSide));
-        if toplevel.is_initial_configure_sent() {
-            toplevel.send_pending_configure();
-        }
+    fn request_mode(&mut self, toplevel: ToplevelSurface, mode: DecorationMode) {
+        self.set_decoration_mode(&toplevel, mode);
     }
 
     fn decoration_destroyed(&mut self, _toplevel: ToplevelSurface) {}
 
     fn unset_mode(&mut self, toplevel: ToplevelSurface) {
-        toplevel.with_pending_state(|state| state.decoration_mode = Some(DecorationMode::ClientSide));
+        self.set_decoration_mode(&toplevel, DecorationMode::ClientSide);
+    }
+}
+
+impl LunariaState {
+    /// Server-side titlebars are drawn for clients that ask for them; the toplevel is laid out
+    /// again because the titlebar takes room above the content.
+    fn set_decoration_mode(&mut self, toplevel: &ToplevelSurface, mode: DecorationMode) {
+        toplevel.with_pending_state(|state| state.decoration_mode = Some(mode));
         if toplevel.is_initial_configure_sent() {
             toplevel.send_pending_configure();
+            self.output_changed();
         }
     }
 }

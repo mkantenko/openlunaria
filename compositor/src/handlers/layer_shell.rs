@@ -140,9 +140,17 @@ impl LunariaState {
                     keyboard.set_focus(self, Some(surface.clone()), SERIAL_COUNTER.next_serial());
                 }
                 self.layer_keyboard_focus = Some(surface);
+                self.layer_focus_by_click = false;
             }
             None => {
-                let Some(prev) = self.layer_keyboard_focus.take() else { return };
+                let Some(prev) = self.layer_keyboard_focus.clone() else { return };
+                // A surface focused by a click keeps focus while it can take it; taking it away on
+                // its next commit would deactivate it in the middle of a drag.
+                if self.layer_focus_by_click && prev.alive() && self.layer_accepts_keyboard(&prev) {
+                    return;
+                }
+                self.layer_keyboard_focus = None;
+                self.layer_focus_by_click = false;
                 if !prev.alive() || keyboard.current_focus().as_ref() == Some(&prev) {
                     self.restore_window_focus();
                 }
@@ -152,17 +160,22 @@ impl LunariaState {
 
     /// A click on a layer surface that accepts keyboard input focuses it.
     pub fn focus_layer_on_click(&mut self, surface: &WlSurface) {
-        let focusable = self.space.outputs().any(|o| {
-            layer_map_for_output(o)
-                .layer_for_surface(surface, WindowSurfaceType::TOPLEVEL)
-                .is_some_and(|l| l.can_receive_keyboard_focus())
-        });
-        if !focusable {
+        if !self.layer_accepts_keyboard(surface) {
             return;
         }
         if let Some(keyboard) = self.seat.get_keyboard() {
             keyboard.set_focus(self, Some(surface.clone()), SERIAL_COUNTER.next_serial());
             self.layer_keyboard_focus = Some(surface.clone());
+            self.layer_focus_by_click = self.exclusive_layer_surface().is_none();
         }
+    }
+
+    /// Whether `surface` is a mapped layer surface that accepts keyboard focus.
+    fn layer_accepts_keyboard(&self, surface: &WlSurface) -> bool {
+        self.space.outputs().any(|o| {
+            layer_map_for_output(o)
+                .layer_for_surface(surface, WindowSurfaceType::TOPLEVEL)
+                .is_some_and(|l| l.can_receive_keyboard_focus())
+        })
     }
 }

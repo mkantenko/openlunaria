@@ -65,14 +65,17 @@ impl ImageCopyCaptureHandler for LunariaState {
             return;
         };
         let size: Size<i32, Physical> = (mode.size.w, mode.size.h).into();
-        let locks = self.session_locked.then_some(self.lock_surfaces.as_slice());
-        let Some(backend) = self.backend.as_mut() else {
+        let Some(mut backend) = self.backend.take() else {
             frame.fail(CaptureFailureReason::Unknown);
             return;
         };
-        let renderer = backend.renderer();
-        let elements = capture::output_elements(renderer, &self.space, &output, locks);
-        match capture::render_to_buffer(renderer, &elements, size, &frame.buffer()) {
+        let result = {
+            let renderer = backend.renderer();
+            let elements = self.output_scene(renderer, &output);
+            capture::render_to_buffer(renderer, &elements, size, &frame.buffer())
+        };
+        self.backend = Some(backend);
+        match result {
             Ok(()) => {
                 let now: Duration = self.clock.now().into();
                 frame.success(Transform::Normal, None, now);

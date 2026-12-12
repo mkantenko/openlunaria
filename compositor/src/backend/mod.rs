@@ -32,7 +32,7 @@ use smithay::{
     wayland::{dmabuf::DmabufState, presentation::Refresh},
 };
 
-use crate::{protocols::output_management::OutputChange, state::LunariaState};
+use crate::{protocols::output_management::OutputChange, render::SceneElement, state::LunariaState};
 
 pub enum Backend {
     Winit(Box<winit::WinitData>),
@@ -59,6 +59,17 @@ impl Backend {
             Backend::Winit(w) => w.backend.renderer(),
             Backend::Udev(u) => &mut u.renderer,
         }
+    }
+}
+
+/// Warns about frames that took longer than a 60 Hz refresh; frames during animations are traced.
+pub fn log_slow_frame(state: &LunariaState, started: std::time::Instant) {
+    let ms = started.elapsed().as_secs_f64() * 1000.0;
+    let animating = !state.wm.ghosts.is_empty() || state.wm.windows.iter().any(|m| m.anim.is_some());
+    if ms > 16.0 {
+        tracing::warn!(frame_ms = format_args!("{ms:.1}"), animating, "slow frame");
+    } else if animating {
+        tracing::debug!(frame_ms = format_args!("{ms:.1}"), "animation frame");
     }
 }
 
@@ -115,12 +126,13 @@ impl LunariaState {
             .ok_or_else(|| anyhow::anyhow!("no output"))?;
         let mode = output.current_mode().ok_or_else(|| anyhow::anyhow!("output has no mode"))?;
         let size: Size<i32, Buffer> = (mode.size.w, mode.size.h).into();
-        let backend = self
-            .backend
-            .as_mut()
-            .ok_or_else(|| anyhow::anyhow!("no backend"))?;
-        let locks = self.session_locked.then_some(self.lock_surfaces.as_slice());
-        let result = capture(backend.renderer(), &output, &self.space, locks, size, mode.size);
+        let mut backend = self.backend.take().ok_or_else(|| anyhow::anyhow!("no backend"))?;
+        let result = {
+            let renderer = backend.renderer();
+            let elements = self.output_scene(renderer, &output);
+            capture(renderer, &elements, size, mode.size)
+        };
+        self.backend = Some(backend);
         let (rgba, w, h) = result?;
         let file = std::fs::File::create(path)?;
         let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w as u32, h as u32);
@@ -250,16 +262,14 @@ impl crate::protocols::output_management::OutputManagementHandler for LunariaSta
     }
 }
 
-/// Renders the space into an offscreen texture and returns top-down RGBA bytes plus the size.
+/// Renders `elements` into an offscreen texture and returns top-down RGBA bytes plus the size.
 fn capture(
     renderer: &mut GlesRenderer,
-    output: &Output,
-    space: &smithay::desktop::Space<smithay::desktop::Window>,
-    locks: Option<&[(Output, smithay::wayland::session_lock::LockSurface)]>,
+    elements: &[SceneElement],
     size: Size<i32, Buffer>,
     physical: Size<i32, smithay::utils::Physical>,
 ) -> anyhow::Result<(Vec<u8>, usize, usize)> {
-    use smithay::{backend::renderer::TextureMapping, desktop::space::render_output};
+    use smithay::backend::renderer::TextureMapping;
 
     let mut texture = Offscreen::<smithay::backend::renderer::gles::GlesTexture>::create_buffer(
         renderer,
@@ -267,21 +277,10 @@ fn capture(
         size,
     )?;
     let mut tracker = OutputDamageTracker::new(physical, 1.0, Transform::Normal);
-    // While locked a capture shows the locked scene, never the windows behind it.
-    let extra = locks.map(|l| capture::lock_elements(renderer, l)).unwrap_or_default();
     let mut fb = renderer.bind(&mut texture)?;
-    render_output::<_, WaylandSurfaceRenderElement<GlesRenderer>, _, _>(
-        output,
-        renderer,
-        &mut fb,
-        1.0,
-        0,
-        locks.is_none().then_some(space),
-        &extra,
-        &mut tracker,
-        CLEAR_COLOR,
-    )
-    .map_err(|e| anyhow::anyhow!("render failed: {e:?}"))?;
+    tracker
+        .render_output(renderer, &mut fb, 0, elements, CLEAR_COLOR)
+        .map_err(|e| anyhow::anyhow!("render failed: {e:?}"))?;
     let mapping = renderer.copy_framebuffer(&fb, Rectangle::from_size(size), Fourcc::Abgr8888)?;
     let flipped = mapping.flipped();
     let bytes = renderer.map_texture(&mapping)?;

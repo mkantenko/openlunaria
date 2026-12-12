@@ -156,11 +156,17 @@ pub struct LunariaState {
     pub lock_surfaces: Vec<(Output, LockSurface)>,
     /// Layer surface that was given keyboard focus (exclusive, or clicked while on-demand).
     pub layer_keyboard_focus: Option<WlSurface>,
+    /// `layer_keyboard_focus` came from a click on an on-demand surface, not from exclusivity.
+    pub layer_focus_by_click: bool,
     pub wlr_toplevels: WlrForeignToplevelState,
     pub ext_toplevel_list: ForeignToplevelListState,
     pub ext_handles: HashMap<WindowId, ForeignToplevelHandle>,
     pub toplevel_export: ToplevelExportState,
     pub capture_sessions: Vec<Session>,
+    /// Compiled window-effect shaders (built on first frame) and whether that failed.
+    pub fx: Option<crate::render::Fx>,
+    pub fx_failed: bool,
+    pub layer_fx: HashMap<WlSurface, crate::render::LayerFx>,
 
     pub compositor_state: CompositorState,
     pub xdg_shell_state: XdgShellState,
@@ -290,11 +296,15 @@ impl LunariaState {
             lock_client: None,
             lock_surfaces: Vec::new(),
             layer_keyboard_focus: None,
+            layer_focus_by_click: false,
             wlr_toplevels,
             ext_toplevel_list,
             ext_handles: HashMap::new(),
             toplevel_export,
             capture_sessions: Vec::new(),
+            fx: None,
+            fx_failed: false,
+            layer_fx: HashMap::new(),
             layer_shell_state,
             session_lock_state,
             image_capture_source_state,
@@ -416,8 +426,14 @@ impl LunariaState {
                 .map(|(s, p)| (s, (p + geo.loc).to_f64() + out_loc))
         };
 
-        from_layer([Layer::Overlay, Layer::Top])
-            .or_else(|| {
+        if let Some(hit) = from_layer([Layer::Overlay, Layer::Top]) {
+            return Some(hit);
+        }
+        // Server-side titlebars and resize edges belong to the compositor, not to a surface.
+        if self.ssd_hit(pos).is_some() {
+            return None;
+        }
+        None.or_else(|| {
                 self.space.element_under(pos).and_then(|(window, loc)| {
                     window
                         .surface_under(pos - loc.to_f64(), WindowSurfaceType::ALL)
