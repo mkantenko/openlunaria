@@ -8,3 +8,4 @@ singleton Clock 1.0 Clock.qml
 singleton Brightness 1.0 Brightness.qml
 singleton Notifs 1.0 Notifs.qml
 singleton Paths 1.0 Paths.qml
+singleton Popups 1.0 Popups.qml

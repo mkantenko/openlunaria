@@ -9,14 +9,12 @@ import "../services"
 // (compositor Super+A, or emitted by the taskbar status area).
 Scope {
     id: root
-    property bool shown: false
+    readonly property bool shown: Popups.current === "controlcenter"
+    function hide() { Popups.close("controlcenter"); }
 
     Connections {
         target: Compositor
-        function onControlCenterToggle() { root.shown = !root.shown; }
-        function onLauncherToggle() { root.shown = false; }
-        function onPowerShow() { root.shown = false; }
-        function onLockRequested() { root.shown = false; }
+        function onControlCenterToggle() { Popups.toggle("controlcenter"); }
     }
 
     readonly property var wifiDevice: {
@@ -43,7 +41,7 @@ Scope {
         MouseArea {
             anchors.fill: parent
             acceptedButtons: Qt.AllButtons
-            onPressed: root.shown = false
+            onPressed: root.hide()
         }
     }
 
@@ -65,7 +63,7 @@ Scope {
             id: card
             anchors.fill: parent
             focus: true
-            Keys.onEscapePressed: root.shown = false
+            Keys.onEscapePressed: root.hide()
 
             wifiAvailable: root.wifiDevice !== null
             wifiEnabled: Networking.wifiEnabled

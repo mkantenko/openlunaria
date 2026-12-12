@@ -9,10 +9,9 @@ import "../services"
 Scope {
     id: root
 
-    property bool open: false
-    function toggle() { open = !open }
-    function show() { open = true }
-    function hide() { open = false }
+    readonly property bool open: Popups.current === "launcher"
+    function toggle() { Popups.toggle("launcher") }
+    function hide() { Popups.close("launcher") }
 
     function toItem(e) {
         return {
@@ -30,9 +29,6 @@ Scope {
     Connections {
         target: Compositor
         function onLauncherToggle() { root.toggle() }
-        function onControlCenterToggle() { root.hide() }
-        function onPowerShow() { root.hide() }
-        function onLockRequested() { root.hide() }
     }
 
     // Invisible full-screen catcher so a click outside the card closes the launcher.

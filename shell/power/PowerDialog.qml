@@ -8,16 +8,14 @@ import "../services"
 // (Ctrl+Alt+Delete); a lunaria-dim layer darkens everything behind the card.
 Scope {
     id: root
-    property bool open: false
+    readonly property bool open: Popups.current === "power"
 
-    function show() { content.reset(); open = true; }
-    function hide() { open = false; }
+    function show() { content.reset(); Popups.open("power"); }
+    function hide() { Popups.close("power"); }
 
     Connections {
         target: Compositor
         function onPowerShow() { root.show(); }
-        function onLauncherToggle() { root.hide(); }
-        function onLockRequested() { root.hide(); }
     }
 
     function run(action) {

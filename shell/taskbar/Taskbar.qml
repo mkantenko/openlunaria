@@ -168,7 +168,7 @@ Scope {
             onLayoutClicked: Compositor.layoutNext()
             onStatusClicked: Compositor.controlCenterToggle()
             onClockClicked: Compositor.notificationsToggle()
-            onMediaClicked: player.shown = !player.shown
+            onMediaClicked: Popups.toggle("miniplayer")
             onDndClicked: Notifs.dnd = false
             onWidthChanged: rectTimer.restart()
             onHeightChanged: rectTimer.restart()
@@ -231,7 +231,7 @@ Scope {
     // ---- expandable mini player ----
     Scope {
         id: player
-        property bool shown: false
+        readonly property bool shown: Popups.current === "miniplayer"
         PanelWindow {
             visible: player.shown && root.player !== null
             anchors { right: true; bottom: true }
@@ -262,7 +262,7 @@ Scope {
             }
             // MPRIS positions are polled, not pushed
             Timer { interval: 1000; repeat: true; running: player.shown && (root.player?.isPlaying ?? false); onTriggered: root.player?.positionChanged() }
-            Timer { id: miniHide; interval: 1500; onTriggered: player.shown = false }
+            Timer { id: miniHide; interval: 1500; onTriggered: Popups.close("miniplayer") }
         }
     }
 }

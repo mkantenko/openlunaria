@@ -43,28 +43,26 @@ Scope {
         }
     }
 
-    property bool centerOpen: false
-    function toggleCenter() { centerOpen = !centerOpen; }
+    readonly property bool centerOpen: Popups.current === "notifications"
+    function toggleCenter() { Popups.toggle("notifications"); }
+    function closeCenter() { Popups.close("notifications"); }
 
     IpcHandler {
         target: "notifications"
         function toggle(): void { root.toggleCenter(); }
-        function close(): void { root.centerOpen = false; }
+        function close(): void { root.closeCenter(); }
     }
 
     Connections {
         target: Compositor
-        ignoreUnknownSignals: true
-        function onShellAction(name: string): void {
-            if (name === "notifications.toggle")
-                root.toggleCenter();
-        }
+        function onNotificationsToggle(): void { root.toggleCenter(); }
     }
 
     // Popups: sized exactly to the visible cards (blur is clipped to the surface).
+    // Hidden while any shell popup is open so toasts never overlap one.
     PanelWindow {
         id: popupWin
-        visible: root.popupCount > 0 && !root.centerOpen
+        visible: root.popupCount > 0 && Popups.current === ""
         anchors { right: true; bottom: true }
         margins { right: 15; bottom: 13 }
         implicitWidth: popups.width
@@ -106,9 +104,9 @@ Scope {
             onClearAll: root.clearAll()
             onOpenSettings: {
                 Quickshell.execDetached(["lunaria-app", "settings"]);
-                root.centerOpen = false;
+                root.closeCenter();
             }
-            Keys.onEscapePressed: root.centerOpen = false
+            Keys.onEscapePressed: root.closeCenter()
         }
     }
 }

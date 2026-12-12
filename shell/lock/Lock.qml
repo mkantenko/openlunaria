@@ -18,7 +18,7 @@ Scope {
     property bool failed: false
     property bool busy: false
 
-    function lock() { if (!sessionLock.locked) { root.reset(); sessionLock.locked = true; } }
+    function lock() { if (!sessionLock.locked) { Popups.closeAll(); root.reset(); sessionLock.locked = true; } }
     function reset() { pam.abort(); pending = ""; message = ""; failed = false; busy = false; }
 
     Connections {
