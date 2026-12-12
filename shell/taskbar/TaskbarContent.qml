@@ -36,7 +36,8 @@ Item {
     signal mediaClicked
     signal dndClicked
 
-    readonly property int margin: Theme.size.taskbarMargin
+    // Space drawn around the bar inside this item (0 when the window supplies it).
+    property int margin: Theme.size.taskbarMargin
     readonly property int barHeight: Theme.size.taskbarHeight
     implicitHeight: barHeight + margin
     implicitWidth: 1824
@@ -134,8 +135,6 @@ Item {
         height: root.barHeight
         radius: Theme.radius.taskbar
         color: Theme.colors.taskbarBg
-        border.width: 1
-        border.color: Theme.colors.glassStroke
     }
 
     // ---- left: launcher, divider, apps ----

@@ -72,7 +72,7 @@ Scope {
         color: "transparent"
         exclusionMode: ExclusionMode.Normal
         aboveWindows: true
-        WlrLayershell.namespace: "lunaria-popup"
+        WlrLayershell.namespace: "lunaria-notifications"
         WlrLayershell.layer: WlrLayer.Overlay
         WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
 
@@ -93,7 +93,7 @@ Scope {
         color: "transparent"
         exclusionMode: ExclusionMode.Normal
         aboveWindows: true
-        WlrLayershell.namespace: "lunaria-popup"
+        WlrLayershell.namespace: "lunaria-notification-center"
         WlrLayershell.layer: WlrLayer.Top
         WlrLayershell.keyboardFocus: WlrKeyboardFocus.OnDemand
 

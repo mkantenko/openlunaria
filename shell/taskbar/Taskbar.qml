@@ -132,8 +132,11 @@ Scope {
     PanelWindow {
         id: bar
         anchors { left: true; right: true; bottom: true }
-        implicitHeight: root.barHeight
-        exclusiveZone: root.barHeight
+        // The surface is just the bar; the floating gap is layer margin, so it neither shows
+        // nor takes input (the compositor adds the margin to the exclusive zone).
+        margins { left: Theme.size.taskbarMargin; right: Theme.size.taskbarMargin; bottom: Theme.size.taskbarMargin }
+        implicitHeight: Theme.size.taskbarHeight
+        exclusiveZone: Theme.size.taskbarHeight
         color: "transparent"
         WlrLayershell.layer: WlrLayer.Top
         WlrLayershell.namespace: "lunaria-taskbar"
@@ -142,6 +145,7 @@ Scope {
         TaskbarContent {
             id: content
             anchors.fill: parent
+            margin: 0
             entries: root.viewEntries
             layoutShort: Compositor.layoutShort
             volume: Audio.volume
@@ -159,7 +163,7 @@ Scope {
 
             onLauncherClicked: Compositor.launcherToggle()
             onEntryClicked: e => { preview.hide(); root.activateEntry(e); }
-            onEntryHovered: (e, cx) => preview.hover(e, cx)
+            onEntryHovered: (e, cx) => preview.hover(e, cx + Theme.size.taskbarMargin)
             onEntryUnhovered: preview.scheduleHide()
             onLayoutClicked: Compositor.layoutNext()
             onStatusClicked: Compositor.controlCenterToggle()
@@ -209,7 +213,7 @@ Scope {
         implicitHeight: card.implicitHeight
         color: "transparent"
         WlrLayershell.layer: WlrLayer.Top
-        WlrLayershell.namespace: "lunaria-popup"
+        WlrLayershell.namespace: "lunaria-preview"
         WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
 
         WindowPreviewContent {
@@ -237,7 +241,7 @@ Scope {
             implicitHeight: mini.implicitHeight
             color: "transparent"
             WlrLayershell.layer: WlrLayer.Top
-            WlrLayershell.namespace: "lunaria-popup"
+            WlrLayershell.namespace: "lunaria-miniplayer"
             WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
 
             MiniPlayerContent {

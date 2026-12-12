@@ -52,7 +52,7 @@ Scope {
         implicitWidth: content.implicitWidth
         implicitHeight: content.implicitHeight
         exclusionMode: ExclusionMode.Ignore
-        WlrLayershell.namespace: "lunaria-popup"
+        WlrLayershell.namespace: "lunaria-power"
         WlrLayershell.layer: WlrLayer.Overlay
         WlrLayershell.keyboardFocus: WlrKeyboardFocus.Exclusive
 

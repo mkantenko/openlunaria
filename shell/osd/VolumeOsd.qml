@@ -24,11 +24,13 @@ Scope {
         visible: root.shown
         anchors { bottom: true }
         margins { bottom: 111 }
+        // Without this the OSD reserves its own height and pushes other bottom popups up.
+        exclusionMode: ExclusionMode.Ignore
         implicitWidth: osd.implicitWidth
         implicitHeight: osd.implicitHeight
         color: "transparent"
         WlrLayershell.layer: WlrLayer.Overlay
-        WlrLayershell.namespace: "lunaria-popup"
+        WlrLayershell.namespace: "lunaria-osd"
         WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
         mask: Region {}   // never intercept input
 

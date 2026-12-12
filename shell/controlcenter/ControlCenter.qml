@@ -52,11 +52,13 @@ Scope {
         visible: root.shown
         anchors { bottom: true; right: true }
         margins { bottom: 107; right: 15 }
+        // Margins count from the screen edge, not from above the taskbar's reserved zone.
+        exclusionMode: ExclusionMode.Ignore
         implicitWidth: card.implicitWidth
         implicitHeight: card.implicitHeight
         color: "transparent"
         WlrLayershell.layer: WlrLayer.Overlay
-        WlrLayershell.namespace: "lunaria-popup"
+        WlrLayershell.namespace: "lunaria-controlcenter"
         WlrLayershell.keyboardFocus: WlrKeyboardFocus.OnDemand
 
         ControlCenterContent {
