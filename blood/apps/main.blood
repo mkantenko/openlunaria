@@ -9,8 +9,9 @@ fn run() -> u8 needs { Sys, std.Unsafe } {
         "calculator" => calculator()
         "notes" => notes()
         "clock" => clock(args.len() > 1 && args[1] == "--wait")
+        "terminal" => return terminal(args)
         _ => {
-            kit.log("usage: lunaria-app calculator|clock|notes")
+            kit.log("usage: lunaria-app calculator|clock|notes|terminal")
             return 2
         }
     }

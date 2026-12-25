@@ -424,6 +424,13 @@ pub fn Ui.text(mut u: Ui, text: str, font: Font) {
     u.texts.push(Words { text: text.clone(), font: f, lines: [] })
     u.nodes[n.to_u64()].text = u.texts.len().to_u32()
 }
+/// A line of text at a point of the box being built, wherever its neighbours are.
+pub fn Ui.text_at(mut u: Ui, x: f64, y: f64, text: str, font: Font) {
+    u.text(text, font)
+    let n = u.nodes.len() - 1
+    u.nodes[n].b.x = x
+    u.nodes[n].b.y = y
+}
 /// Width of a line of text.
 pub fn Ui.measure(mut u: Ui, text: str, font: Font) -> f64 needs { Sys, std.Unsafe } {
     let k = u.surfs[u.si].scale

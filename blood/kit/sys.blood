@@ -35,6 +35,7 @@ pub extern service C {
     fn spawn_actions_init(p: u64) -> i32 = "posix_spawn_file_actions_init";
     fn spawn_actions_destroy(p: u64) -> i32 = "posix_spawn_file_actions_destroy";
     fn spawn_actions_dup(p: u64, from: i32, to: i32) -> i32 = "posix_spawn_file_actions_adddup2";
+    fn spawn_actions_open(p: u64, fd: i32, path: std.ffi.CStr, flags: i32, mode: u32) -> i32 = "posix_spawn_file_actions_addopen";
     fn spawn_attr_init(p: u64) -> i32 = "posix_spawnattr_init";
     fn spawn_attr_destroy(p: u64) -> i32 = "posix_spawnattr_destroy";
     fn spawn_attr_flags(p: u64, flags: i16) -> i32 = "posix_spawnattr_setflags";
@@ -52,6 +53,8 @@ pub extern service Xkb {
     fn state_update_mask(st: u64, d: u32, la: u32, lo: u32, dl: u32, lal: u32, lol: u32) -> u32 = "xkb_state_update_mask";
     fn state_sym(st: u64, key: u32) -> u32 = "xkb_state_key_get_one_sym";
     fn state_mod(st: u64, name: std.ffi.CStr, what: i32) -> i32 = "xkb_state_mod_name_is_active";
+    fn layouts(map: u64, key: u32) -> u32 = "xkb_keymap_num_layouts_for_key";
+    fn syms_at(map: u64, key: u32, layout: u32, level: u32, out: u64) -> i32 = "xkb_keymap_key_get_syms_by_level";
     fn sym_to_char(sym: u32) -> u32 = "xkb_keysym_to_utf32";
     fn compose_table(ctx: u64, locale: std.ffi.CStr, flags: i32) -> u64 = "xkb_compose_table_new_from_locale";
     fn compose_state(table: u64, flags: i32) -> u64 = "xkb_compose_state_new";

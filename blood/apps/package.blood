@@ -6,6 +6,6 @@ Package {
     entry: "apps.main"
     deps: [Dep { name: "kit", allow_ffi: true }]
     ffi: .Some { value: Ffi {
-        symbols: ["flock", "mkfifo", "timerfd_*", "localtime_r", "setenv", "snprintf", "time", "tzset", "unsetenv"]
+        symbols: ["chdir", "grantpt", "ioctl", "posix_openpt", "ptsname", "unlockpt", "flock", "mkfifo", "timerfd_*", "localtime_r", "setenv", "snprintf", "time", "tzset", "unsetenv"]
     } }
 }

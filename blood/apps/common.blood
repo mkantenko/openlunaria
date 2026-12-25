@@ -8,6 +8,12 @@ pub extern service C {
     fn time(out: u64) -> i64 = "time";
     fn localtime_r(@ptr t: [i64], tm: u64) -> u64 = "localtime_r";
     fn flock(fd: i32, how: i32) -> i32 = "flock";
+    fn posix_openpt(flags: i32) -> i32 = "posix_openpt";
+    fn grantpt(fd: i32) -> i32 = "grantpt";
+    fn unlockpt(fd: i32) -> i32 = "unlockpt";
+    fn ptsname(fd: i32) -> u64 = "ptsname";
+    fn ioctl(fd: i32, what: u64, ...arg: u64) -> i32 = "ioctl";
+    fn chdir(path: std.ffi.CStr) -> i32 = "chdir";
     fn mkfifo(path: std.ffi.CStr, mode: u32) -> i32 = "mkfifo";
     fn timerfd_create(clock: i32, flags: i32) -> i32 = "timerfd_create";
     fn timerfd_settime(fd: i32, flags: i32, @ptr spec: [i64], old: u64) -> i32 = "timerfd_settime";
@@ -84,3 +90,5 @@ fn trash(paths: Vec<str>) -> bool needs { Sys, std.Unsafe } {
     kit.finish(kit.start(argv, [])) == 0
 }
 fn exists(path: str) -> bool needs { Sys } { kit.exists(path) }
+/// This program, to start another of its apps.
+fn own_path() -> str needs { std.sys.Fs } { (try std.sys.Fs.read_link("/proc/self/exe")).ok() ?? "lunaria-app" }

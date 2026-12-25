@@ -251,8 +251,28 @@ fn Ui.type_key(mut u: Ui, code: u32, again: bool) needs { Sys, std.Unsafe } {
     if sym == 0xfe20 { sym = KEY_TAB }
     if sym >= 0xff95 && sym <= 0xff9c { sym = [KEY_HOME, KEY_LEFT, KEY_UP, KEY_RIGHT, KEY_DOWN, KEY_PAGE_UP, KEY_PAGE_DOWN, KEY_END][(sym - 0xff95).to_u64()] }
     if sym == 0xff9f { sym = KEY_DELETE }
-    if ctrl || alt { text = "" }
+    if ctrl || alt {
+        text = ""
+        // Shortcuts are Latin letters, whatever layout is on.
+        if sym > 0x7e && Xkb.sym_to_char(sym) > 0x7e { sym = u.latin_sym(code, sym) }
+    }
     u.put(u.seat.keys, In { act: .Key, x: u.seat.x, y: u.seat.y, code: sym, text, ctrl, shift, alt, again })
+}
+
+/// What a key types in the first layout that has a Latin character on it.
+fn Ui.latin_sym(u: Ui, code: u32, none: u32) -> u32 needs { Sys, std.Unsafe } {
+    let out = zalloc(8)
+    let hit = none
+    for i in 0..Xkb.layouts(u.seat.map, code) {
+        if Xkb.syms_at(u.seat.map, code, i, 0, out) < 1 { continue }
+        let s = rd32(rd64(out))
+        if s > 32 && s < 127 {
+            hit = s
+            break
+        }
+    }
+    C.free(out)
+    hit
 }
 
 // ---- clipboard ----

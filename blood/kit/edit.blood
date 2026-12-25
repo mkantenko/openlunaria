@@ -59,16 +59,15 @@ fn Ui.edit(mut u: Ui, mut text: str, mut m: Mem, lines: bool, secret: bool) -> b
         let code = u.input.code
         let ctrl = u.input.ctrl
         let shift = u.input.shift
-        // Letters with Ctrl, whatever the layout calls them.
-        if ctrl && (code == 'a' || code == 0x6c6 || code == 0x6e6) {
+        if ctrl && code == 'a' {
             m.sel = 0
             m.cur = text.len()
-        } else if ctrl && (code == 'c' || code == 0x6d3 || code == 'x' || code == 0x6de) {
+        } else if ctrl && (code == 'c' || code == 'x') {
             if !secret && a < b {
                 u.to_clipboard(text[a..b].clone())
-                put = code == 'x' || code == 0x6de
+                put = code == 'x'
             }
-        } else if ctrl && (code == 'v' || code == 0x6cd) {
+        } else if ctrl && code == 'v' {
             u.from_clipboard()
         } else if code == KEY_BACKSPACE || code == KEY_DELETE {
             put = true
