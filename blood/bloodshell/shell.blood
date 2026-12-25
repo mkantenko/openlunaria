@@ -353,11 +353,17 @@ fn Shell.settle_popup(mut s: Shell, mut u: kit.Ui) needs { Sys, std.Unsafe } {
 
 // ---- applications ----
 
+/// `zenity` for `org.gnome.Zenity`: what an icon is called when the desktop entry names none.
+priv fn last_part(id: str) -> str {
+    let out = id.clone()
+    for p in id.split(".") { out = p.clone() }
+    out.lower()
+}
 /// Name and icon for an app id, from its desktop entry.
 fn Shell.about(mut s: Shell, app: str) -> Known needs { Sys } {
     if s.known.get_view(app) is .Some(k) { return Known { id: k.id.clone(), name: k.name.clone(), icon: k.icon.clone() } }
     let k = Known { id: app.clone(), name: app.clone(), icon: app.clone() }
-    if xdg.app_of_window(app) is .Some(e) { k = Known { id: e.id.clone(), name: e.name.clone(), icon: if e.icon.is_empty() { app.clone() } else { e.icon.clone() } } }
+    if xdg.app_of_window(app) is .Some(e) { k = Known { id: e.id.clone(), name: e.name.clone(), icon: if e.icon.is_empty() { last_part(app) } else { e.icon.clone() } } }
     if after(app, "lunaria-") is .Some(own) { k.icon = "lunaria:$own" }
     s.known.insert(app.clone(), Known { id: k.id.clone(), name: k.name.clone(), icon: k.icon.clone() })
     k
