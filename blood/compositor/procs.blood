@@ -78,7 +78,7 @@ pub fn start_session(mut c: Comp, bare: bool) needs { Sys, std.Unsafe } {
     put_env(c"DISPLAY", x)
     c.procs.kids.push(Kid { name: "xwayland-satellite", argv: ["xwayland-satellite", x], starts: [], retry: 1 })
     let shell = env(c"LUNARIA_SHELL_CMD")
-    c.procs.kids.push(Kid { name: "shell", argv: ["sh", "-c", if shell.is_empty() { "exec qs -c lunaria" } else { shell }], starts: [], retry: 1 })
+    c.procs.kids.push(Kid { name: "shell", argv: ["sh", "-c", if shell.is_empty() { "exec bloodshell" } else { shell }], starts: [], retry: 1 })
     if c.backend is .Drm { for line in c.cfg.spawn { spawn_command(line) } }
 }
 
