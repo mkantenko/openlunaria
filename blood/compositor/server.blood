@@ -1,0 +1,456 @@
+/// The Wayland wire protocol, server side: connections, message decoding, object ids, globals.
+namespace lunaria
+
+const SERVER_IDS: u32 = 0xff000000
+/// A client that lets this much pile up unread is not coming back.
+const MAX_OUTBOX: u64 = 8388608
+
+/// Decoded request arguments: one slot per argument in `u`. A string or array slot holds its
+/// index in `s` or `data`; an untyped new id takes three slots (interface name, version, id).
+pub struct Args { u: [u32; 16], s: Vec<str>, data: Vec<Vec<u8>>, bad: bool = false }
+
+pub fn Args.i(a: Args, n: u64) -> i32 { a.u[n].to_i32() }
+/// A 24.8 fixed-point argument.
+pub fn Args.f(a: Args, n: u64) -> f64 { a.u[n].to_i32().to_f64() / 256.0 }
+pub fn Args.str(a: Args, n: u64) -> str { if a.u[n] == 0xffffffff { "" } else { a.s[a.u[n].to_u64()].clone() } }
+
+pub fn fixed(v: f64) -> u32 { (v * 256.0).round().to_i32().to_u32() }
+
+priv fn le32(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24)
+}
+
+/// Decodes `b` by `sig`; `bad` is set when the message is malformed or its descriptors are missing.
+priv fn decode(b: [u8], sig: str, mut fds: Vec<i32>, mut fd_at: u64) -> Args {
+    let a = Args { u: [0; 16], s: [], data: [] }
+    let at: u64 = 0
+    let n: u64 = 0
+    for i in 0..sig.len() {
+        let k = sig.byte(i)
+        if k == '~' { continue }
+        if k == 'h' {
+            if fd_at >= fds.len() {
+                a.bad = true
+                return a
+            }
+            a.u[n] = fds[fd_at].to_u32()
+            // The handler owns it now.
+            fds[fd_at] = -1
+            fd_at += 1
+            n += 1
+            continue
+        }
+        if at + 4 > b.len() {
+            a.bad = true
+            return a
+        }
+        let v = le32(b, at)
+        at += 4
+        if k == 's' || k == 'S' || k == 'a' || k == 'N' {
+            let len = v.to_u64()
+            let padded = (len + 3) & ~3u64
+            if len > b.len() || at + padded > b.len() || (len == 0 && (k == 's' || k == 'N')) {
+                a.bad = true
+                return a
+            }
+            if k == 'a' {
+                let bytes = std.bytes.Bytes.new()
+                bytes.push_bytes(b[at..at + len])
+                a.u[n] = a.data.len().to_u32()
+                a.data.push(std.bytes.Bytes.into_vec(move bytes))
+            } else if len == 0 {
+                a.u[n] = 0xffffffff
+            } else {
+                a.u[n] = a.s.len().to_u32()
+                a.s.push(std.text.from_utf8_lossy(b[at..at + len - 1]))
+            }
+            at += padded
+            n += 1
+            if k == 'N' {
+                if at + 8 > b.len() {
+                    a.bad = true
+                    return a
+                }
+                a.u[n] = le32(b, at)
+                a.u[n + 1] = le32(b, at + 4)
+                at += 8
+                n += 2
+            }
+            continue
+        }
+        if (k == 'o' || k == 'n') && v == 0 {
+            a.bad = true
+            return a
+        }
+        a.u[n] = v
+        n += 1
+    }
+    a
+}
+
+// ---- sending ----
+
+/// Variable-length event body.
+pub struct Msg { b: std.bytes.Bytes }
+pub fn Msg.new() -> Msg { Msg { b: std.bytes.Bytes.new() } }
+pub fn Msg.u(mut m: Msg, v: u32) { m.b.push_u32_le(v) }
+pub fn Msg.i(mut m: Msg, v: i32) { m.b.push_u32_le(v.to_u32()) }
+pub fn Msg.s(mut m: Msg, s: str) {
+    m.b.push_u32_le((s.len() + 1).to_u32())
+    m.b.push_str(s)
+    m.b.push_byte(0)
+    while m.b.len() % 4 != 0 { m.b.push_byte(0) }
+}
+pub fn Msg.a(mut m: Msg, data: [u8]) {
+    m.b.push_u32_le(data.len().to_u32())
+    m.b.push_bytes(data)
+    while m.b.len() % 4 != 0 { m.b.push_byte(0) }
+}
+
+pub fn Comp.alive(c: Comp, r: Res) -> bool { r.id != 0 && c.clients.ok(r.cl) && !c.clients.items[ix(r.cl)].dying }
+
+/// Queues an event whose arguments are all plain words.
+pub fn ev(mut c: Comp, r: Res, op: u32, args: [u32]) {
+    if !c.alive(r) { return }
+    let i = ix(r.cl)
+    c.clients.items[i].out.push_u32_le(r.id)
+    c.clients.items[i].out.push_u32_le(((8 + args.len() * 4).to_u32() << 16) | op)
+    for v in args { c.clients.items[i].out.push_u32_le(v) }
+}
+pub fn ev_msg(mut c: Comp, r: Res, op: u32, m: Msg) {
+    if !c.alive(r) { return }
+    let i = ix(r.cl)
+    c.clients.items[i].out.push_u32_le(r.id)
+    c.clients.items[i].out.push_u32_le(((8 + m.b.len()).to_u32() << 16) | op)
+    c.clients.items[i].out.push_bytes(m.b)
+}
+pub fn ev_str(mut c: Comp, r: Res, op: u32, s: str) {
+    let m = Msg.new()
+    m.s(s)
+    ev_msg(mut c, r, op, m)
+}
+/// Attaches `fd` to the client's next event; it is closed once sent.
+pub fn give_fd(mut c: Comp, cl: u32, fd: i32) needs { Sys } {
+    if c.alive(Res { cl, id: 1 }) { c.clients.items[ix(cl)].out_fds.push(fd) } else { let _ = C.close(fd) }
+}
+
+/// Reports a protocol error; the client is dropped once it has been told.
+pub fn protocol_error(mut c: Comp, r: Res, code: u32, text: str) needs { Sys } {
+    if !c.alive(r) { return }
+    log("client error on ${INTERFACE_NAMES[c.obj(r.cl, r.id).iface.to_u64()]}@${r.id}: $text")
+    let m = Msg.new()
+    m.u(r.id)
+    m.u(code)
+    m.s(text)
+    ev_msg(mut c, Res { cl: r.cl, id: 1 }, WL_DISPLAY_E_ERROR, m)
+    c.clients.items[ix(r.cl)].dying = true
+}
+
+pub fn next_serial(mut c: Comp) -> u32 {
+    c.serial = c.serial.wrapping_add(1)
+    if c.serial == 0 { c.serial = 1 }
+    c.serial
+}
+
+/// Writes out what is queued. Events that don't fit wait for the socket to drain.
+pub fn flush_client(mut c: Comp, cl: u32) needs { Sys, std.Unsafe } {
+    let i = ix(cl)
+    while c.clients.items[i].out.len() > 0 {
+        let fds: Vec<i32> = []
+        let rest: Vec<i32> = []
+        for k in 0..c.clients.items[i].out_fds.len() {
+            if k < CMSG_MAX { fds.push(c.clients.items[i].out_fds[k]) } else { rest.push(c.clients.items[i].out_fds[k]) }
+        }
+        // With many descriptors, send one byte range per batch so none is lost.
+        let len = c.clients.items[i].out.len()
+        let part = if rest.len() > 0 { 4 } else { len }
+        let sent = send_with_fds(c.clients.items[i].fd, c.clients.items[i].out.view_of()[0..part], fds)
+        if sent <= 0 {
+            if len > MAX_OUTBOX { c.clients.items[i].dying = true }
+            if !c.clients.items[i].waiting_write {
+                c.clients.items[i].waiting_write = true
+                epoll_set(c.ep, 3, c.clients.items[i].fd, EPOLLIN | EPOLLOUT, tag_of(TAG_CLIENT, cl))
+            }
+            return
+        }
+        for fd in fds { let _ = C.close(fd) }
+        c.clients.items[i].out_fds = move rest
+        let left = std.bytes.Bytes.new()
+        if sent.to_u64() < len { left.push_bytes(c.clients.items[i].out.view_of()[sent.to_u64()..len]) }
+        if left.is_empty() { c.clients.items[i].out.clear() } else { c.clients.items[i].out = move left }
+    }
+    if c.clients.items[i].waiting_write {
+        c.clients.items[i].waiting_write = false
+        epoll_set(c.ep, 3, c.clients.items[i].fd, EPOLLIN, tag_of(TAG_CLIENT, cl))
+    }
+}
+
+pub fn flush_all(mut c: Comp) needs { Sys, std.Unsafe } {
+    for cl in c.clients.all() {
+        flush_client(mut c, cl)
+        if c.clients.items[ix(cl)].dying { drop_client(mut c, cl) }
+    }
+}
+
+// ---- objects ----
+
+pub fn Comp.obj(c: Comp, cl: u32, id: u32) -> Obj {
+    if !c.clients.ok(cl) { return Obj {} }
+    let i = ix(cl)
+    if id >= SERVER_IDS {
+        let k = (id - SERVER_IDS).to_u64()
+        return if k < c.clients.items[i].server_objs.len() { c.clients.items[i].server_objs[k] } else { Obj {} }
+    }
+    if id.to_u64() < c.clients.items[i].objs.len() { c.clients.items[i].objs[id.to_u64()] } else { Obj {} }
+}
+/// Handle behind an object argument, or 0 unless it is an `iface`.
+pub fn Comp.arg(c: Comp, r: Res, id: u32, iface: u32) -> u32 {
+    let o = c.obj(r.cl, id)
+    if o.used && o.iface == iface { o.h } else { 0 }
+}
+pub fn set_obj(mut c: Comp, r: Res, h: u32, aux: u32) {
+    let i = ix(r.cl)
+    if !c.clients.ok(r.cl) { return }
+    if r.id >= SERVER_IDS {
+        let k = (r.id - SERVER_IDS).to_u64()
+        c.clients.items[i].server_objs[k].h = h
+        c.clients.items[i].server_objs[k].aux = aux
+    } else {
+        c.clients.items[i].objs[r.id.to_u64()].h = h
+        c.clients.items[i].objs[r.id.to_u64()].aux = aux
+    }
+}
+
+/// Registers the object a client created as `id`.
+pub fn new_obj(mut c: Comp, parent: Res, id: u32, iface: u32, h: u32) -> Res needs { Sys } {
+    let r = Res { cl: parent.cl, id, ver: parent.ver }
+    let i = ix(r.cl)
+    let n = c.clients.items[i].objs.len()
+    let o = Obj { used: true, iface, ver: r.ver, h }
+    if id != 0 && id.to_u64() < n && !c.clients.items[i].objs[id.to_u64()].used {
+        c.clients.items[i].objs[id.to_u64()] = o
+    } else if id.to_u64() == n {
+        c.clients.items[i].objs.push(o)
+    } else {
+        protocol_error(mut c, Res { cl: r.cl, id: 1 }, WL_DISPLAY_ERROR_INVALID_OBJECT, "invalid new id $id")
+    }
+    r
+}
+
+/// Creates an object on the server's side of the id space.
+pub fn server_obj(mut c: Comp, parent: Res, iface: u32, h: u32) -> Res {
+    let o = Obj { used: true, iface, ver: parent.ver, h }
+    let i = ix(parent.cl)
+    for k in 0..c.clients.items[i].server_objs.len() {
+        if !c.clients.items[i].server_objs[k].used {
+            c.clients.items[i].server_objs[k] = o
+            return Res { cl: parent.cl, id: SERVER_IDS + k.to_u32(), ver: parent.ver }
+        }
+    }
+    c.clients.items[i].server_objs.push(o)
+    Res { cl: parent.cl, id: SERVER_IDS + (c.clients.items[i].server_objs.len() - 1).to_u32(), ver: parent.ver }
+}
+
+/// Ends an object: frees what it stood for and lets the client reuse the id.
+pub fn end_obj(mut c: Comp, r: Res) needs { Sys, std.Unsafe } {
+    let o = c.obj(r.cl, r.id)
+    if !o.used { return }
+    let i = ix(r.cl)
+    if r.id >= SERVER_IDS {
+        c.clients.items[i].server_objs[(r.id - SERVER_IDS).to_u64()] = Obj {}
+    } else {
+        c.clients.items[i].objs[r.id.to_u64()] = Obj {}
+        ev(mut c, Res { cl: r.cl, id: 1 }, WL_DISPLAY_E_DELETE_ID, [r.id])
+    }
+    object_gone(mut c, Res { cl: r.cl, id: r.id, ver: o.ver }, o)
+}
+
+// ---- connections ----
+
+pub const TAG_LISTEN: u64 = 1
+pub const TAG_CLIENT: u64 = 2
+pub const TAG_SIGNAL: u64 = 3
+pub const TAG_HOST: u64 = 4
+pub const TAG_IPC_LISTEN: u64 = 5
+pub const TAG_IPC: u64 = 6
+pub const TAG_DRM: u64 = 7
+pub const TAG_INPUT: u64 = 8
+pub const TAG_SEAT: u64 = 9
+pub const TAG_UDEV: u64 = 10
+pub const TAG_BUS: u64 = 11
+
+pub fn tag_of(kind: u64, h: u32) -> u64 { (kind << 32) | h.to_u64() }
+
+/// Listens on the first free `wayland-N`; answers false when none can be had.
+pub fn open_socket(mut c: Comp, runtime_dir: str) -> bool needs { Sys, std.Unsafe } {
+    for n in 1..100 {
+        let name = "wayland-$n"
+        let path = "$runtime_dir/$name"
+        // Every compositor holds a flock on the lock file while it runs. The name is also
+        // taken if anything answers there: its socket must never be removed.
+        let lock = open_lock("$path.lock")
+        if lock < 0 { continue }
+        if C.flock(lock, 6) < 0 || answers(path) {
+            let _ = C.close(lock)
+            continue
+        }
+        unlink(path)
+        let fd = listen_unix(path)
+        if fd < 0 {
+            let _ = C.close(lock)
+            continue
+        }
+        c.listener = fd
+        c.socket = name
+        epoll_set(c.ep, 1, fd, EPOLLIN, tag_of(TAG_LISTEN, 0))
+        return true
+    }
+    false
+}
+
+/// Whether a program is listening on the socket at `path`.
+priv fn answers(path: str) -> bool needs { Sys } {
+    let fd = C.socket(1, 0x80801, 0)
+    let addr = unix_addr(path)
+    let ok = C.connect(fd, addr, addr.len().to_u32()) == 0
+    let _ = C.close(fd)
+    ok
+}
+
+pub fn listen_unix(path: str) -> i32 needs { Sys } {
+    let fd = C.socket(1, 0x80801, 0)
+    let addr = unix_addr(path)
+    if C.bind(fd, addr, addr.len().to_u32()) < 0 || C.listen(fd, 64) < 0 {
+        let _ = C.close(fd)
+        return -1
+    }
+    fd
+}
+
+pub fn accept_clients(mut c: Comp) needs { Sys, std.Unsafe } {
+    while true {
+        let fd = C.accept4(c.listener, 0, 0, 0x80800)
+        if fd < 0 { return }
+        let objs: Vec<Obj> = [Obj {}, Obj { used: true, iface: I_WL_DISPLAY, ver: 1 }]
+        let cl = c.clients.add(Client { fd, inbuf: std.bytes.Bytes.new(), in_fds: [], out: std.bytes.Bytes.new(), out_fds: [], objs: move objs, server_objs: [] })
+        epoll_set(c.ep, 1, fd, EPOLLIN, tag_of(TAG_CLIENT, cl))
+    }
+}
+
+pub fn drop_client(mut c: Comp, cl: u32) needs { Sys, std.Unsafe } {
+    if !c.clients.ok(cl) { return }
+    let i = ix(cl)
+    c.clients.items[i].dying = true
+    // Newest first, so roles go before the surfaces they were given to.
+    let id = c.clients.items[i].objs.len()
+    while id > 2 {
+        id -= 1
+        end_obj(mut c, Res { cl, id: id.to_u32() })
+    }
+    for k in 0..c.clients.items[i].server_objs.len() { end_obj(mut c, Res { cl, id: SERVER_IDS + k.to_u32() }) }
+    let fd = c.clients.items[i].fd
+    epoll_set(c.ep, 2, fd, 0, 0)
+    let _ = C.close(fd)
+    for f in c.clients.items[i].in_fds { if f >= 0 { let _ = C.close(f) } }
+    for f in c.clients.items[i].out_fds { let _ = C.close(f) }
+    c.clients.drop(cl, Client { inbuf: std.bytes.Bytes.new(), in_fds: [], out: std.bytes.Bytes.new(), out_fds: [], objs: [], server_objs: [] })
+}
+
+pub fn read_client(mut c: Comp, cl: u32) needs { Sys, std.Unsafe } {
+    if !c.clients.ok(cl) { return }
+    let i = ix(cl)
+    let buf = std.mem.replace(mut c.clients.items[i].inbuf, std.bytes.Bytes.new())
+    let fds = std.mem.replace(mut c.clients.items[i].in_fds, [])
+    let got = recv_with_fds(c.clients.items[i].fd, mut buf, mut fds)
+    if got == 0 {
+        c.clients.items[i].in_fds = move fds
+        drop_client(mut c, cl)
+        return
+    }
+    let at: u64 = 0
+    let fd_at: u64 = 0
+    while c.clients.ok(cl) && !c.clients.items[i].dying && buf.len() - at >= 8 {
+        let id = le32(buf, at)
+        let word = le32(buf, at + 4)
+        let size = (word >> 16).to_u64()
+        let op = word & 0xffff
+        if size < 8 || size % 4 != 0 {
+            c.clients.items[i].dying = true
+            break
+        }
+        if buf.len() - at < size { break }
+        let o = c.obj(cl, id)
+        let r = Res { cl, id, ver: o.ver }
+        if !o.used {
+            protocol_error(mut c, Res { cl, id: 1 }, WL_DISPLAY_ERROR_INVALID_OBJECT, "no object $id")
+            break
+        }
+        let sig_at = REQUEST_BASE[o.iface.to_u64()] + op.to_u64()
+        if sig_at >= REQUEST_BASE[o.iface.to_u64() + 1] {
+            protocol_error(mut c, r, WL_DISPLAY_ERROR_INVALID_METHOD, "no request $op")
+            break
+        }
+        let sig = REQUEST_SIGNATURES[sig_at]
+        let a = decode(buf.view_of()[at + 8..at + size], sig, mut fds, mut fd_at)
+        if a.bad {
+            protocol_error(mut c, r, WL_DISPLAY_ERROR_INVALID_METHOD, "malformed request $op")
+            break
+        }
+        request(mut c, r, o, op, a)
+        if sig.starts_with("~") && c.clients.ok(cl) { end_obj(mut c, r) }
+        at += size
+    }
+    if !c.clients.ok(cl) { return }
+    let rest = std.bytes.Bytes.new()
+    if at < buf.len() { rest.push_bytes(buf.view_of()[at..buf.len()]) }
+    c.clients.items[i].inbuf = move rest
+    let left: Vec<i32> = []
+    for k in fd_at..fds.len() { left.push(fds[k]) }
+    c.clients.items[i].in_fds = move left
+}
+
+// ---- display and registry ----
+
+pub fn add_global(mut c: Comp, iface: u32, ver: u32, h: u32) -> u32 {
+    c.globals.push(Global { iface, ver, h, live: true })
+    let name = c.globals.len().to_u32()
+    for r in c.registries.clone() { announce(mut c, r, name) }
+    name
+}
+priv fn announce(mut c: Comp, r: Res, name: u32) {
+    let g = (name - 1).to_u64()
+    let m = Msg.new()
+    m.u(name)
+    m.s(INTERFACE_NAMES[c.globals[g].iface.to_u64()])
+    m.u(c.globals[g].ver)
+    ev_msg(mut c, r, WL_REGISTRY_E_GLOBAL, m)
+}
+pub fn remove_global(mut c: Comp, name: u32) {
+    if name == 0 { return }
+    c.globals[(name - 1).to_u64()].live = false
+    for r in c.registries.clone() { ev(mut c, r, WL_REGISTRY_E_GLOBAL_REMOVE, [name]) }
+}
+
+pub fn on_display(mut c: Comp, r: Res, op: u32, a: Args) needs { Sys, std.Unsafe } {
+    if op == WL_DISPLAY_SYNC {
+        let cb = new_obj(mut c, r, a.u[0], I_WL_CALLBACK, 0)
+        ev(mut c, cb, WL_CALLBACK_E_DONE, [c.serial])
+        end_obj(mut c, cb)
+    } else {
+        let reg = new_obj(mut c, r, a.u[0], I_WL_REGISTRY, 0)
+        c.registries.push(reg)
+        for g in 0..c.globals.len() { if c.globals[g].live { announce(mut c, reg, (g + 1).to_u32()) } }
+    }
+}
+
+pub fn on_registry(mut c: Comp, r: Res, a: Args) needs { Sys, std.Unsafe } {
+    let g = a.u[0].to_u64()
+    if g == 0 || g > c.globals.len() || a.str(1) != INTERFACE_NAMES[c.globals[g - 1].iface.to_u64()] || a.u[2] == 0 || a.u[2] > c.globals[g - 1].ver {
+        protocol_error(mut c, r, 0, "invalid bind")
+        return
+    }
+    let iface = c.globals[g - 1].iface
+    let h = c.globals[g - 1].h
+    let o = new_obj(mut c, Res { cl: r.cl, id: r.id, ver: a.u[2] }, a.u[3], iface, h)
+    if c.globals[g - 1].live { bound(mut c, o, iface, h) }
+}

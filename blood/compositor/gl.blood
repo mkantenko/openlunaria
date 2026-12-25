@@ -1,0 +1,682 @@
+/// OpenGL ES renderer: buffer import, the draw list, and the blur.
+///
+/// Images hold the top row first, so output pixels, scissors and texture rows all count downward
+/// and nothing is ever flipped.
+namespace lunaria
+
+const TEX_2D: u32 = 0x0DE1
+const TEX_EXT: u32 = 0x8D65
+const FBO: u32 = 0x8D40
+const MOD_INVALID: u64 = 0x00ffffffffffffff
+
+@derive(Copy)
+pub struct FormatMod { format: u32, modifier: u64, external: bool }
+
+/// A linked program and its uniforms; ones a shader lacks are -1, which GL ignores.
+@derive(Copy)
+pub struct Prog {
+    id: u32 = 0
+    dst: i32 = -1
+    turn: i32 = -1
+    off: i32 = -1
+    um: i32 = -1
+    vm: i32 = -1
+    alpha: i32 = -1
+    opaque: i32 = -1
+    clip: i32 = -1
+    radius: i32 = -1
+    color: i32 = -1
+    par1: i32 = -1
+    col2: i32 = -1
+    par2: i32 = -1
+    src: i32 = -1
+    limit: i32 = -1
+    texel: i32 = -1
+    area: i32 = -1
+}
+
+@derive(Copy)
+pub struct Target { tex: u32 = 0, fbo: u32 = 0, w: i32 = 0, h: i32 = 0 }
+
+pub struct Gl {
+    dpy: u64 = 0
+    ctx: u64 = 0
+    gbm: u64 = 0
+    fd: i32 = -1
+    device: u64 = 0
+    formats: Vec<FormatMod>
+    f_image: u64 = 0
+    f_fence: u64 = 0
+    image: Prog
+    image_ext: Prog
+    solid: Prog
+    shadow: Prog
+    ring: Prog
+    down: Prog
+    up: Prog
+    mix: Prog
+    staging: u64 = 0
+    staging_len: u64 = 0
+    /// Shrinking scratch images for the blur, shared by every surface.
+    levels: Vec<Target>
+}
+pub fn Gl.new() -> Gl {
+    Gl { formats: [], image: Prog {}, image_ext: Prog {}, solid: Prog {}, shadow: Prog {}, ring: Prog {}, down: Prog {}, up: Prog {}, mix: Prog {}, levels: [] }
+}
+
+// ---- shaders ----
+
+const VERTEX: str = r"#version 300 es
+uniform vec4 dst;
+uniform vec4 turn;
+uniform vec2 off;
+out highp vec2 p;
+out highp vec2 q;
+void main() {
+    q = vec2(float(gl_VertexID & 1), float(gl_VertexID >> 1));
+    p = dst.xy + q * dst.zw;
+    gl_Position = vec4(turn.xy * p.x + turn.zw * p.y + off, 0.0, 1.0);
+}
+"
+
+const COMMON: str = r"
+precision highp float;
+in vec2 p;
+in vec2 q;
+out vec4 o;
+uniform float alpha;
+uniform vec4 clip;
+uniform float radius;
+float round_box(vec2 at, vec2 hs, float r) {
+    vec2 d = abs(at) - hs + r;
+    return length(max(d, 0.0)) + min(max(d.x, d.y), 0.0) - r;
+}
+float mask() {
+    if (clip.z <= 0.0) return 1.0;
+    vec2 hs = clip.zw * 0.5;
+    return clamp(0.5 - round_box(p - clip.xy - hs, hs, radius), 0.0, 1.0);
+}
+"
+
+const IMAGE: str = r"
+uniform vec3 um;
+uniform vec3 vm;
+uniform float opaque;
+void main() {
+    vec3 at = vec3(q, 1.0);
+    vec4 c = texture(tex, vec2(dot(um, at), dot(vm, at)));
+    c.a = max(c.a, opaque);
+    o = c * (alpha * mask());
+}
+"
+
+const SOLID: str = r"
+uniform vec4 color;
+void main() { o = color * (alpha * mask()); }
+"
+
+// Two Gaussian drop shadows of the rounded rectangle `clip`; nothing is drawn under it.
+const SHADOW: str = r"
+uniform vec4 color;
+uniform vec3 par1;
+uniform vec4 col2;
+uniform vec3 par2;
+float erf_approx(float x) {
+    float x2 = x * x;
+    float t = x2 * (1.2732395 + 0.147 * x2) / (1.0 + 0.147 * x2);
+    float s = sqrt(1.0 - exp(-t));
+    return x < 0.0 ? -s : s;
+}
+float shade(vec2 at, vec2 hs, vec3 par) {
+    float sigma = max(par.x * 0.5, 0.01);
+    float d = round_box(at - vec2(0.0, par.z), hs + par.y, radius + par.y);
+    return 0.5 * (1.0 - erf_approx(d / (sigma * 1.4142136)));
+}
+void main() {
+    vec2 hs = clip.zw * 0.5;
+    vec2 at = p - clip.xy - hs;
+    float a1 = shade(at, hs, par1) * color.a;
+    float a2 = shade(at, hs, par2) * col2.a;
+    vec3 rgb = color.rgb * a1 + col2.rgb * a2 * (1.0 - a1);
+    float outside = clamp(0.5 + round_box(at, hs, radius), 0.0, 1.0);
+    o = vec4(rgb, a1 + a2 * (1.0 - a1)) * outside * alpha;
+}
+"
+
+const RING: str = r"
+uniform vec4 color;
+uniform vec3 par1;
+void main() {
+    vec2 hs = clip.zw * 0.5;
+    float d = round_box(p - clip.xy - hs, hs, radius);
+    o = color * (clamp(0.5 + d, 0.0, 1.0) * clamp(0.5 + par1.x - d, 0.0, 1.0) * alpha);
+}
+"
+
+// Dual Kawase: cheap taps while shrinking, a wider tent while growing back.
+const DOWN: str = r"
+uniform vec4 src;
+uniform vec4 limit;
+uniform vec2 texel;
+vec4 tap(vec2 at) { return texture(tex, clamp(at, limit.xy, limit.zw)); }
+void main() {
+    vec2 at = src.xy + q * src.zw;
+    vec2 h = texel;
+    o = (tap(at) * 4.0 + tap(at - h) + tap(at + h) + tap(at + vec2(h.x, -h.y)) + tap(at - vec2(h.x, -h.y))) / 8.0;
+}
+"
+const UP: str = r"
+uniform vec4 src;
+uniform vec4 limit;
+uniform vec2 texel;
+vec4 tap(vec2 at) { return texture(tex, clamp(at, limit.xy, limit.zw)); }
+void main() {
+    vec2 at = src.xy + q * src.zw;
+    vec2 h = texel * 0.5;
+    vec4 s = tap(at + vec2(-h.x * 2.0, 0.0)) + tap(at + vec2(h.x * 2.0, 0.0)) + tap(at + vec2(0.0, h.y * 2.0)) + tap(at + vec2(0.0, -h.y * 2.0));
+    s += (tap(at + vec2(-h.x, h.y)) + tap(at + h) + tap(at + vec2(h.x, -h.y)) + tap(at - h)) * 2.0;
+    o = s / 12.0;
+}
+"
+// Puts the blurred picture back, with a trace of noise so gradients don't band.
+const MIX: str = r"
+uniform vec4 area;
+void main() {
+    vec3 c = texture(tex, (gl_FragCoord.xy - area.xy) / area.zw).rgb;
+    float n = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) - 0.5;
+    float a = alpha * mask();
+    o = vec4(clamp(c + n / 255.0, 0.0, 1.0) * a, a);
+}
+"
+
+priv fn compile(ty: u32, text: str) -> u32 needs { Sys, std.Unsafe } {
+    let sh = Gles.create_shader(ty)
+    let src = c_dup(text)
+    let list = zalloc(8)
+    wr64(list, src)
+    Gles.shader_source(sh, 1, list, 0)
+    Gles.compile_shader(sh)
+    C.free(list)
+    C.free(src)
+    let ok: [i32; 1] = [0]
+    Gles.get_shader(sh, 0x8B81, mut ok)
+    if ok[0] == 0 {
+        let buf = zalloc(2048)
+        Gles.shader_log(sh, 2047, 0, buf)
+        log("shader: ${str_at(buf)}")
+        C.free(buf)
+        return 0
+    }
+    sh
+}
+
+priv fn program(body: str, sampler: str) -> Prog needs { Sys, std.Unsafe } {
+    let head = "#version 300 es\n"
+    if sampler == "samplerExternalOES" { head.push("#extension GL_OES_EGL_image_external_essl3 : require\n") }
+    let tex = if sampler.is_empty() { "" } else { "uniform highp $sampler tex;\n" }
+    let vs = compile(0x8B31, VERTEX)
+    let fs = compile(0x8B30, "${head}${COMMON}${tex}${body}")
+    if vs == 0 || fs == 0 { return Prog {} }
+    let id = Gles.create_program()
+    Gles.attach_shader(id, vs)
+    Gles.attach_shader(id, fs)
+    Gles.link_program(id)
+    let ok: [i32; 1] = [0]
+    Gles.get_program(id, 0x8B82, mut ok)
+    if ok[0] == 0 { return Prog {} }
+    Prog {
+        id
+        dst: Gles.uniform_location(id, c"dst")
+        turn: Gles.uniform_location(id, c"turn")
+        off: Gles.uniform_location(id, c"off")
+        um: Gles.uniform_location(id, c"um")
+        vm: Gles.uniform_location(id, c"vm")
+        alpha: Gles.uniform_location(id, c"alpha")
+        opaque: Gles.uniform_location(id, c"opaque")
+        clip: Gles.uniform_location(id, c"clip")
+        radius: Gles.uniform_location(id, c"radius")
+        color: Gles.uniform_location(id, c"color")
+        par1: Gles.uniform_location(id, c"par1")
+        col2: Gles.uniform_location(id, c"col2")
+        par2: Gles.uniform_location(id, c"par2")
+        src: Gles.uniform_location(id, c"src")
+        limit: Gles.uniform_location(id, c"limit")
+        texel: Gles.uniform_location(id, c"texel")
+        area: Gles.uniform_location(id, c"area")
+    }
+}
+
+/// Brings up EGL and GL on the GPU behind `fd`.
+pub fn gl_init(mut c: Comp, fd: i32) -> bool needs { Sys, std.Unsafe } {
+    c.gl.fd = fd
+    let st = zalloc(256)
+    let _ = C.fstat(fd, st)
+    c.gl.device = rd64(st + 40)
+    C.free(st)
+    c.gl.gbm = Gbm.create_device(fd)
+    if c.gl.gbm == 0 { return false }
+    c.gl.dpy = Egl.get_platform_display(0x31D7, c.gl.gbm, 0)
+    if c.gl.dpy == 0 || Egl.initialize(c.gl.dpy, 0, 0) == 0 || Egl.bind_api(0x30A0) == 0 { return false }
+    // ES 3.0, and ahead of ordinary clients on the GPU where the driver allows it.
+    let attribs: [i32; 5] = [0x3098, 3, 0x3100, 0x3101, 0x3038]
+    c.gl.ctx = Egl.create_context(c.gl.dpy, 0, 0, attribs)
+    if c.gl.ctx == 0 {
+        let plain: [i32; 3] = [0x3098, 3, 0x3038]
+        c.gl.ctx = Egl.create_context(c.gl.dpy, 0, 0, plain)
+    }
+    if c.gl.ctx == 0 || Egl.make_current(c.gl.dpy, 0, 0, c.gl.ctx) == 0 { return false }
+    c.gl.f_image = Egl.get_proc(c"glEGLImageTargetTexture2DOES")
+    c.gl.f_fence = Egl.get_proc(c"eglDupNativeFenceFDANDROID")
+    query_formats(mut c)
+    c.gl.image = program(IMAGE, "sampler2D")
+    c.gl.image_ext = program(IMAGE, "samplerExternalOES")
+    c.gl.solid = program(SOLID, "")
+    c.gl.shadow = program(SHADOW, "")
+    c.gl.ring = program(RING, "")
+    c.gl.down = program(DOWN, "sampler2D")
+    c.gl.up = program(UP, "sampler2D")
+    c.gl.mix = program(MIX, "sampler2D")
+    let vao: [u32; 1] = [0]
+    Gles.gen_vertex_arrays(1, mut vao)
+    Gles.bind_vertex_array(vao[0])
+    Gles.blend_func(1, 0x0303)
+    log("renderer: ${str_at(Gles.get_string(0x1F01))}")
+    c.gl.image.id != 0 && c.gl.solid.id != 0 && c.gl.shadow.id != 0 && c.gl.mix.id != 0 && c.gl.up.id != 0 && c.gl.down.id != 0
+}
+
+priv fn query_formats(mut c: Comp) needs { Sys, std.Unsafe } {
+    let f_formats = Egl.get_proc(c"eglQueryDmaBufFormatsEXT")
+    let f_mods = Egl.get_proc(c"eglQueryDmaBufModifiersEXT")
+    let mem = zalloc(8192)
+    let list = mem + 64
+    if f_formats == 0 || f_mods == 0 || Ext.query_formats(f_formats, c.gl.dpy, 256, list, mem) == 0 {
+        for f in [FMT_ARGB, FMT_XRGB] { c.gl.formats.push(FormatMod { format: f, modifier: MOD_INVALID, external: false }) }
+        C.free(mem)
+        return
+    }
+    let n = rd32(mem).to_u64()
+    let mods = mem + 2048
+    let ext = mem + 6144
+    for i in 0..n {
+        let format = rd32(list + i * 4)
+        let external = false
+        if Ext.query_modifiers(f_mods, c.gl.dpy, format.to_i32(), 256, mods, ext, mem) != 0 {
+            for k in 0..rd32(mem).to_u64() {
+                external = rd32(ext + k * 4) != 0
+                c.gl.formats.push(FormatMod { format, modifier: rd64(mods + k * 8), external })
+            }
+        }
+        c.gl.formats.push(FormatMod { format, modifier: MOD_INVALID, external })
+    }
+    C.free(mem)
+}
+
+/// Modifiers usable for a format we render into.
+pub fn render_modifiers(c: Comp, format: u32) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for f in c.gl.formats { if f.format == format && !f.external && f.modifier != MOD_INVALID { out.push(f.modifier) } }
+    out
+}
+
+pub fn tex_params(target: u32) needs { Sys } {
+    Gles.tex_parameter(target, 0x2801, 0x2601)
+    Gles.tex_parameter(target, 0x2800, 0x2601)
+    Gles.tex_parameter(target, 0x2802, 0x812F)
+    Gles.tex_parameter(target, 0x2803, 0x812F)
+}
+
+/// An EGLImage over dmabuf planes; 0 when the driver refuses.
+pub fn dmabuf_image(c: Comp, w: i32, h: i32, format: u32, modifier: u64, planes: Vec<Plane>) -> u64 needs { Sys } {
+    let a: Vec<i64> = [0x3057, w.to_i64(), 0x3056, h.to_i64(), 0x3271, format.to_i64()]
+    for i in 0..planes.len() {
+        let k = i.to_i64()
+        // Plane 3 came later, in the modifiers extension.
+        let base: i64 = if k < 3 { 0x3272 + k * 3 } else { 0x3440 }
+        let mod_base: i64 = 0x3443 + k * 2
+        for v in [base, planes[i].fd.to_i64(), base + 1, planes[i].offset.to_i64(), base + 2, planes[i].stride.to_i64()] { a.push(v) }
+        if modifier != MOD_INVALID {
+            for v in [mod_base, (modifier & 0xffffffff).to_i64(), mod_base + 1, (modifier >> 32).to_i64()] { a.push(v) }
+        }
+    }
+    a.push(0x3038)
+    Egl.create_image(c.gl.dpy, 0, 0x3270, 0, a)
+}
+
+pub fn import_dmabuf(mut c: Comp, w: i32, h: i32, format: u32, modifier: u64, planes: Vec<Plane>) -> u32 needs { Sys } {
+    let image = dmabuf_image(c, w, h, format, modifier, planes)
+    if image == 0 { return 0 }
+    let external = false
+    for f in c.gl.formats { if f.format == format && f.modifier == modifier { external = f.external } }
+    let target = if external { TEX_EXT } else { TEX_2D }
+    let ids: [u32; 1] = [0]
+    Gles.gen_textures(1, mut ids)
+    Gles.bind_texture(target, ids[0])
+    tex_params(target)
+    Ext.image_target_texture(c.gl.f_image, target, image)
+    c.texs.add(Tex { gl: ids[0], image, w, h, external, alpha: has_alpha(format), refs: 1 })
+}
+
+/// An image to draw into, 10 bits per colour for the blur or 8 with alpha for pictures.
+pub fn new_target(w: i32, h: i32, deep: bool) -> Target needs { Sys } {
+    let ids: [u32; 1] = [0]
+    Gles.gen_textures(1, mut ids)
+    Gles.bind_texture(TEX_2D, ids[0])
+    tex_params(TEX_2D)
+    Gles.tex_storage(TEX_2D, 1, if deep { 0x8059 } else { 0x8058 }, w, h)
+    Target { tex: ids[0], fbo: fbo_for(ids[0]), w, h }
+}
+pub fn fbo_for(tex: u32) -> u32 needs { Sys } {
+    let ids: [u32; 1] = [0]
+    Gles.gen_framebuffers(1, mut ids)
+    Gles.bind_framebuffer(FBO, ids[0])
+    Gles.framebuffer_texture(FBO, 0x8CE0, TEX_2D, tex, 0)
+    ids[0]
+}
+pub fn drop_fbo(id: u32) needs { Sys } {
+    let ids: [u32; 1] = [id]
+    Gles.delete_framebuffers(1, ids)
+}
+pub fn drop_tex(id: u32) needs { Sys } {
+    let ids: [u32; 1] = [id]
+    Gles.delete_textures(1, ids)
+}
+
+// ---- rotation ----
+
+/// Rotation or mirroring of a `w` by `h` picture: x' = a*x + b*y + c, y' = d*x + e*y + f.
+@derive(Copy)
+pub struct Turn { a: f64 = 1.0, b: f64 = 0.0, c: f64 = 0.0, d: f64 = 0.0, e: f64 = 1.0, f: f64 = 0.0 }
+
+/// `wl_output.transform`, from upright coordinates to the buffer's.
+pub fn turn_of(t: u32, wi: i32, hi: i32) -> Turn {
+    let w = wi.to_f64()
+    let h = hi.to_f64()
+    if t == 1 { return Turn { a: 0.0, b: 1.0, d: -1.0, e: 0.0, f: w } }
+    if t == 2 { return Turn { a: -1.0, c: w, e: -1.0, f: h } }
+    if t == 3 { return Turn { a: 0.0, b: -1.0, c: h, d: 1.0, e: 0.0 } }
+    if t == 4 { return Turn { a: -1.0, c: w } }
+    if t == 5 { return Turn { a: 0.0, b: 1.0, d: 1.0, e: 0.0 } }
+    if t == 6 { return Turn { e: -1.0, f: h } }
+    if t == 7 { return Turn { a: 0.0, b: -1.0, c: h, d: -1.0, e: 0.0, f: w } }
+    Turn {}
+}
+pub fn Turn.point(t: Turn, x: f64, y: f64) -> (f64, f64) { (t.a * x + t.b * y + t.c, t.d * x + t.e * y + t.f) }
+pub fn Turn.rect(t: Turn, r: Rect) -> Rect {
+    let (x1, y1) = t.point(r.x.to_f64(), r.y.to_f64())
+    let (x2, y2) = t.point((r.x + r.w).to_f64(), (r.y + r.h).to_f64())
+    Rect { x: round_i(x1.min(x2)), y: round_i(y1.min(y2)), w: round_i((x1 - x2).abs()), h: round_i((y1 - y2).abs()) }
+}
+
+// ---- drawing ----
+
+/// Where a list of draws goes: an image `w` by `h`, and how upright pixels map onto it.
+@derive(Copy)
+pub struct Canvas { fbo: u32, tex: u32, w: i32, h: i32, turn: Turn, out: u32 }
+
+priv fn use_prog(g: Prog, v: Canvas, d: Draw) needs { Sys } {
+    Gles.use_program(g.id)
+    let sx = 2.0 / v.w.to_f64()
+    let sy = 2.0 / v.h.to_f64()
+    Gles.uniform4f(g.turn, (v.turn.a * sx).to_f32(), (v.turn.d * sy).to_f32(), (v.turn.b * sx).to_f32(), (v.turn.e * sy).to_f32())
+    Gles.uniform2f(g.off, (v.turn.c * sx - 1.0).to_f32(), (v.turn.f * sy - 1.0).to_f32())
+    Gles.uniform4f(g.dst, d.dst.x.to_f32(), d.dst.y.to_f32(), d.dst.w.to_f32(), d.dst.h.to_f32())
+    Gles.uniform4f(g.clip, d.clip.x.to_f32(), d.clip.y.to_f32(), d.clip.w.to_f32(), d.clip.h.to_f32())
+    Gles.uniform1f(g.radius, d.radius)
+    Gles.uniform1f(g.alpha, d.alpha)
+}
+
+/// Paints `draws` (bottom first) wherever `damage` allows. `damage` is in upright pixels.
+pub fn paint(mut c: Comp, v: Canvas, draws: Vec<Draw>, damage: Vec<Rect>, back: Rgba) needs { Sys, std.Unsafe } { run(mut c, v, draws, damage, back, false) }
+/// Same, on top of what the canvas already shows.
+pub fn paint_over(mut c: Comp, v: Canvas, draws: Vec<Draw>, damage: Vec<Rect>) needs { Sys, std.Unsafe } { run(mut c, v, draws, damage, Rgba {}, true) }
+priv fn run(mut c: Comp, v: Canvas, draws: Vec<Draw>, damage: Vec<Rect>, back: Rgba, over: bool) needs { Sys, std.Unsafe } {
+    Gles.bind_framebuffer(FBO, v.fbo)
+    Gles.viewport(0, 0, v.w, v.h)
+    Gles.enable(0x0C11)
+    Gles.disable(0x0BE2)
+    let areas: Vec<Rect> = []
+    let bounds = Rect { x: 0, y: 0, w: v.w, h: v.h }
+    for d in damage { areas.push(v.turn.rect(d).clip(bounds)) }
+    // Skip everything hidden under the topmost opaque quad covering all damage.
+    let first: u64 = 0
+    let covered = false
+    let k = draws.len()
+    while k > 0 && !covered {
+        k -= 1
+        if solid_over(draws[k], damage) {
+            first = k
+            covered = true
+        }
+    }
+    if !covered && !over {
+        Gles.clear_color(back.r, back.g, back.b, back.a)
+        for a in areas {
+            Gles.scissor(a.x, a.y, a.w, a.h)
+            Gles.clear(0x4000)
+        }
+    }
+    for i in first..draws.len() {
+        let d = draws[i]
+        let hit = false
+        for r in damage { if r.meets(d.dst) { hit = true } }
+        if !hit { continue }
+        if d.kind is .Blur {
+            draw_blur(mut c, v, d, areas)
+            continue
+        }
+        let g = c.gl.solid
+        if d.kind is .Image {
+            g = if d.external { c.gl.image_ext } else { c.gl.image }
+        } else if d.kind is .Shadow {
+            g = c.gl.shadow
+        } else if d.kind is .Ring {
+            g = c.gl.ring
+        }
+        use_prog(g, v, d)
+        if d.kind is .Image {
+            Gles.bind_texture(if d.external { TEX_EXT } else { TEX_2D }, d.tex)
+            Gles.uniform3f(g.um, d.xu, d.yu, d.ou)
+            Gles.uniform3f(g.vm, d.xv, d.yv, d.ov)
+            Gles.uniform1f(g.opaque, if d.opaque { 1.0 } else { 0.0 })
+        } else {
+            Gles.uniform4f(g.color, d.color.r, d.color.g, d.color.b, d.color.a)
+            Gles.uniform3f(g.par1, d.blur1, d.spread1, d.off1)
+            Gles.uniform4f(g.col2, d.color2.r, d.color2.g, d.color2.b, d.color2.a)
+            Gles.uniform3f(g.par2, d.blur2, d.spread2, 0.0)
+        }
+        let plain = d.alpha >= 1.0 && d.clip.w == 0 && ((d.kind is .Image && d.opaque) || (d.kind is .Solid && d.color.a >= 1.0))
+        if plain { Gles.disable(0x0BE2) } else { Gles.enable(0x0BE2) }
+        if d.kind is .Shadow {
+            // Nothing shows under the body, so only the bands around it are shaded.
+            let hole = opaque_part(d)
+            let b = d.dst
+            quads(v, Rect { x: b.x, y: b.y, w: b.w, h: hole.y - b.y }, areas)
+            quads(v, Rect { x: b.x, y: hole.y + hole.h, w: b.w, h: b.y + b.h - hole.y - hole.h }, areas)
+            quads(v, Rect { x: b.x, y: hole.y, w: hole.x - b.x, h: hole.h }, areas)
+            quads(v, Rect { x: hole.x + hole.w, y: hole.y, w: b.x + b.w - hole.x - hole.w, h: hole.h }, areas)
+        } else {
+            quads(v, d.dst, areas)
+        }
+    }
+    Gles.disable(0x0C11)
+}
+
+priv fn solid_over(d: Draw, damage: Vec<Rect>) -> bool {
+    if d.alpha < 1.0 || !((d.kind is .Image && d.opaque) || (d.kind is .Solid && d.color.a >= 1.0)) { return false }
+    let inner = opaque_part(d)
+    for r in damage { if !inner.covers(r) { return false } }
+    damage.len() > 0
+}
+
+/// The part of an opaque quad its rounded mask leaves whole.
+pub fn opaque_part(d: Draw) -> Rect {
+    if d.clip.w == 0 { d.dst } else { d.dst.clip(d.clip.grow(0 - (d.radius * 0.3).ceil().to_i32())) }
+}
+
+/// One quad, once per damaged area it touches.
+priv fn quads(v: Canvas, dst: Rect, areas: Vec<Rect>) needs { Sys } {
+    let on = v.turn.rect(dst)
+    for a in areas {
+        let s = a.clip(on)
+        if s.empty() { continue }
+        Gles.scissor(s.x, s.y, s.w, s.h)
+        Gles.draw_arrays(5, 0, 4)
+    }
+}
+
+// ---- blur ----
+
+/// How far, in pixels, the blur looks past the area it covers.
+pub fn blur_reach(passes: i32) -> i32 { 1 << (passes + 2) }
+
+/// Draws the blurred backdrop of `d`, computing it first if what lies behind changed.
+/// `paint` runs bottom up, so right now the canvas holds exactly that backdrop.
+priv fn draw_blur(mut c: Comp, v: Canvas, d: Draw, areas: Vec<Rect>) needs { Sys, std.Unsafe } {
+    let slot = blur_slot(c, d.id, v.out)
+    if slot is .None { return }
+    let i = slot ?? 0
+    if !c.blurs[i].valid { compute_blur(mut c, v, d, i) }
+    Gles.bind_framebuffer(FBO, v.fbo)
+    Gles.viewport(0, 0, v.w, v.h)
+    Gles.enable(0x0C11)
+    Gles.enable(0x0BE2)
+    let g = c.gl.mix
+    use_prog(g, v, d)
+    let on = c.blurs[i].dst
+    Gles.uniform4f(g.area, on.x.to_f32(), on.y.to_f32(), on.w.to_f32(), on.h.to_f32())
+    Gles.bind_texture(TEX_2D, c.blurs[i].tex)
+    quads(v, d.dst, areas)
+}
+
+pub fn blur_slot(c: Comp, id: u64, out: u32) -> Option<u64> {
+    for i in 0..c.blurs.len() { if c.blurs[i].id == id && c.blurs[i].out == out { return .Some(i) } }
+    .None
+}
+
+priv fn compute_blur(mut c: Comp, v: Canvas, d: Draw, slot: u64) needs { Sys, std.Unsafe } {
+    let passes = c.cfg.blur_passes
+    let bounds = Rect { x: 0, y: 0, w: v.w, h: v.h }
+    let on = v.turn.rect(d.dst).clip(bounds)
+    let from = on.grow(blur_reach(passes)).clip(bounds)
+    if on.empty() { return }
+    // Scratch images are as large as the largest area seen, halved per level.
+    while c.gl.levels.len() < passes.to_u64() { c.gl.levels.push(Target {}) }
+    for k in 0..passes {
+        let w = (from.w >> (k + 1)) + 1
+        let h = (from.h >> (k + 1)) + 1
+        let l = c.gl.levels[k.to_u64()]
+        if l.w < w || l.h < h {
+            if l.tex != 0 {
+                drop_fbo(l.fbo)
+                drop_tex(l.tex)
+            }
+            c.gl.levels[k.to_u64()] = new_target(imax(l.w, w), imax(l.h, h), true)
+        }
+    }
+    let half_w = (on.w + 1) / 2
+    let half_h = (on.h + 1) / 2
+    if c.blurs[slot].w != half_w || c.blurs[slot].h != half_h {
+        if c.blurs[slot].tex != 0 { drop_tex(c.blurs[slot].tex) }
+        let ids: [u32; 1] = [0]
+        Gles.gen_textures(1, mut ids)
+        Gles.bind_texture(TEX_2D, ids[0])
+        tex_params(TEX_2D)
+        Gles.tex_storage(TEX_2D, 1, 0x8059, half_w, half_h)
+        c.blurs[slot].tex = ids[0]
+        c.blurs[slot].w = half_w
+        c.blurs[slot].h = half_h
+    }
+    c.blurs[slot].dst = on
+    c.blurs[slot].valid = true
+
+    Gles.disable(0x0C11)
+    Gles.disable(0x0BE2)
+    let src = v.tex
+    let src_w = v.w
+    let src_h = v.h
+    let area = from.float()
+    for k in 0..passes {
+        let l = c.gl.levels[k.to_u64()]
+        let next = Rect { x: 0, y: 0, w: imax(from.w >> (k + 1), 1), h: imax(from.h >> (k + 1), 1) }
+        filter(c.gl.down, src, src_w, src_h, area, area, l.fbo, next)
+        src = l.tex
+        src_w = l.w
+        src_h = l.h
+        area = next.float()
+    }
+    let k = passes - 1
+    while k > 0 {
+        let l = c.gl.levels[(k - 1).to_u64()]
+        let next = Rect { x: 0, y: 0, w: imax(from.w >> k, 1), h: imax(from.h >> k, 1) }
+        filter(c.gl.up, src, src_w, src_h, area, area, l.fbo, next)
+        src = l.tex
+        src_w = l.w
+        src_h = l.h
+        area = next.float()
+        k -= 1
+    }
+    // The last step keeps only the part the surface covers.
+    let kx = area.w / from.w.to_f64()
+    let ky = area.h / from.h.to_f64()
+    let part = RectF { x: (on.x - from.x).to_f64() * kx, y: (on.y - from.y).to_f64() * ky, w: on.w.to_f64() * kx, h: on.h.to_f64() * ky }
+    let fbo = fbo_for(c.blurs[slot].tex)
+    filter(c.gl.up, src, src_w, src_h, part, area, fbo, Rect { x: 0, y: 0, w: half_w, h: half_h })
+    drop_fbo(fbo)
+}
+
+/// One blur step: `part` of a `sw` by `sh` image into `to`, never sampling outside `limit`.
+priv fn filter(g: Prog, tex: u32, sw: i32, sh: i32, part: RectF, limit: RectF, fbo: u32, to: Rect) needs { Sys } {
+    let w = sw.to_f64()
+    let h = sh.to_f64()
+    Gles.bind_framebuffer(FBO, fbo)
+    // The old contents are overwritten whole; don't load them.
+    let atts: [u32; 1] = [0x8CE0]
+    Gles.invalidate_framebuffer(FBO, 1, atts)
+    Gles.viewport(to.x, to.y, to.w, to.h)
+    Gles.use_program(g.id)
+    Gles.uniform4f(g.turn, 2.0, 0.0, 0.0, 2.0)
+    Gles.uniform2f(g.off, -1.0, -1.0)
+    Gles.uniform4f(g.dst, 0.0, 0.0, 1.0, 1.0)
+    Gles.uniform4f(g.src, (part.x / w).to_f32(), (part.y / h).to_f32(), (part.w / w).to_f32(), (part.h / h).to_f32())
+    Gles.uniform4f(g.limit, ((limit.x + 0.5) / w).to_f32(), ((limit.y + 0.5) / h).to_f32(), ((limit.x + limit.w - 0.5) / w).to_f32(), ((limit.y + limit.h - 0.5) / h).to_f32())
+    Gles.uniform2f(g.texel, (1.0 / w).to_f32(), (1.0 / h).to_f32())
+    Gles.bind_texture(TEX_2D, tex)
+    Gles.draw_arrays(5, 0, 4)
+}
+
+// ---- swapchain images ----
+
+/// Allocates one image an output can show; `mods` are the modifiers the display side accepts.
+pub fn new_swap(mut c: Comp, w: i32, h: i32, mods: Vec<u64>, scanout: bool) -> Option<SwapBuf> needs { Sys } {
+    let both: Vec<u64> = []
+    for m in render_modifiers(c, FMT_XRGB) { if mods.contains(m) { both.push(m) } }
+    let flags: u32 = if scanout { 5 } else { 4 }
+    let bo: u64 = 0
+    if both.len() > 0 { bo = Gbm.bo_create_mods(c.gl.gbm, w.to_u32(), h.to_u32(), FMT_XRGB, both, both.len().to_u32(), flags) }
+    if bo == 0 { bo = Gbm.bo_create(c.gl.gbm, w.to_u32(), h.to_u32(), FMT_XRGB, flags) }
+    if bo == 0 { return .None }
+    let planes = bo_planes(bo)
+    let image = dmabuf_image(c, w, h, FMT_XRGB, Gbm.bo_modifier(bo), planes)
+    for p in planes { let _ = C.close(p.fd) }
+    if image == 0 {
+        Gbm.bo_destroy(bo)
+        return .None
+    }
+    let ids: [u32; 1] = [0]
+    Gles.gen_textures(1, mut ids)
+    Gles.bind_texture(TEX_2D, ids[0])
+    tex_params(TEX_2D)
+    Ext.image_target_texture(c.gl.f_image, TEX_2D, image)
+    .Some(SwapBuf { bo, tex: ids[0], image, fbo: fbo_for(ids[0]), stale: [] })
+}
+pub fn bo_planes(bo: u64) -> Vec<Plane> needs { Sys } {
+    let out: Vec<Plane> = []
+    for i in 0..Gbm.bo_planes(bo) { out.push(Plane { fd: Gbm.bo_fd(bo), offset: Gbm.bo_offset(bo, i), stride: Gbm.bo_stride(bo, i) }) }
+    out
+}
+pub fn drop_swap(c: Comp, s: SwapBuf) needs { Sys } {
+    drop_fbo(s.fbo)
+    drop_tex(s.tex)
+    let _ = Egl.destroy_image(c.gl.dpy, s.image)
+    Gbm.bo_destroy(s.bo)
+}

@@ -1,0 +1,515 @@
+/// Every C function the compositor calls, and the raw-memory helpers around them.
+/// Pointers cross as plain `u64`; nothing outside this file and the backends does arithmetic on them.
+namespace lunaria
+
+pub extern service C {
+    fn open(path: std.ffi.CStr, flags: i32) -> i32 = "open";
+    fn open_mode(path: std.ffi.CStr, flags: i32, ...mode: u32) -> i32 = "open";
+    fn getenv(name: std.ffi.CStr) -> u64 = "getenv";
+    fn close(fd: i32) -> i32 = "close";
+    fn dup(fd: i32) -> i32 = "dup";
+    fn read(fd: i32, mut buf: [u8]) -> i64 = "read";
+    fn read_raw(fd: i32, buf: u64, n: u64) -> i64 = "read";
+    fn write(fd: i32, buf: [u8]) -> i64 = "write";
+    fn pread(fd: i32, buf: u64, n: u64, off: i64) -> i64 = "pread";
+    fn pwrite(fd: i32, buf: u64, n: u64, off: i64) -> i64 = "pwrite";
+    fn fcntl(fd: i32, cmd: i32, ...arg: i32) -> i32 = "fcntl";
+    fn flock(fd: i32, op: i32) -> i32 = "flock";
+    fn ftruncate(fd: i32, n: i64) -> i32 = "ftruncate";
+    fn ioctl(fd: i32, req: u64, ...arg: u64) -> i32 = "ioctl";
+    fn fstat(fd: i32, st: u64) -> i32 = "fstat";
+    fn memfd_create(name: std.ffi.CStr, flags: u32) -> i32 = "memfd_create";
+    fn unlink(path: std.ffi.CStr) -> i32 = "unlink";
+    fn chmod(path: std.ffi.CStr, mode: u32) -> i32 = "chmod";
+    fn mkdir(path: std.ffi.CStr, mode: u32) -> i32 = "mkdir";
+    fn malloc(n: u64) -> u64 = "malloc";
+    fn free(p: u64) = "free";
+    fn memcpy_out(@ptr mut dst: [u8], src: u64, n: u64) -> u64 = "memcpy";
+    fn memcpy_in(dst: u64, @ptr src: [u8], n: u64) -> u64 = "memcpy";
+    fn memset(p: u64, v: i32, n: u64) -> u64 = "memset";
+    fn strlen(p: u64) -> u64 = "strlen";
+    fn socket(domain: i32, ty: i32, proto: i32) -> i32 = "socket";
+    fn bind(fd: i32, @ptr addr: [u8], len: u32) -> i32 = "bind";
+    fn listen(fd: i32, backlog: i32) -> i32 = "listen";
+    fn accept4(fd: i32, addr: u64, len: u64, flags: i32) -> i32 = "accept4";
+    fn connect(fd: i32, @ptr addr: [u8], len: u32) -> i32 = "connect";
+    fn sendmsg(fd: i32, msg: u64, flags: i32) -> i64 = "sendmsg";
+    fn recvmsg(fd: i32, msg: u64, flags: i32) -> i64 = "recvmsg";
+    fn poll(fds: u64, n: u64, timeout: i32) -> i32 = "poll";
+    fn epoll_create1(flags: i32) -> i32 = "epoll_create1";
+    fn epoll_ctl(ep: i32, op: i32, fd: i32, ev: u64) -> i32 = "epoll_ctl";
+    fn epoll_wait(ep: i32, evs: u64, n: i32, timeout: i32) -> i32 = "epoll_wait";
+    fn clock_gettime(clock: i32, @ptr mut ts: [i64]) -> i32 = "clock_gettime";
+    fn signalfd(fd: i32, mask: u64, flags: i32) -> i32 = "signalfd";
+    fn sigprocmask(how: i32, set: u64, old: u64) -> i32 = "sigprocmask";
+    fn getpid() -> i32 = "getpid";
+    fn getuid() -> u32 = "getuid";
+    fn kill(pid: i32, sig: i32) -> i32 = "kill";
+    fn waitpid(pid: i32, status: u64, flags: i32) -> i32 = "waitpid";
+    fn setenv(name: std.ffi.CStr, value: std.ffi.CStr, over: i32) -> i32 = "setenv";
+    fn unsetenv(name: std.ffi.CStr) -> i32 = "unsetenv";
+    fn dlsym(handle: u64, name: std.ffi.CStr) -> u64 = "dlsym";
+    fn spawnp(pid: u64, file: std.ffi.CStr, actions: u64, attr: u64, argv: u64, envp: u64) -> i32 = "posix_spawnp";
+    fn spawn_actions_init(p: u64) -> i32 = "posix_spawn_file_actions_init";
+    fn spawn_actions_destroy(p: u64) -> i32 = "posix_spawn_file_actions_destroy";
+    fn spawn_actions_open(p: u64, fd: i32, path: std.ffi.CStr, flags: i32, mode: u32) -> i32 = "posix_spawn_file_actions_addopen";
+    fn spawn_actions_dup(p: u64, from: i32, to: i32) -> i32 = "posix_spawn_file_actions_adddup2";
+    fn epoll_pwait2(ep: i32, evs: u64, n: i32, timeout: u64, mask: u64) -> i32 = "epoll_pwait2";
+    fn inotify_init1(flags: i32) -> i32 = "inotify_init1";
+    fn inotify_add_watch(fd: i32, path: std.ffi.CStr, mask: u32) -> i32 = "inotify_add_watch";
+    fn opendir(path: std.ffi.CStr) -> u64 = "opendir";
+    fn readdir(dir: u64) -> u64 = "readdir";
+    fn closedir(dir: u64) -> i32 = "closedir";
+    fn spawn_attr_init(p: u64) -> i32 = "posix_spawnattr_init";
+    fn spawn_attr_destroy(p: u64) -> i32 = "posix_spawnattr_destroy";
+    fn spawn_attr_flags(p: u64, flags: i16) -> i32 = "posix_spawnattr_setflags";
+    fn spawn_attr_pgroup(p: u64, group: i32) -> i32 = "posix_spawnattr_setpgroup";
+    fn spawn_attr_sigmask(p: u64, mask: u64) -> i32 = "posix_spawnattr_setsigmask";
+}
+
+pub extern service Egl {
+    fn get_platform_display(platform: u32, native: u64, attribs: u64) -> u64 = "eglGetPlatformDisplay";
+    fn initialize(dpy: u64, major: u64, minor: u64) -> u32 = "eglInitialize";
+    fn bind_api(api: u32) -> u32 = "eglBindAPI";
+    fn create_context(dpy: u64, config: u64, share: u64, @ptr attribs: [i32]) -> u64 = "eglCreateContext";
+    fn make_current(dpy: u64, draw: u64, read: u64, ctx: u64) -> u32 = "eglMakeCurrent";
+    fn create_image(dpy: u64, ctx: u64, target: u32, buffer: u64, @ptr attribs: [i64]) -> u64 = "eglCreateImage";
+    fn destroy_image(dpy: u64, image: u64) -> u32 = "eglDestroyImage";
+    fn get_proc(name: std.ffi.CStr) -> u64 = "eglGetProcAddress";
+    fn create_sync(dpy: u64, ty: u32, attribs: u64) -> u64 = "eglCreateSync";
+    fn destroy_sync(dpy: u64, sync: u64) -> u32 = "eglDestroySync";
+}
+
+/// Extension entry points, reached through the address `eglGetProcAddress` answers.
+pub extern service Ext {
+    @indirect fn image_target_texture(f: u64, target: u32, image: u64);
+    @indirect fn query_formats(f: u64, dpy: u64, max: i32, formats: u64, count: u64) -> u32;
+    @indirect fn query_modifiers(f: u64, dpy: u64, format: i32, max: i32, mods: u64, external: u64, count: u64) -> u32;
+    @indirect fn dup_fence_fd(f: u64, dpy: u64, sync: u64) -> i32;
+}
+
+pub extern service Gles {
+    fn viewport(x: i32, y: i32, w: i32, h: i32) = "glViewport";
+    fn scissor(x: i32, y: i32, w: i32, h: i32) = "glScissor";
+    fn enable(cap: u32) = "glEnable";
+    fn disable(cap: u32) = "glDisable";
+    fn blend_func(src: u32, dst: u32) = "glBlendFunc";
+    fn clear_color(r: f32, g: f32, b: f32, a: f32) = "glClearColor";
+    fn clear(mask: u32) = "glClear";
+    fn flush() = "glFlush";
+    fn finish() = "glFinish";
+    fn get_error() -> u32 = "glGetError";
+    fn get_string(name: u32) -> u64 = "glGetString";
+    fn gen_textures(n: i32, @ptr mut out: [u32]) = "glGenTextures";
+    fn delete_textures(n: i32, @ptr ids: [u32]) = "glDeleteTextures";
+    fn active_texture(unit: u32) = "glActiveTexture";
+    fn bind_texture(target: u32, id: u32) = "glBindTexture";
+    fn tex_parameter(target: u32, name: u32, v: i32) = "glTexParameteri";
+    fn pixel_store(name: u32, v: i32) = "glPixelStorei";
+    fn tex_image(target: u32, level: i32, ifmt: i32, w: i32, h: i32, border: i32, fmt: u32, ty: u32, px: u64) = "glTexImage2D";
+    fn tex_storage(target: u32, levels: i32, ifmt: u32, w: i32, h: i32) = "glTexStorage2D";
+    fn tex_sub_image(target: u32, level: i32, x: i32, y: i32, w: i32, h: i32, fmt: u32, ty: u32, px: u64) = "glTexSubImage2D";
+    fn gen_framebuffers(n: i32, @ptr mut out: [u32]) = "glGenFramebuffers";
+    fn delete_framebuffers(n: i32, @ptr ids: [u32]) = "glDeleteFramebuffers";
+    fn bind_framebuffer(target: u32, id: u32) = "glBindFramebuffer";
+    fn framebuffer_texture(target: u32, att: u32, tt: u32, tex: u32, level: i32) = "glFramebufferTexture2D";
+    fn check_framebuffer(target: u32) -> u32 = "glCheckFramebufferStatus";
+    fn invalidate_framebuffer(target: u32, n: i32, @ptr atts: [u32]) = "glInvalidateFramebuffer";
+    fn blit_framebuffer(x0: i32, y0: i32, x1: i32, y1: i32, a0: i32, b0: i32, a1: i32, b1: i32, mask: u32, filter: u32) = "glBlitFramebuffer";
+    fn read_pixels(x: i32, y: i32, w: i32, h: i32, fmt: u32, ty: u32, px: u64) = "glReadPixels";
+    fn create_shader(ty: u32) -> u32 = "glCreateShader";
+    fn shader_source(sh: u32, n: i32, strs: u64, lens: u64) = "glShaderSource";
+    fn compile_shader(sh: u32) = "glCompileShader";
+    fn get_shader(sh: u32, name: u32, @ptr mut out: [i32]) = "glGetShaderiv";
+    fn shader_log(sh: u32, max: i32, len: u64, out: u64) = "glGetShaderInfoLog";
+    fn create_program() -> u32 = "glCreateProgram";
+    fn attach_shader(p: u32, sh: u32) = "glAttachShader";
+    fn link_program(p: u32) = "glLinkProgram";
+    fn get_program(p: u32, name: u32, @ptr mut out: [i32]) = "glGetProgramiv";
+    fn use_program(p: u32) = "glUseProgram";
+    fn uniform_location(p: u32, name: std.ffi.CStr) -> i32 = "glGetUniformLocation";
+    fn uniform1i(l: i32, v: i32) = "glUniform1i";
+    fn uniform1f(l: i32, v: f32) = "glUniform1f";
+    fn uniform2f(l: i32, a: f32, b: f32) = "glUniform2f";
+    fn uniform3f(l: i32, a: f32, b: f32, c: f32) = "glUniform3f";
+    fn uniform4f(l: i32, a: f32, b: f32, c: f32, d: f32) = "glUniform4f";
+    fn draw_arrays(mode: u32, first: i32, n: i32) = "glDrawArrays";
+    fn gen_vertex_arrays(n: i32, @ptr mut out: [u32]) = "glGenVertexArrays";
+    fn bind_vertex_array(id: u32) = "glBindVertexArray";
+}
+
+pub extern service Gbm {
+    fn create_device(fd: i32) -> u64 = "gbm_create_device";
+    fn bo_create(dev: u64, w: u32, h: u32, fmt: u32, flags: u32) -> u64 = "gbm_bo_create";
+    fn bo_create_mods(dev: u64, w: u32, h: u32, fmt: u32, @ptr mods: [u64], n: u32, flags: u32) -> u64 = "gbm_bo_create_with_modifiers2";
+    fn bo_destroy(bo: u64) = "gbm_bo_destroy";
+    fn bo_fd(bo: u64) -> i32 = "gbm_bo_get_fd";
+    fn bo_modifier(bo: u64) -> u64 = "gbm_bo_get_modifier";
+    fn bo_planes(bo: u64) -> i32 = "gbm_bo_get_plane_count";
+    fn bo_stride(bo: u64, plane: i32) -> u32 = "gbm_bo_get_stride_for_plane";
+    fn bo_offset(bo: u64, plane: i32) -> u32 = "gbm_bo_get_offset";
+    /// `union gbm_bo_handle` comes back in a register; the low half is the GEM handle.
+    fn bo_handle(bo: u64, plane: i32) -> u64 = "gbm_bo_get_handle_for_plane";
+    fn bo_import(dev: u64, ty: u32, buf: u64, flags: u32) -> u64 = "gbm_bo_import";
+    fn bo_map(bo: u64, x: u32, y: u32, w: u32, h: u32, flags: u32, stride: u64, data: u64) -> u64 = "gbm_bo_map";
+    fn bo_unmap(bo: u64, data: u64) = "gbm_bo_unmap";
+}
+
+pub extern service Xkb {
+    fn context_new(flags: i32) -> u64 = "xkb_context_new";
+    fn keymap_from_names(ctx: u64, names: u64, flags: i32) -> u64 = "xkb_keymap_new_from_names";
+    fn keymap_from_string(ctx: u64, @ptr s: [u8], fmt: i32, flags: i32) -> u64 = "xkb_keymap_new_from_string";
+    fn keymap_text(map: u64, fmt: i32) -> u64 = "xkb_keymap_get_as_string";
+    fn keymap_unref(map: u64) = "xkb_keymap_unref";
+    fn keymap_repeats(map: u64, key: u32) -> i32 = "xkb_keymap_key_repeats";
+    fn key_syms_by_level(map: u64, key: u32, layout: u32, level: u32, out: u64) -> i32 = "xkb_keymap_key_get_syms_by_level";
+    fn layouts_for_key(map: u64, key: u32) -> u32 = "xkb_keymap_num_layouts_for_key";
+    fn mod_index(map: u64, name: std.ffi.CStr) -> u32 = "xkb_keymap_mod_get_index";
+    fn led_index(map: u64, name: std.ffi.CStr) -> u32 = "xkb_keymap_led_get_index";
+    fn state_new(map: u64) -> u64 = "xkb_state_new";
+    fn state_unref(st: u64) = "xkb_state_unref";
+    fn state_update_key(st: u64, key: u32, down: i32) -> u32 = "xkb_state_update_key";
+    fn state_update_mask(st: u64, d: u32, la: u32, lo: u32, dl: u32, lal: u32, lol: u32) -> u32 = "xkb_state_update_mask";
+    fn state_mods(st: u64, what: i32) -> u32 = "xkb_state_serialize_mods";
+    fn state_layout(st: u64, what: i32) -> u32 = "xkb_state_serialize_layout";
+    fn state_sym(st: u64, key: u32) -> u32 = "xkb_state_key_get_one_sym";
+    fn state_led(st: u64, led: u32) -> i32 = "xkb_state_led_index_is_active";
+    fn sym_from_name(name: std.ffi.CStr, flags: i32) -> u32 = "xkb_keysym_from_name";
+}
+
+/// FreeType rasterises the titles of server-side titlebars.
+pub extern service Ft {
+    fn init(out: u64) -> i32 = "FT_Init_FreeType";
+    fn new_face(lib: u64, path: std.ffi.CStr, index: i64, out: u64) -> i32 = "FT_New_Face";
+    fn set_design(face: u64, n: u32, coords: u64) -> i32 = "FT_Set_Var_Design_Coordinates";
+    fn set_pixel_sizes(face: u64, w: u32, h: u32) -> i32 = "FT_Set_Pixel_Sizes";
+    fn load_char(face: u64, c: u64, flags: i32) -> i32 = "FT_Load_Char";
+    fn char_index(face: u64, c: u64) -> u32 = "FT_Get_Char_Index";
+}
+
+/// Fontconfig finds a font for characters the title font lacks.
+pub extern service Fc {
+    fn name_parse(@ptr name: [u8]) -> u64 = "FcNameParse";
+    fn substitute(config: u64, pattern: u64, kind: i32) -> i32 = "FcConfigSubstitute";
+    fn default_substitute(pattern: u64) = "FcDefaultSubstitute";
+    fn font_match(config: u64, pattern: u64, result: u64) -> u64 = "FcFontMatch";
+    fn get_string(pattern: u64, object: std.ffi.CStr, n: i32, out: u64) -> i32 = "FcPatternGetString";
+    fn pattern_destroy(pattern: u64) = "FcPatternDestroy";
+}
+
+/// Kernel mode setting, on the descriptor libseat hands out.
+pub extern service Kms {
+    fn set_client_cap(fd: i32, cap: u64, value: u64) -> i32 = "drmSetClientCap";
+    fn get_cap(fd: i32, cap: u64, value: u64) -> i32 = "drmGetCap";
+    fn render_name(fd: i32) -> u64 = "drmGetRenderDeviceNameFromFd";
+    fn prime_to_handle(fd: i32, prime: i32, out: u64) -> i32 = "drmPrimeFDToHandle";
+    fn close_handle(fd: i32, handle: u32) -> i32 = "drmCloseBufferHandle";
+    fn resources(fd: i32) -> u64 = "drmModeGetResources";
+    fn free_resources(p: u64) = "drmModeFreeResources";
+    fn connector(fd: i32, id: u32) -> u64 = "drmModeGetConnector";
+    fn free_connector(p: u64) = "drmModeFreeConnector";
+    fn encoder(fd: i32, id: u32) -> u64 = "drmModeGetEncoder";
+    fn free_encoder(p: u64) = "drmModeFreeEncoder";
+    fn crtc(fd: i32, id: u32) -> u64 = "drmModeGetCrtc";
+    fn free_crtc(p: u64) = "drmModeFreeCrtc";
+    fn plane_resources(fd: i32) -> u64 = "drmModeGetPlaneResources";
+    fn free_plane_resources(p: u64) = "drmModeFreePlaneResources";
+    fn plane(fd: i32, id: u32) -> u64 = "drmModeGetPlane";
+    fn free_plane(p: u64) = "drmModeFreePlane";
+    fn properties(fd: i32, id: u32, ty: u32) -> u64 = "drmModeObjectGetProperties";
+    fn free_properties(p: u64) = "drmModeFreeObjectProperties";
+    fn property(fd: i32, id: u32) -> u64 = "drmModeGetProperty";
+    fn free_property(p: u64) = "drmModeFreeProperty";
+    fn blob(fd: i32, id: u32) -> u64 = "drmModeGetPropertyBlob";
+    fn free_blob(p: u64) = "drmModeFreePropertyBlob";
+    fn set_crtc(fd: i32, crtc: u32, fb: u32, x: u32, y: u32, conns: u64, n: i32, mode: u64) -> i32 = "drmModeSetCrtc";
+    fn page_flip(fd: i32, crtc: u32, fb: u32, flags: u32, user: u64) -> i32 = "drmModePageFlip";
+    fn add_fb(fd: i32, w: u32, h: u32, fmt: u32, handles: u64, pitches: u64, offsets: u64, out: u64, flags: u32) -> i32 = "drmModeAddFB2";
+    fn add_fb_mods(fd: i32, w: u32, h: u32, fmt: u32, handles: u64, pitches: u64, offsets: u64, mods: u64, out: u64, flags: u32) -> i32 = "drmModeAddFB2WithModifiers";
+    fn remove_fb(fd: i32, fb: u32) -> i32 = "drmModeRmFB";
+    fn set_cursor(fd: i32, crtc: u32, handle: u32, w: u32, h: u32, hx: i32, hy: i32) -> i32 = "drmModeSetCursor2";
+    fn move_cursor(fd: i32, crtc: u32, x: i32, y: i32) -> i32 = "drmModeMoveCursor";
+    fn set_gamma(fd: i32, crtc: u32, n: u32, r: u64, g: u64, b: u64) -> i32 = "drmModeCrtcSetGamma";
+    fn set_property(fd: i32, conn: u32, prop: u32, value: u64) -> i32 = "drmModeConnectorSetProperty";
+}
+
+/// Access to screens and input devices for the active session.
+pub extern service Seatd {
+    fn open_seat(listener: u64, user: u64) -> u64 = "libseat_open_seat";
+    fn disable_seat(seat: u64) -> i32 = "libseat_disable_seat";
+    fn close_seat(seat: u64) -> i32 = "libseat_close_seat";
+    fn open_device(seat: u64, path: std.ffi.CStr, fd: u64) -> i32 = "libseat_open_device";
+    fn close_device(seat: u64, id: i32) -> i32 = "libseat_close_device";
+    fn seat_name(seat: u64) -> u64 = "libseat_seat_name";
+    fn switch_session(seat: u64, n: i32) -> i32 = "libseat_switch_session";
+    fn get_fd(seat: u64) -> i32 = "libseat_get_fd";
+    fn dispatch(seat: u64, timeout: i32) -> i32 = "libseat_dispatch";
+    @c_symbol("lunaria_seat_on")
+    fn on_sym() -> std.ffi.CFn<fn(u64, u64) -> ()>
+    @c_symbol("lunaria_seat_off")
+    fn off_sym() -> std.ffi.CFn<fn(u64, u64) -> ()>
+}
+
+pub extern service Udev {
+    fn new_context() -> u64 = "udev_new";
+    fn monitor(u: u64, name: std.ffi.CStr) -> u64 = "udev_monitor_new_from_netlink";
+    fn monitor_filter(m: u64, subsystem: std.ffi.CStr, devtype: u64) -> i32 = "udev_monitor_filter_add_match_subsystem_devtype";
+    fn monitor_enable(m: u64) -> i32 = "udev_monitor_enable_receiving";
+    fn monitor_fd(m: u64) -> i32 = "udev_monitor_get_fd";
+    fn monitor_receive(m: u64) -> u64 = "udev_monitor_receive_device";
+    fn device_unref(d: u64) -> u64 = "udev_device_unref";
+}
+
+pub extern service Input {
+    fn udev_context(iface: u64, user: u64, udev: u64) -> u64 = "libinput_udev_create_context";
+    fn assign_seat(li: u64, seat: u64) -> i32 = "libinput_udev_assign_seat";
+    fn get_fd(li: u64) -> i32 = "libinput_get_fd";
+    fn dispatch(li: u64) -> i32 = "libinput_dispatch";
+    fn suspend(li: u64) = "libinput_suspend";
+    fn resume(li: u64) -> i32 = "libinput_resume";
+    fn next_event(li: u64) -> u64 = "libinput_get_event";
+    fn event_type(e: u64) -> i32 = "libinput_event_get_type";
+    fn event_device(e: u64) -> u64 = "libinput_event_get_device";
+    fn event_destroy(e: u64) = "libinput_event_destroy";
+    fn device_ref(d: u64) -> u64 = "libinput_device_ref";
+    fn device_unref(d: u64) -> u64 = "libinput_device_unref";
+    fn device_name(d: u64) -> u64 = "libinput_device_get_name";
+    fn device_has(d: u64, cap: i32) -> i32 = "libinput_device_has_capability";
+    fn device_leds(d: u64, leds: i32) = "libinput_device_led_update";
+    fn tap_fingers(d: u64) -> i32 = "libinput_device_config_tap_get_finger_count";
+    fn set_tap(d: u64, on: i32) -> i32 = "libinput_device_config_tap_set_enabled";
+    fn has_natural(d: u64) -> i32 = "libinput_device_config_scroll_has_natural_scroll";
+    fn set_natural(d: u64, on: i32) -> i32 = "libinput_device_config_scroll_set_natural_scroll_enabled";
+    fn set_click(d: u64, method: i32) -> i32 = "libinput_device_config_click_set_method";
+    fn set_speed(d: u64, v: f64) -> i32 = "libinput_device_config_accel_set_speed";
+    fn keyboard(e: u64) -> u64 = "libinput_event_get_keyboard_event";
+    fn key_time(e: u64) -> u32 = "libinput_event_keyboard_get_time";
+    fn key_code(e: u64) -> u32 = "libinput_event_keyboard_get_key";
+    fn key_state(e: u64) -> i32 = "libinput_event_keyboard_get_key_state";
+    fn key_count(e: u64) -> u32 = "libinput_event_keyboard_get_seat_key_count";
+    fn pointer(e: u64) -> u64 = "libinput_event_get_pointer_event";
+    fn ptr_time(e: u64) -> u32 = "libinput_event_pointer_get_time";
+    fn ptr_usec(e: u64) -> u64 = "libinput_event_pointer_get_time_usec";
+    fn ptr_dx(e: u64) -> f64 = "libinput_event_pointer_get_dx";
+    fn ptr_dy(e: u64) -> f64 = "libinput_event_pointer_get_dy";
+    fn ptr_raw_dx(e: u64) -> f64 = "libinput_event_pointer_get_dx_unaccelerated";
+    fn ptr_raw_dy(e: u64) -> f64 = "libinput_event_pointer_get_dy_unaccelerated";
+    fn ptr_x(e: u64, w: u32) -> f64 = "libinput_event_pointer_get_absolute_x_transformed";
+    fn ptr_y(e: u64, h: u32) -> f64 = "libinput_event_pointer_get_absolute_y_transformed";
+    fn ptr_button(e: u64) -> u32 = "libinput_event_pointer_get_button";
+    fn ptr_button_state(e: u64) -> i32 = "libinput_event_pointer_get_button_state";
+    fn ptr_button_count(e: u64) -> u32 = "libinput_event_pointer_get_seat_button_count";
+    fn ptr_has_axis(e: u64, axis: i32) -> i32 = "libinput_event_pointer_has_axis";
+    fn ptr_scroll(e: u64, axis: i32) -> f64 = "libinput_event_pointer_get_scroll_value";
+    fn ptr_scroll120(e: u64, axis: i32) -> f64 = "libinput_event_pointer_get_scroll_value_v120";
+    fn touch(e: u64) -> u64 = "libinput_event_get_touch_event";
+    fn touch_time(e: u64) -> u32 = "libinput_event_touch_get_time";
+    fn touch_slot(e: u64) -> i32 = "libinput_event_touch_get_seat_slot";
+    fn touch_x(e: u64, w: u32) -> f64 = "libinput_event_touch_get_x_transformed";
+    fn touch_y(e: u64, h: u32) -> f64 = "libinput_event_touch_get_y_transformed";
+    fn gesture(e: u64) -> u64 = "libinput_event_get_gesture_event";
+    fn gesture_time(e: u64) -> u32 = "libinput_event_gesture_get_time";
+    fn gesture_fingers(e: u64) -> i32 = "libinput_event_gesture_get_finger_count";
+    fn gesture_cancelled(e: u64) -> i32 = "libinput_event_gesture_get_cancelled";
+    fn gesture_dx(e: u64) -> f64 = "libinput_event_gesture_get_dx";
+    fn gesture_dy(e: u64) -> f64 = "libinput_event_gesture_get_dy";
+    fn gesture_scale(e: u64) -> f64 = "libinput_event_gesture_get_scale";
+    fn gesture_angle(e: u64) -> f64 = "libinput_event_gesture_get_angle_delta";
+    fn tablet(e: u64) -> u64 = "libinput_event_get_tablet_tool_event";
+    fn tablet_time(e: u64) -> u32 = "libinput_event_tablet_tool_get_time";
+    fn tablet_x(e: u64, w: u32) -> f64 = "libinput_event_tablet_tool_get_x_transformed";
+    fn tablet_y(e: u64, h: u32) -> f64 = "libinput_event_tablet_tool_get_y_transformed";
+    fn tablet_tip(e: u64) -> i32 = "libinput_event_tablet_tool_get_tip_state";
+    fn tablet_button(e: u64) -> u32 = "libinput_event_tablet_tool_get_button";
+    fn tablet_button_state(e: u64) -> i32 = "libinput_event_tablet_tool_get_button_state";
+    @c_symbol("lunaria_open_device")
+    fn open_sym() -> std.ffi.CFn<fn(std.ffi.CStr, i32, u64) -> i32>
+    @c_symbol("lunaria_close_device")
+    fn close_sym() -> std.ffi.CFn<fn(i32, u64) -> ()>
+}
+
+pub bundle Sys = { C, Egl, Ext, Gles, Gbm, Xkb, Ft, Fc, Kms, Seatd, Udev, Input }
+
+// ---- raw memory ----
+
+pub fn rd8(p: u64) -> u8 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u8>(p).read() }
+pub fn rd16(p: u64) -> u16 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u16>(p).read() }
+pub fn rd32(p: u64) -> u32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u32>(p).read() }
+pub fn rd64(p: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(p).read() }
+pub fn wr8(p: u64, v: u8) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u8>(p).write(v) }
+pub fn wr16(p: u64, v: u16) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u16>(p).write(v) }
+pub fn wr32(p: u64, v: u32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u32>(p).write(v) }
+pub fn wr64(p: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(p).write(v) }
+
+/// Zeroed C memory; release it with `C.free`.
+pub fn zalloc(n: u64) -> u64 needs { Sys } {
+    let p = C.malloc(n)
+    let _ = C.memset(p, 0, n)
+    p
+}
+
+/// Copies `n` bytes at `p` into Blood memory.
+pub fn bytes_at(p: u64, n: u64) -> Vec<u8> needs { Sys } {
+    let out: Vec<u8> = Vec.filled(n, 0)
+    if n > 0 { let _ = C.memcpy_out(mut out.items.slice_mut(0, n), p, n) }
+    out
+}
+
+/// Text of the C string at `p`; empty for null.
+pub fn str_at(p: u64) -> str needs { Sys } {
+    if p == 0 { return "" }
+    std.text.from_utf8_lossy(bytes_at(p, C.strlen(p)))
+}
+
+/// A NUL-terminated copy in C memory; release it with `C.free`.
+pub fn c_dup(b: [u8]) -> u64 needs { Sys, std.Unsafe } {
+    let p = C.malloc(b.len() + 1)
+    if b.len() > 0 { let _ = C.memcpy_in(p, b, b.len()) }
+    wr8(p + b.len(), 0)
+    p
+}
+
+// ---- small OS helpers ----
+
+pub fn log(text: str) needs { Sys } {
+    let _ = C.write(2, "lunaria-comp: $text\n")
+}
+
+/// Monotonic nanoseconds.
+pub fn now_ns() -> u64 needs { Sys } {
+    let ts: [i64; 2] = [0, 0]
+    let _ = C.clock_gettime(1, mut ts)
+    ts[0].to_u64() * 1000000000 + ts[1].to_u64()
+}
+pub fn now_ms() -> u32 needs { Sys } { (now_ns() / 1000000).to_u32() }
+
+pub const O_RDWR: i32 = 2
+pub const O_NONBLOCK: i32 = 0x800
+pub const O_CLOEXEC: i32 = 0x80000
+
+/// C takes text up to the first zero byte, so text holding one can't be passed on.
+pub fn no_c_text(s: str) needs { Sys } { log("ignoring text with a zero byte: ${std.json.encode(s)}") }
+
+pub fn open_path(path: str, flags: i32) -> i32 needs { Sys } {
+    provide { std.mem.Arena } {
+        try { C.open(std.ffi.CStr.from_str(path)?, flags) } catch { std.Malformed { .. } => 0 - 1 }
+    }
+}
+/// Opens or creates a lock file, as libwayland does.
+pub fn open_lock(path: str) -> i32 needs { Sys } {
+    provide { std.mem.Arena } {
+        // O_CREAT | O_RDWR | O_CLOEXEC, rw-rw----
+        try { C.open_mode(std.ffi.CStr.from_str(path)?, 0x80042, 0x1b0) } catch { std.Malformed { .. } => 0 - 1 }
+    }
+}
+/// Names in a directory, without the hidden ones.
+pub fn list_dir(path: str) -> Vec<str> needs { Sys } {
+    let out: Vec<str> = []
+    provide { std.mem.Arena } {
+        try {
+            let d = C.opendir(std.ffi.CStr.from_str(path)?)
+            if d != 0 {
+                while true {
+                    let e = C.readdir(d)
+                    if e == 0 { break }
+                    let name = str_at(e + 19)
+                    if !name.starts_with(".") { out.push(name) }
+                }
+                let _ = C.closedir(d)
+            }
+        } catch { std.Malformed { .. } => no_c_text(path) }
+    }
+    out
+}
+pub fn unlink(path: str) needs { Sys } {
+    provide { std.mem.Arena } {
+        try { let _ = C.unlink(std.ffi.CStr.from_str(path)?) } catch { std.Malformed { .. } => no_c_text(path) }
+    }
+}
+
+/// A read-only descriptor holding `data`, for keymaps and format tables.
+pub fn memfd_with(data: [u8]) -> i32 needs { Sys } {
+    let fd = C.memfd_create(c"lunaria", 3)
+    let _ = C.write(fd, data)
+    // F_ADD_SEALS: seal | shrink | grow | write
+    let _ = C.fcntl(fd, 1033, 15)
+    fd
+}
+
+/// Bytes of a `sockaddr_un` for `path`.
+pub fn unix_addr(path: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u16_le(1)
+    out.push_str(path)
+    out.push_byte(0)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---- event loop registration ----
+
+pub const EPOLLIN: u32 = 1
+pub const EPOLLOUT: u32 = 4
+
+/// `op`: 1 add, 2 delete, 3 modify. `data` comes back with each event.
+pub fn epoll_set(ep: i32, op: i32, fd: i32, events: u32, data: u64) needs { Sys, std.Unsafe } {
+    let ev = C.malloc(16)
+    wr32(ev, events)
+    wr64(ev + 4, data)
+    let _ = C.epoll_ctl(ep, op, fd, ev)
+    C.free(ev)
+}
+
+// ---- messages with descriptors ----
+
+const CMSG_MAX: u64 = 28
+
+/// Sends `data` with `fds` attached; answers the bytes accepted, or -1 when the peer isn't reading.
+pub fn send_with_fds(sock: i32, data: [u8], fds: Vec<i32>) -> i64 needs { Sys, std.Unsafe } {
+    let mem = zalloc(256)
+    let copy = C.malloc(data.len() + 1)
+    if data.len() > 0 { let _ = C.memcpy_in(copy, data, data.len()) }
+    wr64(mem + 56, copy)
+    wr64(mem + 64, data.len())
+    wr64(mem + 16, mem + 56)
+    wr64(mem + 24, 1)
+    let n = fds.len()
+    if n > 0 {
+        wr64(mem + 32, mem + 80)
+        wr64(mem + 40, 16 + ((n * 4 + 7) & ~7u64))
+        wr64(mem + 80, 16 + n * 4)
+        wr32(mem + 88, 1)
+        wr32(mem + 92, 1)
+        for i in 0..n { wr32(mem + 96 + i * 4, fds[i].to_u32()) }
+    }
+    // MSG_NOSIGNAL | MSG_DONTWAIT
+    let sent = C.sendmsg(sock, mem, 0x4040)
+    C.free(copy)
+    C.free(mem)
+    sent
+}
+
+/// Receives into `buf`, appending any descriptors to `fds`. 0 means the peer left, negative means none now.
+pub fn recv_with_fds(sock: i32, mut buf: std.bytes.Bytes, mut fds: Vec<i32>) -> i64 needs { Sys, std.Unsafe } {
+    let room: u64 = 65536
+    let mem = zalloc(256)
+    let data = C.malloc(room)
+    wr64(mem + 56, data)
+    wr64(mem + 64, room)
+    wr64(mem + 16, mem + 56)
+    wr64(mem + 24, 1)
+    wr64(mem + 32, mem + 80)
+    wr64(mem + 40, 16 + CMSG_MAX * 4)
+    // MSG_DONTWAIT | MSG_CMSG_CLOEXEC
+    let got = C.recvmsg(sock, mem, 0x40000040)
+    if got > 0 {
+        buf.push_bytes(bytes_at(data, got.to_u64()))
+        let clen = rd64(mem + 40)
+        if clen >= 16 && rd32(mem + 88) == 1 && rd32(mem + 92) == 1 {
+            let n = (rd64(mem + 80) - 16) / 4
+            for i in 0..n { fds.push(rd32(mem + 96 + i * 4).to_i32()) }
+        }
+    }
+    C.free(data)
+    C.free(mem)
+    got
+}

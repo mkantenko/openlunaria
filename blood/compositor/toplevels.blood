@@ -1,0 +1,92 @@
+/// The window list other programs see: `wlr-foreign-toplevel` for the taskbar, which may also act on
+/// windows, and `ext-foreign-toplevel-list`, which may only look.
+namespace lunaria
+
+pub fn toplevel_new(mut c: Comp, w: u32) {
+    for m in c.wlr_lists.clone() { add_wlr(mut c, m, w) }
+    for m in c.ext_lists.clone() { add_ext(mut c, m, w) }
+}
+/// A program starts listening: it gets every window there is.
+pub fn wlr_list_bound(mut c: Comp, m: Res) {
+    c.wlr_lists.push(m)
+    for w in c.stack.clone() { add_wlr(mut c, m, w) }
+}
+pub fn ext_list_bound(mut c: Comp, m: Res) {
+    c.ext_lists.push(m)
+    for w in c.stack.clone() { add_ext(mut c, m, w) }
+}
+priv fn add_wlr(mut c: Comp, m: Res, w: u32) {
+    let h = server_obj(mut c, m, I_ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1, w)
+    c.windows.items[ix(w)].wlr_handles.push(h)
+    ev(mut c, m, ZWLR_FOREIGN_TOPLEVEL_MANAGER_V1_E_TOPLEVEL, [h.id])
+    let o = c.windows.items[ix(w)].out
+    if c.outputs.ok(o) { for r in c.outputs.items[ix(o)].res.clone() { if r.cl == h.cl { ev(mut c, h, ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_E_OUTPUT_ENTER, [r.id]) } } }
+    tell_wlr(mut c, h, w)
+}
+priv fn tell_wlr(mut c: Comp, h: Res, w: u32) {
+    let i = ix(w)
+    ev_str(mut c, h, ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_E_TITLE, c.windows.items[i].title)
+    ev_str(mut c, h, ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_E_APP_ID, c.windows.items[i].app_id)
+    let list = std.bytes.Bytes.new()
+    if c.windows.items[i].maximized { list.push_u32_le(ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_STATE_MAXIMIZED) }
+    if c.windows.items[i].minimized { list.push_u32_le(ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_STATE_MINIMIZED) }
+    if c.focused == w { list.push_u32_le(ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_STATE_ACTIVATED) }
+    if c.windows.items[i].fullscreen && h.ver >= 2 { list.push_u32_le(ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_STATE_FULLSCREEN) }
+    let m = Msg.new()
+    m.a(list)
+    ev_msg(mut c, h, ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_E_STATE, m)
+    if h.ver >= 3 {
+        let p = c.windows.items[i].parent
+        let id: u32 = 0
+        if c.windows.ok(p) { for r in c.windows.items[ix(p)].wlr_handles { if r.cl == h.cl { id = r.id } } }
+        ev(mut c, h, ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_E_PARENT, [id])
+    }
+    ev(mut c, h, ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_E_DONE, [])
+}
+priv fn add_ext(mut c: Comp, m: Res, w: u32) {
+    let h = server_obj(mut c, m, I_EXT_FOREIGN_TOPLEVEL_HANDLE_V1, w)
+    c.windows.items[ix(w)].ext_handles.push(h)
+    ev(mut c, m, EXT_FOREIGN_TOPLEVEL_LIST_V1_E_TOPLEVEL, [h.id])
+    ev_str(mut c, h, EXT_FOREIGN_TOPLEVEL_HANDLE_V1_E_IDENTIFIER, "${c.boot}-${c.windows.items[ix(w)].id}")
+    tell_ext(mut c, h, w)
+}
+priv fn tell_ext(mut c: Comp, h: Res, w: u32) {
+    ev_str(mut c, h, EXT_FOREIGN_TOPLEVEL_HANDLE_V1_E_TITLE, c.windows.items[ix(w)].title)
+    ev_str(mut c, h, EXT_FOREIGN_TOPLEVEL_HANDLE_V1_E_APP_ID, c.windows.items[ix(w)].app_id)
+    ev(mut c, h, EXT_FOREIGN_TOPLEVEL_HANDLE_V1_E_DONE, [])
+}
+/// Title, app id or state changed.
+pub fn toplevel_state(mut c: Comp, w: u32) {
+    for h in c.windows.items[ix(w)].wlr_handles.clone() { tell_wlr(mut c, h, w) }
+    for h in c.windows.items[ix(w)].ext_handles.clone() { tell_ext(mut c, h, w) }
+}
+pub fn toplevel_gone(mut c: Comp, w: u32) {
+    let i = ix(w)
+    for h in std.mem.replace(mut c.windows.items[i].wlr_handles, []) {
+        ev(mut c, h, ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_E_CLOSED, [])
+        set_obj(mut c, h, 0, 0)
+    }
+    for h in std.mem.replace(mut c.windows.items[i].ext_handles, []) {
+        ev(mut c, h, EXT_FOREIGN_TOPLEVEL_HANDLE_V1_E_CLOSED, [])
+        set_obj(mut c, h, 0, 0)
+    }
+}
+pub fn handle_gone(mut c: Comp, r: Res, w: u32) {
+    if !c.windows.ok(w) { return }
+    c.windows.items[ix(w)].wlr_handles.retain({ h => h.cl != r.cl || h.id != r.id })
+    c.windows.items[ix(w)].ext_handles.retain({ h => h.cl != r.cl || h.id != r.id })
+}
+
+pub fn on_wlr_handle(mut c: Comp, r: Res, o: Obj, op: u32, a: Args) needs { Sys, std.Unsafe } {
+    let w = o.h
+    if !c.windows.ok(w) || c.locked { return }
+    if op == ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_SET_MAXIMIZED { set_maximized(mut c, w, true) } else if op == ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_UNSET_MAXIMIZED { set_maximized(mut c, w, false) } else if op == ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_SET_MINIMIZED { minimize(mut c, w) } else if op == ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_UNSET_MINIMIZED || op == ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_ACTIVATE { focus_window(mut c, w) } else if op == ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_CLOSE { close_window(mut c, w) } else if op == ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_SET_FULLSCREEN { set_fullscreen(mut c, w, true, c.arg(r, a.u[0], I_WL_OUTPUT)) } else if op == ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_UNSET_FULLSCREEN { set_fullscreen(mut c, w, false, 0) } else if op == ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_SET_RECTANGLE {
+        let s = c.arg(r, a.u[0], I_WL_SURFACE)
+        if s == 0 || a.i(3) <= 0 || a.i(4) <= 0 {
+            c.windows.items[ix(w)].minimize_rect = .None
+            return
+        }
+        let (x, y) = surface_pos(c, s)
+        c.windows.items[ix(w)].minimize_rect = .Some(Rect { x: small(a.i(1).to_i64()) + round_i(x), y: small(a.i(2).to_i64()) + round_i(y), w: small(a.i(3).to_i64()), h: small(a.i(4).to_i64()) })
+    }
+}

@@ -1,0 +1,633 @@
+/// Roles surfaces can take: windows, popups, panels, lock screens; and the output objects.
+namespace lunaria
+
+/// Gives a surface its role, or reports the error `code` on `r`.
+priv fn take_role(mut c: Comp, r: Res, s: u32, role: Role, h: u32, code: u32) -> bool needs { Sys } {
+    if s == 0 { return false }
+    let i = ix(s)
+    if !(c.surfaces.items[i].role is .None) && (c.surfaces.items[i].role != role || c.surfaces.items[i].rh != 0) {
+        protocol_error(mut c, r, code, "surface already has a role")
+        return false
+    }
+    c.surfaces.items[i].role = role
+    c.surfaces.items[i].rh = h
+    true
+}
+
+// ---- xdg_wm_base ----
+
+pub fn on_wm_base(mut c: Comp, r: Res, op: u32, a: Args) needs { Sys, std.Unsafe } {
+    if op == XDG_WM_BASE_CREATE_POSITIONER {
+        let p = c.positioners.add(Positioner { anchor: Rect {} })
+        let _ = new_obj(mut c, r, a.u[0], I_XDG_POSITIONER, p)
+    } else if op == XDG_WM_BASE_GET_XDG_SURFACE {
+        let s = c.arg(r, a.u[1], I_WL_SURFACE)
+        if s == 0 || !(c.surfaces.items[ix(s)].role is .None | .Toplevel | .Popup) || c.surfaces.items[ix(s)].rh != 0 {
+            protocol_error(mut c, r, XDG_WM_BASE_ERROR_ROLE, "surface already has a role")
+            return
+        }
+        let x = c.xdgs.add(XdgSurf { r: Res {}, surf: s, geom: Rect {}, pend_geom: Rect {} })
+        c.xdgs.items[ix(x)].r = new_obj(mut c, r, a.u[0], I_XDG_SURFACE, x)
+    }
+}
+
+pub fn on_positioner(mut c: Comp, r: Res, o: Obj, op: u32, a: Args) needs { Sys } {
+    let i = ix(o.h)
+    if op == XDG_POSITIONER_SET_SIZE {
+        if a.i(0) <= 0 || a.i(1) <= 0 {
+            protocol_error(mut c, r, XDG_POSITIONER_ERROR_INVALID_INPUT, "empty popup")
+            return
+        }
+        c.positioners.items[i].w = small(a.i(0).to_i64())
+        c.positioners.items[i].h = small(a.i(1).to_i64())
+    } else if op == XDG_POSITIONER_SET_ANCHOR_RECT {
+        c.positioners.items[i].anchor = Rect { x: small(a.i(0).to_i64()), y: small(a.i(1).to_i64()), w: small(a.i(2).to_i64()), h: small(a.i(3).to_i64()) }
+    } else if op == XDG_POSITIONER_SET_ANCHOR {
+        c.positioners.items[i].edge = a.u[0]
+    } else if op == XDG_POSITIONER_SET_GRAVITY {
+        c.positioners.items[i].gravity = a.u[0]
+    } else if op == XDG_POSITIONER_SET_CONSTRAINT_ADJUSTMENT {
+        c.positioners.items[i].adjust = a.u[0]
+    } else if op == XDG_POSITIONER_SET_OFFSET {
+        c.positioners.items[i].dx = small(a.i(0).to_i64())
+        c.positioners.items[i].dy = small(a.i(1).to_i64())
+    }
+}
+
+pub fn on_xdg_surface(mut c: Comp, r: Res, o: Obj, op: u32, a: Args) needs { Sys, std.Unsafe } {
+    let x = o.h
+    let i = ix(x)
+    let s = c.xdgs.items[i].surf
+    if op == XDG_SURFACE_GET_TOPLEVEL {
+        let id = c.next_window
+        let w = c.windows.add(Window { id, r: Res {}, xdg: x, surf: s, restore: .None, minimize_rect: .None, conf: Conf {}, sent: Conf {}, resize_from: Rect {}, anim: .None, wlr_handles: [], ext_handles: [] })
+        if !c.surfaces.ok(s) || !take_role(mut c, r, s, .Toplevel, w, XDG_WM_BASE_ERROR_ROLE) {
+            c.windows.drop(w, blank_window())
+            return
+        }
+        c.next_window += 1
+        c.xdgs.items[i].window = w
+        c.windows.items[ix(w)].r = new_obj(mut c, r, a.u[0], I_XDG_TOPLEVEL, w)
+    } else if op == XDG_SURFACE_GET_POPUP {
+        let px = c.arg(r, a.u[1], I_XDG_SURFACE)
+        let q = c.arg(r, a.u[2], I_XDG_POSITIONER)
+        if q == 0 || c.positioners.items[ix(q)].w <= 0 {
+            protocol_error(mut c, r, XDG_WM_BASE_ERROR_INVALID_POSITIONER, "incomplete positioner")
+            return
+        }
+        let parent = if px == 0 { 0u32 } else { c.xdgs.items[ix(px)].surf }
+        let p = c.popups.add(Popup { r: Res {}, xdg: x, surf: s, parent, rect: Rect {}, pos: c.positioners.items[ix(q)] })
+        if !c.surfaces.ok(s) || !take_role(mut c, r, s, .Popup, p, XDG_WM_BASE_ERROR_ROLE) {
+            c.popups.drop(p, blank_popup())
+            return
+        }
+        c.xdgs.items[i].popup = p
+        c.popups.items[ix(p)].r = new_obj(mut c, r, a.u[0], I_XDG_POPUP, p)
+    } else if op == XDG_SURFACE_SET_WINDOW_GEOMETRY {
+        if a.i(2) <= 0 || a.i(3) <= 0 {
+            protocol_error(mut c, r, XDG_SURFACE_ERROR_INVALID_SIZE, "empty window geometry")
+            return
+        }
+        c.xdgs.items[i].pend_geom = Rect { x: small(a.i(0).to_i64()), y: small(a.i(1).to_i64()), w: small(a.i(2).to_i64()), h: small(a.i(3).to_i64()) }
+        c.xdgs.items[i].has_geom = true
+    } else if op == XDG_SURFACE_ACK_CONFIGURE {
+        c.xdgs.items[i].acked = a.u[0]
+        c.xdgs.items[i].configured = true
+    }
+}
+pub fn blank_window() -> Window { Window { id: 0, r: Res {}, xdg: 0, surf: 0, restore: .None, minimize_rect: .None, conf: Conf {}, sent: Conf {}, resize_from: Rect {}, anim: .None, wlr_handles: [], ext_handles: [] } }
+pub fn blank_popup() -> Popup { Popup { r: Res {}, xdg: 0, surf: 0, parent: 0, rect: Rect {}, pos: Positioner { anchor: Rect {} } } }
+
+pub fn on_toplevel(mut c: Comp, r: Res, o: Obj, op: u32, a: Args) needs { Sys, std.Unsafe } {
+    let w = o.h
+    let i = ix(w)
+    if op == XDG_TOPLEVEL_SET_PARENT {
+        let p = c.arg(r, a.u[0], I_XDG_TOPLEVEL)
+        // A loop of parents would never end.
+        let up = p
+        while c.windows.ok(up) {
+            if up == w {
+                protocol_error(mut c, r, XDG_TOPLEVEL_ERROR_INVALID_PARENT, "window is its own ancestor")
+                return
+            }
+            up = c.windows.items[ix(up)].parent
+        }
+        c.windows.items[i].parent = p
+    } else if op == XDG_TOPLEVEL_SET_TITLE {
+        c.windows.items[i].title = a.str(0)
+        toplevel_state(mut c, w)
+        dirty_all(mut c)
+    } else if op == XDG_TOPLEVEL_SET_APP_ID {
+        c.windows.items[i].app_id = a.str(0)
+        c.windows.items[i].server_deco = wants_titlebar(c, w)
+        toplevel_state(mut c, w)
+    } else if op == XDG_TOPLEVEL_MOVE {
+        if c.focused == w || c.seat.press_surf != 0 { start_move(mut c, w, a.u[1]) }
+    } else if op == XDG_TOPLEVEL_RESIZE {
+        start_resize(mut c, w, a.u[2], a.u[1])
+    } else if op == XDG_TOPLEVEL_SET_MAX_SIZE {
+        c.windows.items[i].max_w = imax(a.i(0), 0)
+        c.windows.items[i].max_h = imax(a.i(1), 0)
+    } else if op == XDG_TOPLEVEL_SET_MIN_SIZE {
+        c.windows.items[i].min_w = imax(a.i(0), 0)
+        c.windows.items[i].min_h = imax(a.i(1), 0)
+    } else if op == XDG_TOPLEVEL_SET_MAXIMIZED {
+        set_maximized(mut c, w, true)
+    } else if op == XDG_TOPLEVEL_UNSET_MAXIMIZED {
+        set_maximized(mut c, w, false)
+    } else if op == XDG_TOPLEVEL_SET_FULLSCREEN {
+        set_fullscreen(mut c, w, true, c.arg(r, a.u[0], I_WL_OUTPUT))
+    } else if op == XDG_TOPLEVEL_UNSET_FULLSCREEN {
+        set_fullscreen(mut c, w, false, 0)
+    } else if op == XDG_TOPLEVEL_SET_MINIMIZED {
+        minimize(mut c, w)
+    }
+}
+
+// ---- decorations, dialogs ----
+
+pub fn on_deco_manager(mut c: Comp, r: Res, op: u32, a: Args) needs { Sys, std.Unsafe } {
+    if op != ZXDG_DECORATION_MANAGER_V1_GET_TOPLEVEL_DECORATION { return }
+    let w = c.arg(r, a.u[1], I_XDG_TOPLEVEL)
+    let d = new_obj(mut c, r, a.u[0], I_ZXDG_TOPLEVEL_DECORATION_V1, w)
+    set_deco(mut c, d, w, ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE)
+}
+pub fn on_deco(mut c: Comp, r: Res, o: Obj, op: u32, a: Args) {
+    if op == ZXDG_TOPLEVEL_DECORATION_V1_SET_MODE { set_deco(mut c, r, o.h, a.u[0]) } else if op == ZXDG_TOPLEVEL_DECORATION_V1_UNSET_MODE { set_deco(mut c, r, o.h, ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE) }
+}
+priv fn set_deco(mut c: Comp, r: Res, w: u32, mode: u32) {
+    if !c.windows.ok(w) { return }
+    let was = titled(c, w)
+    c.windows.items[ix(w)].deco = mode
+    c.windows.items[ix(w)].server_deco = wants_titlebar(c, w)
+    ev(mut c, r, ZXDG_TOPLEVEL_DECORATION_V1_E_CONFIGURE, [mode])
+    // The frame keeps its place when the titlebar comes or goes.
+    if c.windows.items[ix(w)].placed && was != titled(c, w) { settle(mut c, w) }
+    if c.windows.items[ix(w)].sent_any { configure(mut c, w, true) }
+}
+
+pub fn on_dialog_manager(mut c: Comp, r: Res, op: u32, a: Args) needs { Sys, std.Unsafe } {
+    if op == XDG_WM_DIALOG_V1_GET_XDG_DIALOG { let _ = new_obj(mut c, r, a.u[0], I_XDG_DIALOG_V1, c.arg(r, a.u[1], I_XDG_TOPLEVEL)) }
+}
+pub fn on_dialog(mut c: Comp, o: Obj, op: u32) { if c.windows.ok(o.h) { c.windows.items[ix(o.h)].modal = op == XDG_DIALOG_V1_SET_MODAL } }
+
+// ---- popups ----
+
+/// Which side of 0..1 an anchor or gravity value points to: 0 start, 0.5 middle, 1 end.
+priv fn sides(v: u32) -> (f64, f64) {
+    let x: f64 = if v == 3 || v == 5 || v == 6 { 0.0 } else if v == 4 || v == 7 || v == 8 { 1.0 } else { 0.5 }
+    let y: f64 = if v == 1 || v == 5 || v == 7 { 0.0 } else if v == 2 || v == 6 || v == 8 { 1.0 } else { 0.5 }
+    (x, y)
+}
+/// Start of a popup of length `len` along one axis.
+priv fn along(from: i32, size: i32, anchor: f64, gravity: f64, len: i32, off: i32) -> i32 {
+    round_i(from.to_f64() + size.to_f64() * anchor - len.to_f64() * (1.0 - gravity)) + off
+}
+/// One axis of the positioner: flip, then slide, then shrink, as far as the client allows.
+priv fn fit(from: i32, size: i32, anchor: f64, gravity: f64, len: i32, off: i32, lo: i32, hi: i32, flip: bool, slide: bool, shrink: bool) -> (i32, i32) {
+    let at = along(from, size, anchor, gravity, len, off)
+    if at >= lo && at + len <= hi { return (at, len) }
+    if flip {
+        let other = along(from, size, 1.0 - anchor, 1.0 - gravity, len, 0 - off)
+        if other >= lo && other + len <= hi { return (other, len) }
+    }
+    if slide {
+        let moved = imax(imin(at, hi - len), lo)
+        if len <= hi - lo || !shrink { return (moved, len) }
+        at = moved
+    }
+    if shrink {
+        let a = imax(at, lo)
+        let b = imin(at + len, hi)
+        if b > a { return (a, b - a) }
+    }
+    (at, len)
+}
+/// Places a popup; `area` is the screen relative to the parent's geometry.
+pub fn solve(p: Positioner, area: Rect) -> Rect {
+    let (ax, ay) = sides(p.edge)
+    let (gx, gy) = sides(p.gravity)
+    let j = p.adjust
+    let (x, w) = fit(p.anchor.x, p.anchor.w, ax, gx, p.w, p.dx, area.x, area.x + area.w, j & 4 != 0, j & 1 != 0, j & 16 != 0)
+    let (y, h) = fit(p.anchor.y, p.anchor.h, ay, gy, p.h, p.dy, area.y, area.y + area.h, j & 8 != 0, j & 2 != 0, j & 32 != 0)
+    Rect { x, y, w, h }
+}
+
+test "a menu flips up at the bottom of the screen and slides left at its side" {
+    let area = Rect { x: 0, y: 0, w: 1000, h: 800 }
+    let below = Positioner { w: 200, h: 300, anchor: Rect { x: 50, y: 40, w: 80, h: 20 }, edge: 6, gravity: 8, adjust: 15 }
+    assert solve(below, area) == Rect { x: 50, y: 60, w: 200, h: 300 }
+    below.anchor.y = 700
+    assert solve(below, area) == Rect { x: 50, y: 400, w: 200, h: 300 }
+    below.adjust = 1
+    below.anchor.x = 900
+    assert solve(below, area).x == 800
+}
+
+priv fn place_popup(mut c: Comp, p: u32) {
+    let i = ix(p)
+    let (px, py) = origin_of(c, c.popups.items[i].parent)
+    let o = output_at(c, px.to_f64() + c.popups.items[i].pos.anchor.x.to_f64(), py.to_f64() + c.popups.items[i].pos.anchor.y.to_f64())
+    let root = c.popups.items[i].parent
+    while c.surfaces.ok(root) && c.surfaces.items[ix(root)].role is .Popup && c.popups.ok(c.surfaces.items[ix(root)].rh) { root = c.popups.items[ix(c.surfaces.items[ix(root)].rh)].parent }
+    let window = c.surfaces.ok(root) && c.surfaces.items[ix(root)].role is .Toplevel
+    let area = if window && c.windows.ok(c.surfaces.items[ix(root)].rh) && !c.windows.items[ix(c.surfaces.items[ix(root)].rh)].fullscreen { usable(c, o) } else { output_rect(c, o) }
+    c.popups.items[i].rect = solve(c.popups.items[i].pos, area.shift(0 - px, 0 - py))
+}
+priv fn configure_popup(mut c: Comp, p: u32) {
+    let i = ix(p)
+    let r = c.popups.items[i].rect
+    ev(mut c, c.popups.items[i].r, XDG_POPUP_E_CONFIGURE, [r.x.to_u32(), r.y.to_u32(), r.w.to_u32(), r.h.to_u32()])
+    let serial = next_serial(mut c)
+    let x = c.popups.items[i].xdg
+    c.xdgs.items[ix(x)].last_serial = serial
+    ev(mut c, c.xdgs.items[ix(x)].r, XDG_SURFACE_E_CONFIGURE, [serial])
+}
+
+pub fn on_popup(mut c: Comp, r: Res, o: Obj, op: u32, a: Args) needs { Sys, std.Unsafe } {
+    let i = ix(o.h)
+    if op == XDG_POPUP_GRAB {
+        c.popups.items[i].grab = true
+        if c.locked || !c.surfaces.ok(c.popups.items[i].parent) {
+            ev(mut c, r, XDG_POPUP_E_POPUP_DONE, [])
+            return
+        }
+        c.seat.popups.push(o.h)
+        refocus(mut c)
+    } else if op == XDG_POPUP_REPOSITION {
+        let q = c.arg(r, a.u[0], I_XDG_POSITIONER)
+        if q == 0 || c.positioners.items[ix(q)].w <= 0 { return }
+        c.popups.items[i].pos = c.positioners.items[ix(q)]
+        place_popup(mut c, o.h)
+        ev(mut c, r, XDG_POPUP_E_REPOSITIONED, [a.u[1]])
+        configure_popup(mut c, o.h)
+        dirty_all(mut c)
+    }
+}
+/// Closes every grabbing popup, innermost first.
+pub fn dismiss_popups(mut c: Comp) needs { Sys, std.Unsafe } {
+    let k = c.seat.popups.len()
+    if k == 0 { return }
+    while k > 0 {
+        k -= 1
+        let p = c.seat.popups[k]
+        if c.popups.ok(p) { ev(mut c, c.popups.items[ix(p)].r, XDG_POPUP_E_POPUP_DONE, []) }
+    }
+    c.seat.popups = []
+    refocus(mut c)
+}
+pub fn popup_gone(mut c: Comp, p: u32) needs { Sys, std.Unsafe } {
+    let i = ix(p)
+    let s = c.popups.items[i].surf
+    let x = c.popups.items[i].xdg
+    if c.surfaces.ok(s) { c.surfaces.items[ix(s)].rh = 0 }
+    if c.xdgs.ok(x) { c.xdgs.items[ix(x)].popup = 0 }
+    c.popups.drop(p, blank_popup())
+    drop_value(mut c.seat.popups, p)
+    dirty_all(mut c)
+    refocus(mut c)
+    pointer_refresh(mut c)
+}
+pub fn window_gone(mut c: Comp, w: u32) needs { Sys, std.Unsafe } {
+    let i = ix(w)
+    unmap_window(mut c, w, true)
+    let s = c.windows.items[i].surf
+    let x = c.windows.items[i].xdg
+    if c.surfaces.ok(s) { c.surfaces.items[ix(s)].rh = 0 }
+    if c.xdgs.ok(x) { c.xdgs.items[ix(x)].window = 0 }
+    for k in c.windows.all() { if c.windows.items[ix(k)].parent == w { c.windows.items[ix(k)].parent = c.windows.items[i].parent } }
+    tex_unref(mut c, c.windows.items[i].title_tex)
+    if c.focused == w { c.focused = 0 }
+    c.windows.drop(w, blank_window())
+}
+
+// ---- layer shell ----
+
+pub fn on_layer_shell(mut c: Comp, r: Res, op: u32, a: Args) needs { Sys, std.Unsafe } {
+    if op != ZWLR_LAYER_SHELL_V1_GET_LAYER_SURFACE { return }
+    let s = c.arg(r, a.u[1], I_WL_SURFACE)
+    if a.u[3] > 3 {
+        protocol_error(mut c, r, ZWLR_LAYER_SHELL_V1_ERROR_INVALID_LAYER, "bad layer")
+        return
+    }
+    let out = c.arg(r, a.u[2], I_WL_OUTPUT)
+    if !c.outputs.ok(out) { out = pointer_output(c) }
+    let l = c.layers.add(LayerSurf { r: Res {}, surf: s, out, ns: a.str(4), layer: a.u[3], pend: LayerState { layer: a.u[3] }, cur: LayerState { layer: a.u[3] }, rect: Rect {} })
+    if !take_role(mut c, r, s, .Layer, l, ZWLR_LAYER_SHELL_V1_ERROR_ROLE) {
+        c.layers.drop(l, blank_layer())
+        return
+    }
+    c.layers.items[ix(l)].r = new_obj(mut c, r, a.u[0], I_ZWLR_LAYER_SURFACE_V1, l)
+    // No screen to show it on: tell the client right away.
+    if out == 0 { ev(mut c, c.layers.items[ix(l)].r, ZWLR_LAYER_SURFACE_V1_E_CLOSED, []) }
+}
+pub fn blank_layer() -> LayerSurf { LayerSurf { r: Res {}, surf: 0, out: 0, ns: "", layer: 0, pend: LayerState {}, cur: LayerState {}, rect: Rect {} } }
+
+pub fn on_layer(mut c: Comp, r: Res, o: Obj, op: u32, a: Args) needs { Sys, std.Unsafe } {
+    let i = ix(o.h)
+    if op == ZWLR_LAYER_SURFACE_V1_SET_SIZE {
+        c.layers.items[i].pend.w = small(a.u[0].to_i64())
+        c.layers.items[i].pend.h = small(a.u[1].to_i64())
+    } else if op == ZWLR_LAYER_SURFACE_V1_SET_ANCHOR {
+        c.layers.items[i].pend.anchor = a.u[0] & 15
+    } else if op == ZWLR_LAYER_SURFACE_V1_SET_EXCLUSIVE_ZONE {
+        c.layers.items[i].pend.zone = small(a.i(0).to_i64())
+    } else if op == ZWLR_LAYER_SURFACE_V1_SET_MARGIN {
+        c.layers.items[i].pend.top = small(a.i(0).to_i64())
+        c.layers.items[i].pend.right = small(a.i(1).to_i64())
+        c.layers.items[i].pend.bottom = small(a.i(2).to_i64())
+        c.layers.items[i].pend.left = small(a.i(3).to_i64())
+    } else if op == ZWLR_LAYER_SURFACE_V1_SET_KEYBOARD_INTERACTIVITY {
+        c.layers.items[i].pend.keyboard = a.u[0]
+    } else if op == ZWLR_LAYER_SURFACE_V1_GET_POPUP {
+        let p = c.arg(r, a.u[0], I_XDG_POPUP)
+        if p != 0 { c.popups.items[ix(p)].parent = c.layers.items[i].surf }
+    } else if op == ZWLR_LAYER_SURFACE_V1_SET_LAYER {
+        if a.u[0] < 4 { c.layers.items[i].pend.layer = a.u[0] }
+    } else if op == ZWLR_LAYER_SURFACE_V1_SET_EXCLUSIVE_EDGE {
+        c.layers.items[i].pend.edge = a.u[0]
+    } else if op == ZWLR_LAYER_SURFACE_V1_ACK_CONFIGURE {
+        c.layers.items[i].serial = 0
+    }
+}
+priv fn layer_commit(mut c: Comp, l: u32) needs { Sys, std.Unsafe } {
+    let i = ix(l)
+    let s = c.layers.items[i].surf
+    let was = c.layers.items[i].cur
+    c.layers.items[i].cur = c.layers.items[i].pend
+    let shown = c.surfaces.items[ix(s)].w > 0
+    let fresh = !c.layers.items[i].configured
+    c.layers.items[i].configured = true
+    let had = c.layers.items[i].mapped
+    c.layers.items[i].mapped = shown
+    if had && !shown {
+        // Unmapped: the next commit starts over.
+        c.layers.items[i].configured = false
+        c.layers.items[i].sent_w = -1
+    }
+    if shown && !had {
+        c.layers.items[i].born = now_ns()
+        if c.layers.items[i].cur.keyboard == ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND && c.layers.items[i].cur.layer >= 2 { c.focus_layer = l }
+    }
+    if fresh || had != shown || was != c.layers.items[i].cur { arrange(mut c, c.layers.items[i].out) }
+    if had != shown || was.keyboard != c.layers.items[i].cur.keyboard || was.layer != c.layers.items[i].cur.layer {
+        refocus(mut c)
+        pointer_refresh(mut c)
+    }
+}
+pub fn layer_gone(mut c: Comp, l: u32) needs { Sys, std.Unsafe } {
+    let s = c.layers.items[ix(l)].surf
+    let o = c.layers.items[ix(l)].out
+    if c.surfaces.ok(s) { c.surfaces.items[ix(s)].rh = 0 }
+    if c.focus_layer == l { c.focus_layer = 0 }
+    c.layers.drop(l, blank_layer())
+    arrange(mut c, o)
+    refocus(mut c)
+    pointer_refresh(mut c)
+}
+
+// ---- session lock ----
+
+pub fn on_lock_manager(mut c: Comp, r: Res, op: u32, a: Args) needs { Sys, std.Unsafe } {
+    if op != EXT_SESSION_LOCK_MANAGER_V1_LOCK { return }
+    let l = new_obj(mut c, r, a.u[0], I_EXT_SESSION_LOCK_V1, 0)
+    if c.locked && c.alive(c.lock) {
+        // One lock screen at a time.
+        ev(mut c, l, EXT_SESSION_LOCK_V1_E_FINISHED, [])
+        return
+    }
+    c.lock = l
+    c.locked = true
+    c.lock_pending = true
+    for o in c.outputs.all() { c.outputs.items[ix(o)].veiled = false }
+    end_grab(mut c)
+    dismiss_popups(mut c)
+    refocus(mut c)
+    pointer_refresh(mut c)
+    dirty_all(mut c)
+    check_locked(mut c)
+}
+/// Confirms the lock once no screen shows the session any more.
+pub fn check_locked(mut c: Comp) {
+    if !c.lock_pending { return }
+    for o in c.outputs.all() {
+        let i = ix(o)
+        if c.outputs.items[i].enabled && c.outputs.items[i].on && !(c.outputs.items[i].veiled && !c.outputs.items[i].busy) { return }
+    }
+    c.lock_pending = false
+    ev(mut c, c.lock, EXT_SESSION_LOCK_V1_E_LOCKED, [])
+}
+pub fn on_lock(mut c: Comp, r: Res, op: u32, a: Args) needs { Sys, std.Unsafe } {
+    let ours = c.locked && r.cl == c.lock.cl && r.id == c.lock.id
+    if op == EXT_SESSION_LOCK_V1_GET_LOCK_SURFACE {
+        let s = c.arg(r, a.u[1], I_WL_SURFACE)
+        let out = c.arg(r, a.u[2], I_WL_OUTPUT)
+        let l = c.lock_surfs.add(LockSurf { r: Res {}, surf: s, out })
+        if !take_role(mut c, r, s, .Lock, l, EXT_SESSION_LOCK_V1_ERROR_ROLE) {
+            c.lock_surfs.drop(l, LockSurf { r: Res {}, surf: 0, out: 0 })
+            return
+        }
+        c.lock_surfs.items[ix(l)].r = new_obj(mut c, r, a.u[0], I_EXT_SESSION_LOCK_SURFACE_V1, l)
+        configure_lock(mut c, l)
+    } else if op == EXT_SESSION_LOCK_V1_UNLOCK_AND_DESTROY {
+        if !ours || c.lock_pending {
+            protocol_error(mut c, r, EXT_SESSION_LOCK_V1_ERROR_INVALID_UNLOCK, "not locked")
+            return
+        }
+        c.locked = false
+        c.lock = Res {}
+        dirty_all(mut c)
+        refocus(mut c)
+        pointer_refresh(mut c)
+    } else if op == EXT_SESSION_LOCK_V1_DESTROY && ours && !c.lock_pending {
+        protocol_error(mut c, r, EXT_SESSION_LOCK_V1_ERROR_INVALID_DESTROY, "destroyed while locked")
+    }
+}
+/// Lock surfaces fill their output, also after it changes.
+pub fn configure_lock(mut c: Comp, l: u32) {
+    let i = ix(l)
+    let r = output_rect(c, c.lock_surfs.items[i].out)
+    if c.lock_surfs.items[i].sent_w == r.w && c.lock_surfs.items[i].sent_h == r.h { return }
+    c.lock_surfs.items[i].sent_w = r.w
+    c.lock_surfs.items[i].sent_h = r.h
+    let serial = next_serial(mut c)
+    ev(mut c, c.lock_surfs.items[i].r, EXT_SESSION_LOCK_SURFACE_V1_E_CONFIGURE, [serial, r.w.to_u32(), r.h.to_u32()])
+}
+
+// ---- commits ----
+
+/// Checks a commit before it applies; false when it broke the protocol.
+pub fn role_accepts(mut c: Comp, s: u32, st: SState) -> bool needs { Sys, std.Unsafe } {
+    let i = ix(s)
+    let h = c.surfaces.items[i].rh
+    let attaches = st.set & SET_BUFFER != 0 && st.buf != 0
+    if c.surfaces.items[i].role is .Toplevel && c.windows.ok(h) {
+        let x = c.windows.items[ix(h)].xdg
+        if attaches && c.xdgs.ok(x) && !c.xdgs.items[ix(x)].configured {
+            protocol_error(mut c, c.xdgs.items[ix(x)].r, XDG_SURFACE_ERROR_UNCONFIGURED_BUFFER, "buffer before the first configure")
+            return false
+        }
+        c.old_frame = frame_rect(c, h)
+        // Last chance to picture a window that hides itself.
+        if st.set & SET_BUFFER != 0 && st.buf == 0 && c.windows.items[ix(h)].placed {
+            unmap_window(mut c, h, true)
+            c.windows.items[ix(h)].sent_any = false
+            c.windows.items[ix(h)].conf = Conf {}
+        }
+    }
+    true
+}
+
+pub fn role_commit(mut c: Comp, s: u32) needs { Sys, std.Unsafe } {
+    let i = ix(s)
+    let h = c.surfaces.items[i].rh
+    if c.surfaces.items[i].role is .Toplevel && c.windows.ok(h) {
+        let x = ix(c.windows.items[ix(h)].xdg)
+        c.xdgs.items[x].geom = c.xdgs.items[x].pend_geom
+        if c.surfaces.items[i].w == 0 && !c.windows.items[ix(h)].placed && c.xdgs.items[x].configured {
+            // Nothing to show yet. A window that was just taken down has to be configured anew.
+            if !c.windows.items[ix(h)].sent_any { c.xdgs.items[x].configured = false }
+            return
+        }
+        window_commit(mut c, h, c.old_frame)
+    } else if c.surfaces.items[i].role is .Popup && c.popups.ok(h) {
+        let x = ix(c.popups.items[ix(h)].xdg)
+        c.xdgs.items[x].geom = c.xdgs.items[x].pend_geom
+        let shown = c.surfaces.items[i].w > 0
+        let had = c.popups.items[ix(h)].mapped
+        c.popups.items[ix(h)].mapped = shown
+        if !shown && !had && !c.xdgs.items[x].configured && c.xdgs.items[x].last_serial == 0 {
+            place_popup(mut c, h)
+            configure_popup(mut c, h)
+        }
+        if shown != had {
+            dirty_all(mut c)
+            pointer_refresh(mut c)
+        }
+    } else if c.surfaces.items[i].role is .Layer && c.layers.ok(h) {
+        layer_commit(mut c, h)
+    } else if c.surfaces.items[i].role is .Lock {
+        refocus(mut c)
+    } else if c.surfaces.items[i].role is .Cursor {
+        if s == c.seat.cursor_surf { cursor_changed(mut c) }
+    } else if c.surfaces.items[i].role is .DragIcon | .InputPopup {
+        dirty_all(mut c)
+    }
+}
+
+/// The surface behind a role goes away before the role object.
+pub fn role_gone(mut c: Comp, s: u32) needs { Sys, std.Unsafe } {
+    let i = ix(s)
+    let h = c.surfaces.items[i].rh
+    if c.surfaces.items[i].role is .Toplevel && c.windows.ok(h) {
+        unmap_window(mut c, h, true)
+        c.windows.items[ix(h)].surf = 0
+    } else if c.surfaces.items[i].role is .Popup && c.popups.ok(h) {
+        c.popups.items[ix(h)].mapped = false
+        c.popups.items[ix(h)].surf = 0
+    } else if c.surfaces.items[i].role is .Layer && c.layers.ok(h) {
+        c.layers.items[ix(h)].mapped = false
+        c.layers.items[ix(h)].configured = false
+        arrange(mut c, c.layers.items[ix(h)].out)
+    }
+}
+
+// ---- outputs as clients see them ----
+
+/// Describes an output. Its name may be told only once, on the `first` time.
+pub fn send_output(mut c: Comp, o: u32, r: Res, first: bool) {
+    let i = ix(o)
+    let m = Msg.new()
+    m.i(c.outputs.items[i].x)
+    m.i(c.outputs.items[i].y)
+    m.i(c.outputs.items[i].mm_w)
+    m.i(c.outputs.items[i].mm_h)
+    m.i(0)
+    m.s(c.outputs.items[i].make)
+    m.s(c.outputs.items[i].model)
+    m.u(c.outputs.items[i].transform)
+    ev_msg(mut c, r, WL_OUTPUT_E_GEOMETRY, m)
+    let mode = c.outputs.items[i].mode
+    ev(mut c, r, WL_OUTPUT_E_MODE, [WL_OUTPUT_MODE_CURRENT, mode.w.to_u32(), mode.h.to_u32(), mode.refresh.to_u32()])
+    if r.ver >= 2 { ev(mut c, r, WL_OUTPUT_E_SCALE, [c.outputs.items[i].scale.ceil().to_u32()]) }
+    if r.ver >= 4 && first {
+        ev_str(mut c, r, WL_OUTPUT_E_NAME, c.outputs.items[i].name)
+        ev_str(mut c, r, WL_OUTPUT_E_DESCRIPTION, "${c.outputs.items[i].make} ${c.outputs.items[i].model}")
+    }
+    if r.ver >= 2 { ev(mut c, r, WL_OUTPUT_E_DONE, []) }
+}
+pub fn on_xdg_output_manager(mut c: Comp, r: Res, op: u32, a: Args) needs { Sys, std.Unsafe } {
+    if op != ZXDG_OUTPUT_MANAGER_V1_GET_XDG_OUTPUT { return }
+    let o = c.arg(r, a.u[1], I_WL_OUTPUT)
+    let x = new_obj(mut c, r, a.u[0], I_ZXDG_OUTPUT_V1, o)
+    if !c.outputs.ok(o) { return }
+    c.outputs.items[ix(o)].xdg_res.push(x)
+    send_xdg_output(mut c, o, x, true)
+    // Newer clients wait for wl_output.done instead of ours.
+    if x.ver >= 3 { ev(mut c, Res { cl: r.cl, id: a.u[1], ver: 2 }, WL_OUTPUT_E_DONE, []) }
+}
+priv fn send_xdg_output(mut c: Comp, o: u32, x: Res, first: bool) {
+    let r = output_rect(c, o)
+    ev(mut c, x, ZXDG_OUTPUT_V1_E_LOGICAL_POSITION, [r.x.to_u32(), r.y.to_u32()])
+    ev(mut c, x, ZXDG_OUTPUT_V1_E_LOGICAL_SIZE, [r.w.to_u32(), r.h.to_u32()])
+    if x.ver >= 2 && first {
+        ev_str(mut c, x, ZXDG_OUTPUT_V1_E_NAME, c.outputs.items[ix(o)].name)
+        ev_str(mut c, x, ZXDG_OUTPUT_V1_E_DESCRIPTION, "${c.outputs.items[ix(o)].make} ${c.outputs.items[ix(o)].model}")
+    }
+    if x.ver < 3 { ev(mut c, x, ZXDG_OUTPUT_V1_E_DONE, []) }
+}
+/// Position, mode, scale or rotation changed.
+pub fn output_changed(mut c: Comp, o: u32) needs { Sys, std.Unsafe } {
+    let i = ix(o)
+    c.outputs.items[i].prev = []
+    for x in c.outputs.items[i].xdg_res.clone() { send_xdg_output(mut c, o, x, false) }
+    for r in c.outputs.items[i].res.clone() { send_output(mut c, o, r, false) }
+    for l in c.lock_surfs.all() { configure_lock(mut c, l) }
+    outputs_changed(mut c)
+    heads_changed(mut c)
+}
+
+// ---- activation ----
+
+pub fn on_activation(mut c: Comp, r: Res, op: u32, a: Args) needs { Sys, std.Unsafe } {
+    if op == XDG_ACTIVATION_V1_GET_ACTIVATION_TOKEN {
+        let t = c.tokens.add(Token { text: "" })
+        let _ = new_obj(mut c, r, a.u[0], I_XDG_ACTIVATION_TOKEN_V1, t)
+    } else if op == XDG_ACTIVATION_V1_ACTIVATE {
+        let s = c.arg(r, a.u[1], I_WL_SURFACE)
+        if s == 0 || c.locked { return }
+        let root = root_of(c, s)
+        if !(c.surfaces.items[ix(root)].role is .Toplevel) { return }
+        let w = c.surfaces.items[ix(root)].rh
+        let text = a.str(0)
+        let now = now_ns()
+        for t in c.issued {
+            // A token is good for a minute, which covers slow-starting applications.
+            if t.text == text && now - t.at < 60000000000 && c.windows.ok(w) { focus_window(mut c, w) }
+        }
+        c.issued.retain({ t => t.text != text && now - t.at < 60000000000 })
+    }
+}
+pub fn on_token(mut c: Comp, r: Res, o: Obj, op: u32, a: Args) needs { Sys, std.Unsafe } {
+    if op != XDG_ACTIVATION_TOKEN_V1_COMMIT { return }
+    if !c.tokens.items[ix(o.h)].text.is_empty() {
+        protocol_error(mut c, r, XDG_ACTIVATION_TOKEN_V1_ERROR_ALREADY_USED, "token already committed")
+        return
+    }
+    let text = random_name()
+    c.tokens.items[ix(o.h)].text = text.clone()
+    // Only a client the user is working with may pass the focus on.
+    let owner = c.surfaces.ok(c.seat.kb) && c.surfaces.items[ix(c.seat.kb)].r.cl == r.cl || c.surfaces.ok(c.seat.press_surf) && c.surfaces.items[ix(c.seat.press_surf)].r.cl == r.cl
+    if owner { c.issued.push(Token { text: text.clone(), valid: true, at: now_ns() }) }
+    ev_str(mut c, r, XDG_ACTIVATION_TOKEN_V1_E_DONE, text)
+}
+/// 32 random hex digits.
+pub fn random_name() -> str needs { Sys } {
+    let raw: [u8; 16] = [0; 16]
+    let fd = open_path("/dev/urandom", O_CLOEXEC)
+    let _ = C.read(fd, mut raw)
+    let _ = C.close(fd)
+    let out = std.bytes.Bytes.new()
+    for b in raw { out.push_hex(b.to_u64(), 2, .Lower) }
+    std.text.from_utf8_lossy(out)
+}

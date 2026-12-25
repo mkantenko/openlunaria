@@ -1,0 +1,226 @@
+/// Child processes: the shell and the X11 bridge, restarted when they die; autostart; shortcuts' commands.
+namespace lunaria
+
+const RESTARTS: u64 = 5
+const RESTART_WINDOW: u64 = 60000000000
+
+pub struct Kid { name: str, argv: Vec<str>, pid: i32 = 0, starts: Vec<u64>, retry: u64 = 0 }
+/// A screenshot being written by another process, and who asked.
+pub struct Job { pid: i32, conn: u32, path: str }
+pub struct Procs { kids: Vec<Kid>, jobs: Vec<Job> }
+pub fn Procs.new() -> Procs { Procs { kids: [], jobs: [] } }
+
+/// Starts a program with its own process group and nothing blocked. `input` becomes its stdin
+/// (-1: nothing to read); `quiet` hides its output. Answers the pid, or 0.
+pub fn spawn(argv: Vec<str>, input: i32, quiet: bool) -> i32 needs { Sys, std.Unsafe } {
+    let acts = zalloc(256)
+    let attr = zalloc(512)
+    let mask = zalloc(128)
+    let list = zalloc((argv.len() + 1) * 8)
+    let pid = zalloc(8)
+    let _ = C.spawn_actions_init(acts)
+    let _ = C.spawn_attr_init(attr)
+    if input >= 0 { let _ = C.spawn_actions_dup(acts, input, 0) } else { let _ = C.spawn_actions_open(acts, 0, c"/dev/null", 0, 0) }
+    if quiet { for fd in 1i32..3 { let _ = C.spawn_actions_open(acts, fd, c"/dev/null", 1, 0) } }
+    // POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGMASK
+    let _ = C.spawn_attr_flags(attr, 10)
+    let _ = C.spawn_attr_pgroup(attr, 0)
+    let _ = C.spawn_attr_sigmask(attr, mask)
+    for i in 0..argv.len() { wr64(list + i * 8, c_dup(argv[i])) }
+    let environ = rd64(C.dlsym(0, c"environ"))
+    let ok = -1
+    provide { std.mem.Arena } {
+        try { ok = C.spawnp(pid, std.ffi.CStr.from_str(argv[0])?, acts, attr, list, environ) } catch { std.Malformed { .. } => no_c_text(argv[0]) }
+    }
+    let got = if ok == 0 { rd32(pid).to_i32() } else { 0 }
+    for i in 0..argv.len() { C.free(rd64(list + i * 8)) }
+    let _ = C.spawn_actions_destroy(acts)
+    let _ = C.spawn_attr_destroy(attr)
+    for p in [acts, attr, mask, list, pid] { C.free(p) }
+    if got == 0 { log("could not start ${argv[0]}") }
+    got
+}
+pub fn spawn_command(line: str) needs { Sys, std.Unsafe } { let _ = spawn(["sh", "-c", line.clone()], -1, true) }
+
+pub fn put_env(name: std.ffi.CStr, value: str) needs { Sys } {
+    provide { std.mem.Arena } {
+        try { let _ = C.setenv(name, std.ffi.CStr.from_str(value)?, 1) } catch { std.Malformed { .. } => no_c_text(value) }
+    }
+}
+
+/// An X display number nobody uses. Test sessions start high to stay clear of the real one.
+priv fn free_display(c: Comp) -> i32 needs { Sys } {
+    let start = if c.backend is .Drm { 0 } else { 20 + C.getpid() % 60 }
+    for n in start..start + 200 {
+        let used = false
+        for p in ["/tmp/.X11-unix/X$n", "/tmp/.X$n-lock"] {
+            // O_PATH
+            let fd = open_path(p, 0x280000)
+            if fd >= 0 {
+                used = true
+                let _ = C.close(fd)
+            }
+        }
+        if !used { return n }
+    }
+    start
+}
+
+/// Prepares the environment every child inherits and starts the session's programs.
+pub fn start_session(mut c: Comp, bare: bool) needs { Sys, std.Unsafe } {
+    put_env(c"WAYLAND_DISPLAY", c.socket)
+    put_env(c"LUNARIA_SOCKET", c.ipc.path)
+    put_env(c"XDG_CURRENT_DESKTOP", "Lunaria")
+    put_env(c"XDG_SESSION_TYPE", "wayland")
+    let _ = C.unsetenv(c"WAYLAND_SOCKET")
+    if bare { return }
+    let x = ":${free_display(c)}"
+    put_env(c"DISPLAY", x)
+    c.procs.kids.push(Kid { name: "xwayland-satellite", argv: ["xwayland-satellite", x], starts: [], retry: 1 })
+    let shell = env(c"LUNARIA_SHELL_CMD")
+    c.procs.kids.push(Kid { name: "shell", argv: ["sh", "-c", if shell.is_empty() { "exec qs -c lunaria" } else { shell }], starts: [], retry: 1 })
+    if c.backend is .Drm { for line in c.cfg.spawn { spawn_command(line) } }
+}
+
+/// Starts what is due; answers when to look again.
+pub fn procs_tick(mut c: Comp, now: u64) -> u64 needs { Sys, std.Unsafe } {
+    let next: u64 = 0xffffffffffffffff
+    for k in 0..c.procs.kids.len() {
+        let at = c.procs.kids[k].retry
+        if at == 0 { continue }
+        if now >= at {
+            c.procs.kids[k].starts.retain({ t => now - t < RESTART_WINDOW })
+            if c.procs.kids[k].starts.len() > RESTARTS {
+                log("${c.procs.kids[k].name} keeps failing, waiting a while")
+                c.procs.kids[k].retry = c.procs.kids[k].starts[0] + RESTART_WINDOW
+            } else {
+                c.procs.kids[k].starts.push(now)
+                c.procs.kids[k].pid = spawn(c.procs.kids[k].argv, -1, false)
+                c.procs.kids[k].retry = if c.procs.kids[k].pid == 0 { now + 5000000000 } else { 0 }
+            }
+        }
+        if c.procs.kids[k].retry != 0 && c.procs.kids[k].retry < next { next = c.procs.kids[k].retry }
+    }
+    next
+}
+/// Collects children that exited.
+pub fn reap(mut c: Comp) needs { Sys, std.Unsafe } {
+    let st = zalloc(8)
+    while true {
+        let pid = C.waitpid(-1, st, 1)
+        if pid <= 0 { break }
+        let status = rd32(st)
+        for k in 0..c.procs.kids.len() {
+            if c.procs.kids[k].pid != pid { continue }
+            log("${c.procs.kids[k].name} exited (status ${status >> 8}, signal ${status & 127})")
+            c.procs.kids[k].pid = 0
+            c.procs.kids[k].retry = now_ns() + 500000000
+        }
+        for j in c.procs.jobs { if j.pid == pid { reply(mut c, j.conn, if status == 0 { "{\"ok\":true,\"path\":${std.json.encode(j.path)}}" } else { "{\"ok\":false,\"error\":\"could not write the file\"}" }) } }
+        c.procs.jobs.retain({ j => j.pid != pid })
+    }
+    C.free(st)
+}
+pub fn stop_children(c: Comp) needs { Sys } {
+    for k in c.procs.kids { if k.pid > 0 { let _ = C.kill(0 - k.pid, 15) } }
+}
+
+/// Has a copy of this program compress the pixels in `fd`.
+pub fn spawn_encoder(mut c: Comp, fd: i32, w: i32, h: i32, path: str, conn: u32) -> bool needs { Sys, std.Unsafe } {
+    let pid = spawn(["/proc/self/exe", "--encode-png", "$w", "$h", path.clone()], fd, false)
+    if pid == 0 { return false }
+    c.procs.jobs.push(Job { pid, conn, path: path.clone() })
+    true
+}
+
+// ---- actions ----
+
+pub fn run_action(mut c: Comp, a: str) needs { Sys, std.Unsafe } {
+    let w = c.focused
+    let has = c.windows.ok(w)
+    if a.starts_with("shell:") {
+        emit(mut c, "{\"event\":\"shell\",\"name\":${std.json.encode(std.text.strip_prefix(a, "shell:") ?? "")}}")
+        return
+    }
+    if a.starts_with("spawn:") {
+        spawn_command(std.text.strip_prefix(a, "spawn:") ?? "")
+        return
+    }
+    match a {
+        "close" => if has { close_window(mut c, w) }
+        "maximize" => if has { set_maximized(mut c, w, !c.windows.items[ix(w)].maximized) }
+        "minimize" => if has { minimize(mut c, w) }
+        "fullscreen" => if has { set_fullscreen(mut c, w, !c.windows.items[ix(w)].fullscreen, 0) }
+        "snap_left" => snap_or_back(mut c, w, .Left)
+        "snap_right" => snap_or_back(mut c, w, .Right)
+        "snap_top_left" => snap_or_back(mut c, w, .TopLeft)
+        "snap_top_right" => snap_or_back(mut c, w, .TopRight)
+        "snap_bottom_left" => snap_or_back(mut c, w, .BottomLeft)
+        "snap_bottom_right" => snap_or_back(mut c, w, .BottomRight)
+        "move_to_next_output" => if has { move_to_next_output(mut c, w) }
+        "layout_next" => if c.layouts.len() > 0 { set_layout(mut c, (c.layout + 1) % c.layouts.len().to_u32()) }
+        "layout_last" => set_layout(mut c, c.layout_last)
+        "quit" => c.running = false
+        "reload_config" => reload(mut c)
+        "screen_off" => screens_off(mut c)
+        "volume_up" => volume(["set-volume", "-l", "1.0", "@DEFAULT_AUDIO_SINK@", "5%+"])
+        "volume_down" => volume(["set-volume", "@DEFAULT_AUDIO_SINK@", "5%-"])
+        "volume_mute" => volume(["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"])
+        "media_play_pause" => { let _ = spawn(["playerctl", "play-pause"], -1, true) }
+        "media_next" => { let _ = spawn(["playerctl", "next"], -1, true) }
+        "media_prev" => { let _ = spawn(["playerctl", "previous"], -1, true) }
+        "brightness_up" => brightness(mut c, 1)
+        "brightness_down" => brightness(mut c, -1)
+        _ => ()
+    }
+}
+/// The same shortcut again puts the window back.
+priv fn snap_or_back(mut c: Comp, w: u32, s: Snap) {
+    if c.windows.ok(w) { set_snap(mut c, w, if c.windows.items[ix(w)].snap == s { .None } else { s }) }
+}
+priv fn volume(args: Vec<str>) needs { Sys, std.Unsafe } {
+    let argv: Vec<str> = ["wpctl"]
+    for a in args { argv.push(a.clone()) }
+    let _ = spawn(argv, -1, true)
+}
+priv fn number_in(path: str) -> i64 needs { Sys } {
+    std.num.parse_i64((read_file(path) ?? "").trim()) ?? -1
+}
+/// One step of 5%, through logind, which lets the session's user do it.
+priv fn brightness(mut c: Comp, dir: i64) needs { Sys, std.Unsafe } {
+    for name in list_dir("/sys/class/backlight") {
+        let max = number_in("/sys/class/backlight/$name/max_brightness")
+        let now = number_in("/sys/class/backlight/$name/brightness")
+        if max <= 0 || now < 0 { continue }
+        let step = if max >= 20 { max / 20 } else { 1 }
+        let low = if max >= 100 { max / 100 } else { 1 }
+        let to = now + dir * step
+        if to > max { to = max }
+        if to < low { to = low }
+        bus_brightness(mut c, name, to.to_u32())
+        return
+    }
+}
+
+/// Applies the settings file as it is now.
+pub fn reload(mut c: Comp) needs { Sys, std.Unsafe } {
+    let layout = c.cfg.kb_layout.clone()
+    let options = c.cfg.kb_options.clone()
+    let rate = c.cfg.repeat_rate
+    let delay = c.cfg.repeat_delay
+    load_config(mut c)
+    if layout != c.cfg.kb_layout || options != c.cfg.kb_options {
+        if setup_keyboard(mut c) { emit(mut c, "{\"event\":\"layout\",\"index\":0}") }
+    }
+    if rate != c.cfg.repeat_rate || delay != c.cfg.repeat_delay {
+        for k in c.seat.keyboards.clone() { if k.ver >= 4 { ev(mut c, k, WL_KEYBOARD_E_REPEAT_INFO, [c.cfg.repeat_rate.to_u32(), c.cfg.repeat_delay.to_u32()]) } }
+    }
+    // Titles and buttons are drawn again in the new colours.
+    for w in c.windows.all() { c.windows.items[ix(w)].title_key = "" }
+    for g in std.mem.replace(mut c.glyphs, []) { tex_unref(mut c, g.tex) }
+    configure_inputs(mut c)
+    reapply_rules(mut c)
+    for o in c.outputs.all() { c.outputs.items[ix(o)].prev = [] }
+    dirty_all(mut c)
+    log("settings loaded")
+}

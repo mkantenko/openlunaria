@@ -1,0 +1,304 @@
+/// Sends each request to its handler, and clears up after every object that ends.
+namespace lunaria
+
+/// Everything clients can bind, except outputs, which come and go.
+pub fn add_globals(mut c: Comp) {
+    for (iface, ver) in [
+        (I_WL_COMPOSITOR, 6u32), (I_WL_SUBCOMPOSITOR, 1), (I_WL_SHM, 1), (I_ZWP_LINUX_DMABUF_V1, 4), (I_WL_DATA_DEVICE_MANAGER, 3)
+        (I_XDG_WM_BASE, 6), (I_ZXDG_DECORATION_MANAGER_V1, 1), (I_XDG_WM_DIALOG_V1, 1), (I_XDG_ACTIVATION_V1, 1), (I_ZWLR_LAYER_SHELL_V1, 5)
+        (I_EXT_SESSION_LOCK_MANAGER_V1, 1), (I_WP_VIEWPORTER, 1), (I_WP_FRACTIONAL_SCALE_MANAGER_V1, 1), (I_WP_ALPHA_MODIFIER_V1, 1)
+        (I_WP_SINGLE_PIXEL_BUFFER_MANAGER_V1, 1), (I_WP_PRESENTATION, 2), (I_EXT_BACKGROUND_EFFECT_MANAGER_V1, 1), (I_ORG_KDE_KWIN_BLUR_MANAGER, 1)
+        (I_WP_CURSOR_SHAPE_MANAGER_V1, 2), (I_ZWP_RELATIVE_POINTER_MANAGER_V1, 1), (I_ZWP_POINTER_CONSTRAINTS_V1, 1), (I_ZWP_POINTER_GESTURES_V1, 3)
+        (I_ZWP_KEYBOARD_SHORTCUTS_INHIBIT_MANAGER_V1, 1), (I_ZWP_VIRTUAL_KEYBOARD_MANAGER_V1, 1), (I_ZWLR_VIRTUAL_POINTER_MANAGER_V1, 2)
+        (I_ZWP_TEXT_INPUT_MANAGER_V3, 1), (I_ZWP_INPUT_METHOD_MANAGER_V2, 1), (I_ZWP_PRIMARY_SELECTION_DEVICE_MANAGER_V1, 1)
+        (I_ZWLR_DATA_CONTROL_MANAGER_V1, 2), (I_EXT_DATA_CONTROL_MANAGER_V1, 1), (I_ZWLR_FOREIGN_TOPLEVEL_MANAGER_V1, 3), (I_EXT_FOREIGN_TOPLEVEL_LIST_V1, 1)
+        (I_ZWLR_SCREENCOPY_MANAGER_V1, 3), (I_HYPRLAND_TOPLEVEL_EXPORT_MANAGER_V1, 2), (I_EXT_OUTPUT_IMAGE_CAPTURE_SOURCE_MANAGER_V1, 1)
+        (I_EXT_FOREIGN_TOPLEVEL_IMAGE_CAPTURE_SOURCE_MANAGER_V1, 1), (I_EXT_IMAGE_COPY_CAPTURE_MANAGER_V1, 1), (I_ZXDG_OUTPUT_MANAGER_V1, 3)
+        (I_ZWLR_OUTPUT_MANAGER_V1, 4), (I_ZWLR_GAMMA_CONTROL_MANAGER_V1, 1), (I_ZWLR_OUTPUT_POWER_MANAGER_V1, 1)
+        (I_EXT_IDLE_NOTIFIER_V1, 2), (I_ZWP_IDLE_INHIBIT_MANAGER_V1, 1), (I_WL_SEAT, 8), (I_WL_FIXES, 1)
+    ] { let _ = add_global(mut c, iface, ver, 0) }
+}
+
+/// A client bound a global: some have things to say at once.
+pub fn bound(mut c: Comp, r: Res, iface: u32, h: u32) needs { Sys, std.Unsafe } {
+    match iface {
+        I_WL_SHM => for f in [0u32, 1, FMT_ABGR, FMT_XBGR, FMT_ABGR10, FMT_XBGR10, FMT_ARGB10, FMT_XRGB10] { ev(mut c, r, WL_SHM_E_FORMAT, [f]) }
+        I_ZWP_LINUX_DMABUF_V1 => if r.ver < 4 {
+            for f in c.gl.formats.clone() {
+                if r.ver == 3 { ev(mut c, r, ZWP_LINUX_DMABUF_V1_E_MODIFIER, [f.format, (f.modifier >> 32).to_u32(), (f.modifier & 0xffffffff).to_u32()]) } else if f.modifier == MOD_INVALID { ev(mut c, r, ZWP_LINUX_DMABUF_V1_E_FORMAT, [f.format]) }
+            }
+        }
+        I_WL_SEAT => {
+            c.seat.seats.push(r)
+            send_seat(mut c, r)
+        }
+        I_WL_OUTPUT => {
+            c.outputs.items[ix(h)].res.push(r)
+            send_output(mut c, h, r, true)
+        }
+        I_WP_PRESENTATION => ev(mut c, r, WP_PRESENTATION_E_CLOCK_ID, [1])
+        I_EXT_BACKGROUND_EFFECT_MANAGER_V1 => ev(mut c, r, EXT_BACKGROUND_EFFECT_MANAGER_V1_E_CAPABILITIES, [if c.cfg.blur { 1 } else { 0 }])
+        I_ZWLR_FOREIGN_TOPLEVEL_MANAGER_V1 => wlr_list_bound(mut c, r)
+        I_EXT_FOREIGN_TOPLEVEL_LIST_V1 => ext_list_bound(mut c, r)
+        I_ZWLR_OUTPUT_MANAGER_V1 => out_manager_bound(mut c, r)
+        _ => ()
+    }
+}
+
+pub fn request(mut c: Comp, r: Res, o: Obj, op: u32, a: Args) needs { Sys, std.Unsafe } {
+    match o.iface {
+        I_WL_DISPLAY => on_display(mut c, r, op, a)
+        I_WL_REGISTRY => on_registry(mut c, r, a)
+        I_WL_COMPOSITOR => on_compositor(mut c, r, op, a)
+        I_WL_SURFACE => on_surface(mut c, r, o, op, a)
+        I_WL_REGION => on_region(mut c, o, op, a)
+        I_WL_SUBCOMPOSITOR => on_subcompositor(mut c, r, op, a)
+        I_WL_SUBSURFACE => on_subsurface(mut c, r, o, op, a)
+        I_WL_SHM => on_shm(mut c, r, op, a)
+        I_WL_SHM_POOL => on_shm_pool(mut c, r, o, op, a)
+        I_WL_FIXES => if op == WL_FIXES_DESTROY_REGISTRY { end_obj(mut c, Res { cl: r.cl, id: a.u[0] }) }
+        I_ZWP_LINUX_DMABUF_V1 => on_dmabuf(mut c, r, op, a)
+        I_ZWP_LINUX_BUFFER_PARAMS_V1 => on_dmabuf_params(mut c, r, o, op, a)
+        I_WP_SINGLE_PIXEL_BUFFER_MANAGER_V1 => on_pixel_manager(mut c, r, op, a)
+        I_WP_VIEWPORTER => on_viewporter(mut c, r, op, a)
+        I_WP_VIEWPORT => on_viewport(mut c, r, o, op, a)
+        I_WP_FRACTIONAL_SCALE_MANAGER_V1 => on_fractional(mut c, r, op, a)
+        I_WP_ALPHA_MODIFIER_V1 => on_alpha_manager(mut c, r, op, a)
+        I_WP_ALPHA_MODIFIER_SURFACE_V1 => on_alpha(mut c, o, op, a)
+        I_EXT_BACKGROUND_EFFECT_MANAGER_V1 => on_background_manager(mut c, r, op, a)
+        I_EXT_BACKGROUND_EFFECT_SURFACE_V1 => on_background(mut c, r, o, op, a)
+        I_ORG_KDE_KWIN_BLUR_MANAGER => on_kde_blur_manager(mut c, r, op, a)
+        I_ORG_KDE_KWIN_BLUR => on_kde_blur(mut c, r, o, op, a)
+        I_WP_PRESENTATION => if op == WP_PRESENTATION_FEEDBACK {
+            let f = new_obj(mut c, r, a.u[1], I_WP_PRESENTATION_FEEDBACK, 0)
+            let s = c.arg(r, a.u[0], I_WL_SURFACE)
+            if s != 0 { c.surfaces.items[ix(s)].pend.feedback.push(f.id) }
+        }
+
+        I_XDG_WM_BASE => on_wm_base(mut c, r, op, a)
+        I_XDG_POSITIONER => on_positioner(mut c, r, o, op, a)
+        I_XDG_SURFACE => on_xdg_surface(mut c, r, o, op, a)
+        I_XDG_TOPLEVEL => on_toplevel(mut c, r, o, op, a)
+        I_XDG_POPUP => on_popup(mut c, r, o, op, a)
+        I_ZXDG_DECORATION_MANAGER_V1 => on_deco_manager(mut c, r, op, a)
+        I_ZXDG_TOPLEVEL_DECORATION_V1 => on_deco(mut c, r, o, op, a)
+        I_XDG_WM_DIALOG_V1 => on_dialog_manager(mut c, r, op, a)
+        I_XDG_DIALOG_V1 => on_dialog(mut c, o, op)
+        I_XDG_ACTIVATION_V1 => on_activation(mut c, r, op, a)
+        I_XDG_ACTIVATION_TOKEN_V1 => on_token(mut c, r, o, op, a)
+        I_ZWLR_LAYER_SHELL_V1 => on_layer_shell(mut c, r, op, a)
+        I_ZWLR_LAYER_SURFACE_V1 => on_layer(mut c, r, o, op, a)
+        I_EXT_SESSION_LOCK_MANAGER_V1 => on_lock_manager(mut c, r, op, a)
+        I_EXT_SESSION_LOCK_V1 => on_lock(mut c, r, op, a)
+
+        I_WL_SEAT => on_seat(mut c, r, op, a)
+        I_WL_POINTER => on_pointer(mut c, r, op, a)
+        I_WP_CURSOR_SHAPE_MANAGER_V1 => if op != WP_CURSOR_SHAPE_MANAGER_V1_DESTROY { let _ = new_obj(mut c, r, a.u[0], I_WP_CURSOR_SHAPE_DEVICE_V1, 0) }
+        I_WP_CURSOR_SHAPE_DEVICE_V1 => on_shape_device(mut c, r, op, a)
+        I_ZWP_RELATIVE_POINTER_MANAGER_V1 => if op != ZWP_RELATIVE_POINTER_MANAGER_V1_DESTROY { c.seat.relatives.push(new_obj(mut c, r, a.u[0], I_ZWP_RELATIVE_POINTER_V1, 0)) }
+        I_ZWP_POINTER_GESTURES_V1 => match op {
+            ZWP_POINTER_GESTURES_V1_GET_SWIPE_GESTURE => c.seat.swipes.push(new_obj(mut c, r, a.u[0], I_ZWP_POINTER_GESTURE_SWIPE_V1, 0))
+            ZWP_POINTER_GESTURES_V1_GET_PINCH_GESTURE => c.seat.pinches.push(new_obj(mut c, r, a.u[0], I_ZWP_POINTER_GESTURE_PINCH_V1, 0))
+            ZWP_POINTER_GESTURES_V1_GET_HOLD_GESTURE => c.seat.holds.push(new_obj(mut c, r, a.u[0], I_ZWP_POINTER_GESTURE_HOLD_V1, 0))
+            _ => ()
+        }
+        I_ZWP_POINTER_CONSTRAINTS_V1 => on_constraints(mut c, r, op, a)
+        I_ZWP_LOCKED_POINTER_V1 => on_constraint(mut c, r, op, a, true)
+        I_ZWP_CONFINED_POINTER_V1 => on_constraint(mut c, r, op, a, false)
+        I_ZWP_KEYBOARD_SHORTCUTS_INHIBIT_MANAGER_V1 => if op != ZWP_KEYBOARD_SHORTCUTS_INHIBIT_MANAGER_V1_DESTROY {
+            let k = new_obj(mut c, r, a.u[0], I_ZWP_KEYBOARD_SHORTCUTS_INHIBITOR_V1, 0)
+            c.shortcut_inhibit.push((k, c.arg(r, a.u[1], I_WL_SURFACE)))
+            ev(mut c, k, ZWP_KEYBOARD_SHORTCUTS_INHIBITOR_V1_E_ACTIVE, [])
+        }
+        I_ZWP_VIRTUAL_KEYBOARD_MANAGER_V1 => {
+            let v = c.vkeys.add(VKey { r: Res {} })
+            c.vkeys.items[ix(v)].r = new_obj(mut c, r, a.u[1], I_ZWP_VIRTUAL_KEYBOARD_V1, v)
+        }
+        I_ZWP_VIRTUAL_KEYBOARD_V1 => on_virtual_keyboard(mut c, o, op, a)
+        I_ZWLR_VIRTUAL_POINTER_MANAGER_V1 => if op != ZWLR_VIRTUAL_POINTER_MANAGER_V1_DESTROY {
+            let _ = new_obj(mut c, r, a.u[if op == ZWLR_VIRTUAL_POINTER_MANAGER_V1_CREATE_VIRTUAL_POINTER { 1u64 } else { 2 }], I_ZWLR_VIRTUAL_POINTER_V1, 0)
+        }
+        I_ZWLR_VIRTUAL_POINTER_V1 => on_virtual_pointer(mut c, op, a)
+
+        I_WL_DATA_DEVICE_MANAGER => on_data_manager(mut c, r, .Core, op, a)
+        I_ZWP_PRIMARY_SELECTION_DEVICE_MANAGER_V1 => on_data_manager(mut c, r, .Primary, op, a)
+        I_ZWLR_DATA_CONTROL_MANAGER_V1 => on_data_manager(mut c, r, .WlrControl, op, a)
+        I_EXT_DATA_CONTROL_MANAGER_V1 => on_data_manager(mut c, r, .ExtControl, op, a)
+        I_WL_DATA_SOURCE | I_ZWP_PRIMARY_SELECTION_SOURCE_V1 | I_ZWLR_DATA_CONTROL_SOURCE_V1 | I_EXT_DATA_CONTROL_SOURCE_V1 => on_source(mut c, o, op, a)
+        I_WL_DATA_DEVICE => on_device(mut c, r, .Core, op, a)
+        I_ZWP_PRIMARY_SELECTION_DEVICE_V1 => on_device(mut c, r, .Primary, op, a)
+        I_ZWLR_DATA_CONTROL_DEVICE_V1 => on_device(mut c, r, .WlrControl, op, a)
+        I_EXT_DATA_CONTROL_DEVICE_V1 => on_device(mut c, r, .ExtControl, op, a)
+        I_WL_DATA_OFFER => on_offer(mut c, r, o, .Core, op, a)
+        I_ZWP_PRIMARY_SELECTION_OFFER_V1 => if op == 0 { on_offer(mut c, r, o, .Primary, op, a) }
+        I_ZWLR_DATA_CONTROL_OFFER_V1 | I_EXT_DATA_CONTROL_OFFER_V1 => if op == 0 { on_offer(mut c, r, o, .WlrControl, op, a) }
+
+        I_ZWP_TEXT_INPUT_MANAGER_V3 => on_text_manager(mut c, r, op, a)
+        I_ZWP_TEXT_INPUT_V3 => on_text_input(mut c, o, op, a)
+        I_ZWP_INPUT_METHOD_MANAGER_V2 => on_method_manager(mut c, r, op, a)
+        I_ZWP_INPUT_METHOD_V2 => on_method(mut c, r, o, op, a)
+
+        I_ZWLR_FOREIGN_TOPLEVEL_MANAGER_V1 => {
+            c.wlr_lists.retain({ x => x != r })
+            ev(mut c, r, ZWLR_FOREIGN_TOPLEVEL_MANAGER_V1_E_FINISHED, [])
+            end_obj(mut c, r)
+        }
+        I_ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1 => on_wlr_handle(mut c, r, o, op, a)
+        I_EXT_FOREIGN_TOPLEVEL_LIST_V1 => if op == EXT_FOREIGN_TOPLEVEL_LIST_V1_STOP {
+            c.ext_lists.retain({ x => x != r })
+            ev(mut c, r, EXT_FOREIGN_TOPLEVEL_LIST_V1_E_FINISHED, [])
+        }
+
+        I_ZWLR_SCREENCOPY_MANAGER_V1 => on_screencopy(mut c, r, op, a)
+        I_ZWLR_SCREENCOPY_FRAME_V1 => on_screencopy_frame(mut c, r, o, op, a)
+        I_HYPRLAND_TOPLEVEL_EXPORT_MANAGER_V1 => on_hypr_export(mut c, r, op, a)
+        I_HYPRLAND_TOPLEVEL_EXPORT_FRAME_V1 => on_hypr_frame(mut c, r, o, op, a)
+        I_EXT_OUTPUT_IMAGE_CAPTURE_SOURCE_MANAGER_V1 => on_output_source(mut c, r, op, a)
+        I_EXT_FOREIGN_TOPLEVEL_IMAGE_CAPTURE_SOURCE_MANAGER_V1 => on_window_source(mut c, r, op, a)
+        I_EXT_IMAGE_COPY_CAPTURE_MANAGER_V1 => on_copy_manager(mut c, r, op, a)
+        I_EXT_IMAGE_COPY_CAPTURE_SESSION_V1 => on_copy_session(mut c, r, o, op, a)
+        I_EXT_IMAGE_COPY_CAPTURE_FRAME_V1 => on_copy_frame(mut c, r, o, op, a)
+        I_EXT_IMAGE_COPY_CAPTURE_CURSOR_SESSION_V1 => on_cursor_session(mut c, r, op, a)
+
+        I_ZXDG_OUTPUT_MANAGER_V1 => on_xdg_output_manager(mut c, r, op, a)
+        I_ZWLR_OUTPUT_MANAGER_V1 => on_out_manager(mut c, r, op, a)
+        I_ZWLR_OUTPUT_CONFIGURATION_V1 => on_out_plan(mut c, r, o, op, a)
+        I_ZWLR_OUTPUT_CONFIGURATION_HEAD_V1 => on_out_wish(mut c, r, o, op, a)
+        I_ZWLR_GAMMA_CONTROL_MANAGER_V1 => on_gamma_manager(mut c, r, op, a)
+        I_ZWLR_GAMMA_CONTROL_V1 => on_gamma(mut c, r, o, op, a)
+        I_ZWLR_OUTPUT_POWER_MANAGER_V1 => on_power_manager(mut c, r, op, a)
+        I_ZWLR_OUTPUT_POWER_V1 => on_power(mut c, r, o, op, a)
+        I_EXT_IDLE_NOTIFIER_V1 => on_idle_notifier(mut c, r, op, a)
+        I_ZWP_IDLE_INHIBIT_MANAGER_V1 => if op == ZWP_IDLE_INHIBIT_MANAGER_V1_CREATE_INHIBITOR {
+            let s = c.arg(r, a.u[1], I_WL_SURFACE)
+            let _ = new_obj(mut c, r, a.u[0], I_ZWP_IDLE_INHIBITOR_V1, s)
+            if s != 0 { c.surfaces.items[ix(s)].idle_inhibitors += 1 }
+        }
+        // What is left has nothing but a destructor.
+        _ => ()
+    }
+}
+
+priv fn without(list: Vec<Res>, r: Res) -> Vec<Res> {
+    let out: Vec<Res> = []
+    for x in list { if x.cl != r.cl || x.id != r.id { out.push(x) } }
+    out
+}
+
+/// An object ended, by its destructor or with its client.
+pub fn object_gone(mut c: Comp, r: Res, o: Obj) needs { Sys, std.Unsafe } {
+    let i = ix(o.h)
+    match o.iface {
+        I_WL_REGISTRY => c.registries = without(c.registries, r)
+        I_WL_SURFACE => {
+            surface_gone(mut c, o.h)
+            for k in 0..c.shortcut_inhibit.len() { if c.shortcut_inhibit[k].1 == o.h { c.shortcut_inhibit[k].1 = 0 } }
+        }
+        I_WL_CALLBACK => for s in c.surfaces.all() {
+            // Only when its client leaves with frames still owed.
+            if c.surfaces.items[ix(s)].r.cl == r.cl { drop_value(mut c.surfaces.items[ix(s)].frames, r.id) }
+        }
+        I_WP_PRESENTATION_FEEDBACK => for x in c.outputs.all() { c.outputs.items[ix(x)].feedback = without(c.outputs.items[ix(x)].feedback, r) }
+        I_WL_REGION => c.regions.drop(o.h, [])
+        I_WL_SUBSURFACE => if c.surfaces.ok(o.h) {
+            let p = c.surfaces.items[i].parent
+            c.surfaces.items[i].parent = 0
+            if c.surfaces.ok(p) {
+                drop_value(mut c.surfaces.items[ix(p)].kids, o.h)
+                drop_value(mut c.surfaces.items[ix(p)].pend_kids, o.h)
+                touch(mut c, p)
+            }
+        }
+        I_WL_SHM_POOL => pool_unref(mut c, o.h)
+        I_WL_BUFFER => buffer_gone(mut c, o.h)
+        I_ZWP_LINUX_BUFFER_PARAMS_V1 => {
+            for p in c.params.items[i].planes { let _ = C.close(p.fd) }
+            c.params.drop(o.h, DmaParams { planes: [], seen: [] })
+        }
+        I_WP_VIEWPORT => if c.surfaces.ok(o.h) {
+            c.surfaces.items[i].viewport = 0
+            c.surfaces.items[i].pend.src = RectF { w: -1.0 }
+            c.surfaces.items[i].pend.dst_w = -1
+            c.surfaces.items[i].pend.dst_h = -1
+            c.surfaces.items[i].pend.set |= SET_SRC | SET_DST
+        }
+        I_WP_FRACTIONAL_SCALE_V1 => if c.surfaces.ok(o.h) { c.surfaces.items[i].fractional = 0 }
+        I_WP_ALPHA_MODIFIER_SURFACE_V1 => if c.surfaces.ok(o.h) {
+            c.surfaces.items[i].alpha_obj = 0
+            c.surfaces.items[i].pend.alpha = 1.0
+            c.surfaces.items[i].pend.set |= SET_ALPHA
+        }
+        I_EXT_BACKGROUND_EFFECT_SURFACE_V1 => if c.surfaces.ok(o.h) {
+            c.surfaces.items[i].pend.blur = BlurWish.new()
+            c.surfaces.items[i].pend.set |= SET_BLUR
+        }
+
+        I_XDG_POSITIONER => c.positioners.drop(o.h, Positioner { anchor: Rect {} })
+        I_XDG_SURFACE => c.xdgs.drop(o.h, XdgSurf { r: Res {}, surf: 0, geom: Rect {}, pend_geom: Rect {} })
+        I_XDG_TOPLEVEL => window_gone(mut c, o.h)
+        I_XDG_POPUP => popup_gone(mut c, o.h)
+        I_ZXDG_TOPLEVEL_DECORATION_V1 => if c.windows.ok(o.h) { c.windows.items[i].deco = 0 }
+        I_XDG_DIALOG_V1 => if c.windows.ok(o.h) { c.windows.items[i].modal = false }
+        I_XDG_ACTIVATION_TOKEN_V1 => c.tokens.drop(o.h, Token { text: "" })
+        I_ZWLR_LAYER_SURFACE_V1 => layer_gone(mut c, o.h)
+        I_EXT_SESSION_LOCK_SURFACE_V1 => {
+            let s = c.lock_surfs.items[i].surf
+            if c.surfaces.ok(s) { c.surfaces.items[ix(s)].rh = 0 }
+            c.lock_surfs.drop(o.h, LockSurf { r: Res {}, surf: 0, out: 0 })
+            dirty_all(mut c)
+            refocus(mut c)
+        }
+
+        I_WL_SEAT => c.seat.seats = without(c.seat.seats, r)
+        I_WL_POINTER => c.seat.pointers = without(c.seat.pointers, r)
+        I_WL_KEYBOARD => c.seat.keyboards = without(c.seat.keyboards, r)
+        I_WL_TOUCH => c.seat.touches = without(c.seat.touches, r)
+        I_ZWP_RELATIVE_POINTER_V1 => c.seat.relatives = without(c.seat.relatives, r)
+        I_ZWP_POINTER_GESTURE_SWIPE_V1 => c.seat.swipes = without(c.seat.swipes, r)
+        I_ZWP_POINTER_GESTURE_PINCH_V1 => c.seat.pinches = without(c.seat.pinches, r)
+        I_ZWP_POINTER_GESTURE_HOLD_V1 => c.seat.holds = without(c.seat.holds, r)
+        I_ZWP_LOCKED_POINTER_V1 | I_ZWP_CONFINED_POINTER_V1 => constraint_gone(mut c, r)
+        I_ZWP_KEYBOARD_SHORTCUTS_INHIBITOR_V1 => c.shortcut_inhibit.retain({ x => x.0.cl != r.cl || x.0.id != r.id })
+        I_ZWP_VIRTUAL_KEYBOARD_V1 => {
+            if c.vkeys.items[i].fd >= 0 { let _ = C.close(c.vkeys.items[i].fd) }
+            if c.vkeys.items[i].map != 0 { Xkb.keymap_unref(c.vkeys.items[i].map) }
+            let used = c.seat.map_from == o.h
+            c.vkeys.drop(o.h, VKey { r: Res {} })
+            if used { use_keymap(mut c, 0) }
+        }
+
+        I_WL_DATA_SOURCE | I_ZWP_PRIMARY_SELECTION_SOURCE_V1 | I_ZWLR_DATA_CONTROL_SOURCE_V1 | I_EXT_DATA_CONTROL_SOURCE_V1 => source_gone(mut c, o.h)
+        I_WL_DATA_DEVICE | I_ZWP_PRIMARY_SELECTION_DEVICE_V1 | I_ZWLR_DATA_CONTROL_DEVICE_V1 | I_EXT_DATA_CONTROL_DEVICE_V1 => c.seat.devices.retain({ d => d.r.cl != r.cl || d.r.id != r.id })
+        I_WL_DATA_OFFER => offer_gone(mut c, o)
+
+        I_ZWP_TEXT_INPUT_V3 => {
+            c.text_inputs.drop(o.h, TextInput { r: Res {}, pend: TextState.new(), cur: TextState.new() })
+            text_focus(mut c, c.seat.kb, c.seat.kb)
+        }
+        I_ZWP_INPUT_METHOD_V2 => if c.ims.ok(o.h) { method_gone(mut c, o.h) }
+        I_ZWP_INPUT_POPUP_SURFACE_V2 => if c.ims.ok(o.h) { c.ims.items[i].popup = 0 }
+        I_ZWP_INPUT_METHOD_KEYBOARD_GRAB_V2 => if c.ims.ok(o.h) { c.ims.items[i].grab = Res {} }
+
+        I_ZWLR_FOREIGN_TOPLEVEL_MANAGER_V1 => c.wlr_lists = without(c.wlr_lists, r)
+        I_EXT_FOREIGN_TOPLEVEL_LIST_V1 => c.ext_lists = without(c.ext_lists, r)
+        I_ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1 | I_EXT_FOREIGN_TOPLEVEL_HANDLE_V1 => handle_gone(mut c, r, o.h)
+
+        I_ZWLR_SCREENCOPY_FRAME_V1 | I_HYPRLAND_TOPLEVEL_EXPORT_FRAME_V1 | I_EXT_IMAGE_COPY_CAPTURE_FRAME_V1 => c.captures.drop(o.h, Capture { r: Res {}, kind: .Ext, part: Rect {} })
+        I_EXT_IMAGE_COPY_CAPTURE_SESSION_V1 => if c.sessions.ok(o.h) { c.sessions.drop(o.h, CapSession { r: Res {} }) }
+
+        I_WL_OUTPUT => if c.outputs.ok(o.h) { c.outputs.items[i].res = without(c.outputs.items[i].res, r) }
+        I_ZXDG_OUTPUT_V1 => if c.outputs.ok(o.h) { c.outputs.items[i].xdg_res = without(c.outputs.items[i].xdg_res, r) }
+        I_ZWLR_OUTPUT_MANAGER_V1 => {
+            c.out_managers = without(c.out_managers, r)
+            // Its heads mean nothing without it.
+            if !c.alive(r) { c.out_heads.retain({ x => x.r.cl != r.cl }) }
+        }
+        I_ZWLR_OUTPUT_HEAD_V1 => c.out_heads.retain({ x => x.r.cl != r.cl || x.r.id != r.id })
+        I_ZWLR_OUTPUT_CONFIGURATION_V1 => c.plans.drop(o.h, OutPlan { r: Res {}, serial: 0, heads: [] })
+        I_ZWLR_GAMMA_CONTROL_V1 => gamma_gone(mut c, r, o.h)
+        I_ZWLR_OUTPUT_POWER_V1 => c.power_objs = without(c.power_objs, r)
+        I_EXT_IDLE_NOTIFICATION_V1 => c.idles.drop(o.h, IdleWatch { r: Res {}, timeout: 0 })
+        I_ZWP_IDLE_INHIBITOR_V1 => if c.surfaces.ok(o.h) { c.surfaces.items[i].idle_inhibitors = c.surfaces.items[i].idle_inhibitors.saturating_sub(1) }
+        _ => ()
+    }
+}

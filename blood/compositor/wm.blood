@@ -1,0 +1,633 @@
+/// Windows: placement, stacking, focus, maximize, snap, fullscreen, minimize; and the space
+/// panels leave for them.
+///
+/// A window's `x`, `y` is the top-left of its content. Its frame adds the titlebar on top.
+namespace lunaria
+
+pub const TITLE_H: i32 = 56
+
+// ---- outputs ----
+
+pub fn main_output(c: Comp) -> u32 {
+    let best: u32 = 0
+    for o in c.outputs.all() {
+        if !c.outputs.items[ix(o)].enabled { continue }
+        if best == 0 || (c.outputs.items[ix(o)].x, c.outputs.items[ix(o)].y) < (c.outputs.items[ix(best)].x, c.outputs.items[ix(best)].y) { best = o }
+    }
+    best
+}
+pub fn output_at(c: Comp, x: f64, y: f64) -> u32 {
+    for o in c.outputs.all() { if c.outputs.items[ix(o)].enabled && c.outputs.items[ix(o)].rect().has(x, y) { return o } }
+    main_output(c)
+}
+pub fn pointer_output(c: Comp) -> u32 { output_at(c, c.seat.x, c.seat.y) }
+pub fn output_rect(c: Comp, o: u32) -> Rect { if c.outputs.ok(o) { c.outputs.items[ix(o)].rect() } else { Rect { w: 1920, h: 1080 } } }
+pub fn usable(c: Comp, o: u32) -> Rect { if c.outputs.ok(o) { c.outputs.items[ix(o)].usable } else { Rect { w: 1920, h: 1080 } } }
+/// The output showing most of `r`.
+pub fn output_for(c: Comp, r: Rect) -> u32 {
+    let best: u32 = 0
+    let most: i64 = 0
+    for o in c.outputs.all() {
+        if !c.outputs.items[ix(o)].enabled { continue }
+        let s = c.outputs.items[ix(o)].rect().clip(r)
+        let area = s.w.to_i64() * s.h.to_i64()
+        if area > most {
+            most = area
+            best = o
+        }
+    }
+    if best == 0 { output_at(c, (r.x + r.w / 2).to_f64(), (r.y + r.h / 2).to_f64()) } else { best }
+}
+
+pub fn dirty_all(mut c: Comp) { for o in c.outputs.all() { c.outputs.items[ix(o)].dirty = true } }
+
+/// The outputs showing a surface need a new frame.
+pub fn touch(mut c: Comp, s: u32) {
+    let root = root_of(c, s)
+    if !c.surfaces.ok(root) { return }
+    let i = ix(root)
+    if c.surfaces.items[i].role is .Toplevel {
+        let w = c.surfaces.items[i].rh
+        if c.windows.ok(w) { c.windows.items[ix(w)].commit_seq += 1 }
+    }
+    if c.surfaces.items[i].outputs.len() == 0 {
+        dirty_all(mut c)
+        return
+    }
+    for o in c.surfaces.items[i].outputs { if c.outputs.ok(o) { c.outputs.items[ix(o)].dirty = true } }
+}
+
+// ---- geometry ----
+
+/// The part of a window's surface that is the window, without client shadows.
+pub fn xdg_geom(c: Comp, x: u32) -> Rect {
+    if !c.xdgs.ok(x) { return Rect {} }
+    let s = c.xdgs.items[ix(x)].surf
+    let all = if c.surfaces.ok(s) { Rect { x: 0, y: 0, w: c.surfaces.items[ix(s)].w, h: c.surfaces.items[ix(s)].h } } else { Rect {} }
+    if c.xdgs.items[ix(x)].has_geom && !c.xdgs.items[ix(x)].geom.empty() { c.xdgs.items[ix(x)].geom } else { all }
+}
+pub fn titled(c: Comp, w: u32) -> bool { c.windows.items[ix(w)].server_deco && !c.windows.items[ix(w)].fullscreen }
+pub fn content_rect(c: Comp, w: u32) -> Rect {
+    let g = xdg_geom(c, c.windows.items[ix(w)].xdg)
+    Rect { x: c.windows.items[ix(w)].x, y: c.windows.items[ix(w)].y, w: g.w, h: g.h }
+}
+pub fn frame_rect(c: Comp, w: u32) -> Rect {
+    let r = content_rect(c, w)
+    if titled(c, w) { Rect { x: r.x, y: r.y - TITLE_H, w: r.w, h: r.h + TITLE_H } } else { r }
+}
+/// Content size that fills `area`, and where it goes.
+priv fn fill_area(c: Comp, w: u32, area: Rect) -> Rect {
+    if titled(c, w) { Rect { x: area.x, y: area.y + TITLE_H, w: area.w, h: imax(area.h - TITLE_H, 1) } } else { area }
+}
+pub fn snap_area(u: Rect, s: Snap) -> Rect {
+    let hw = u.w / 2
+    let hh = u.h / 2
+    match s {
+        .None => u
+        .Left => Rect { x: u.x, y: u.y, w: hw, h: u.h }
+        .Right => Rect { x: u.x + hw, y: u.y, w: u.w - hw, h: u.h }
+        .TopLeft => Rect { x: u.x, y: u.y, w: hw, h: hh }
+        .TopRight => Rect { x: u.x + hw, y: u.y, w: u.w - hw, h: hh }
+        .BottomLeft => Rect { x: u.x, y: u.y + hh, w: hw, h: u.h - hh }
+        .BottomRight => Rect { x: u.x + hw, y: u.y + hh, w: u.w - hw, h: u.h - hh }
+    }
+}
+
+// ---- animation ----
+
+/// How a frame is shown right now: `base` is where it really is, `show` where it appears.
+@derive(Copy)
+pub struct Pose { base: RectF, show: RectF, alpha: f64 = 1.0 }
+
+pub fn ease(t: f64) -> f64 {
+    let u = 1.0 - t.clamp(0.0, 1.0)
+    1.0 - u * u * u
+}
+pub fn mix_rect(a: RectF, b: RectF, t: f64) -> RectF {
+    RectF { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t, w: a.w + (b.w - a.w) * t, h: a.h + (b.h - a.h) * t }
+}
+pub fn scaled(r: RectF, k: f64) -> RectF { RectF { x: r.x + r.w * (1.0 - k) / 2.0, y: r.y + r.h * (1.0 - k) / 2.0, w: r.w * k, h: r.h * k } }
+
+pub fn pose_of(c: Comp, w: u32, now: u64) -> Pose {
+    let base = frame_rect(c, w).float()
+    let .Some(a) = c.windows.items[ix(w)].anim else { return Pose { base, show: base } }
+    let p = ease(progress(a.start, a.dur, now))
+    match a.kind {
+        .Open => Pose { base, show: scaled(base, 0.9 + 0.1 * p), alpha: p }
+        .Restore => Pose { base, show: mix_rect(a.from, base, p), alpha: 0.3 + 0.7 * p }
+        .Tween => Pose { base, show: mix_rect(a.from, base, p) }
+    }
+}
+pub fn progress(start: u64, dur: u64, now: u64) -> f64 {
+    if dur == 0 || now >= start + dur { return 1.0 }
+    now.saturating_sub(start).to_f64() / dur.to_f64()
+}
+/// Nanoseconds an animation takes; 0 when animations are off.
+pub fn span(c: Comp, ms: i64) -> u64 {
+    if !c.cfg.animations || ms <= 0 { return 0 }
+    (ms.to_f64() * 1000000.0 / c.cfg.speed).to_u64()
+}
+priv fn animate(mut c: Comp, w: u32, kind: AnimKind, from: RectF, ms: i64) needs { Sys } {
+    let dur = span(c, ms)
+    c.windows.items[ix(w)].anim = if dur == 0 { .None } else { .Some(Anim { kind, from, start: now_ns(), dur }) }
+    dirty_all(mut c)
+}
+
+/// Ends finished animations; answers whether any still runs.
+pub fn step_animations(mut c: Comp, now: u64) -> bool needs { Sys } {
+    let busy = false
+    for w in c.windows.all() {
+        if c.windows.items[ix(w)].anim is .Some(a) {
+            busy = true
+            if progress(a.start, a.dur, now) >= 1.0 {
+                c.windows.items[ix(w)].anim = .None
+                dirty_all(mut c)
+            }
+        }
+    }
+    let k = c.ghosts.len()
+    while k > 0 {
+        k -= 1
+        busy = true
+        if progress(c.ghosts[k].start, c.ghosts[k].dur, now) >= 1.0 {
+            tex_unref(mut c, c.ghosts[k].tex)
+            let _ = try c.ghosts.remove(k)
+            dirty_all(mut c)
+        }
+    }
+    let fade = span(c, c.cfg.layer_fade_ms)
+    for l in c.layers.all() { if c.layers.items[ix(l)].mapped && now < c.layers.items[ix(l)].born + fade { busy = true } }
+    busy
+}
+
+/// Leaves a picture of the window shrinking towards `to`, or fading in place.
+priv fn leave_ghost(mut c: Comp, w: u32, to: Option<RectF>, ms: i64) needs { Sys, std.Unsafe } {
+    let dur = span(c, ms)
+    let from = pose_of(c, w, now_ns()).show
+    if dur == 0 || from.w < 1.0 || c.locked { return }
+    let out = output_for(c, frame_rect(c, w))
+    if out == 0 { return }
+    let tex = window_picture(mut c, w, c.outputs.items[ix(out)].scale)
+    if tex == 0 { return }
+    c.ghosts.push(Ghost { id: c.windows.items[ix(w)].id, tex, from, to: to ?? scaled(from, 0.9), start: now_ns(), dur, out })
+}
+
+// ---- configure ----
+
+pub const ST_MAXIMIZED: u32 = 1 << XDG_TOPLEVEL_STATE_MAXIMIZED
+pub const ST_FULLSCREEN: u32 = 1 << XDG_TOPLEVEL_STATE_FULLSCREEN
+pub const ST_RESIZING: u32 = 1 << XDG_TOPLEVEL_STATE_RESIZING
+pub const ST_ACTIVATED: u32 = 1 << XDG_TOPLEVEL_STATE_ACTIVATED
+pub const ST_SUSPENDED: u32 = 1 << XDG_TOPLEVEL_STATE_SUSPENDED
+/// Tiled left, right, top, bottom.
+pub const ST_TILED: u32 = 0b1111 << XDG_TOPLEVEL_STATE_TILED_LEFT
+
+/// Tells a window its size and state, when they differ from what it was last told.
+pub fn configure(mut c: Comp, w: u32, force: bool) {
+    let i = ix(w)
+    let st: u32 = 0
+    if c.windows.items[i].maximized { st |= ST_MAXIMIZED }
+    if c.windows.items[i].fullscreen { st |= ST_FULLSCREEN }
+    if c.windows.items[i].resizing { st |= ST_RESIZING }
+    if c.windows.items[i].activated { st |= ST_ACTIVATED }
+    let r = c.windows.items[i].r
+    if r.ver >= 2 && !(c.windows.items[i].snap is .None) { st |= ST_TILED }
+    if r.ver >= 6 && c.windows.items[i].minimized { st |= ST_SUSPENDED }
+    c.windows.items[i].conf.states = st
+    if !force && c.windows.items[i].sent_any && c.windows.items[i].sent == c.windows.items[i].conf { return }
+    let x = c.windows.items[i].xdg
+    if !c.xdgs.ok(x) { return }
+    if !c.windows.items[i].sent_any {
+        if r.ver >= 4 {
+            let u = usable(c, pointer_output(c))
+            ev(mut c, r, XDG_TOPLEVEL_E_CONFIGURE_BOUNDS, [u.w.to_u32(), u.h.to_u32()])
+        }
+        if r.ver >= 5 {
+            let caps = std.bytes.Bytes.new()
+            for v in [XDG_TOPLEVEL_WM_CAPABILITIES_MAXIMIZE, XDG_TOPLEVEL_WM_CAPABILITIES_FULLSCREEN, XDG_TOPLEVEL_WM_CAPABILITIES_MINIMIZE] { caps.push_u32_le(v) }
+            let m = Msg.new()
+            m.a(caps)
+            ev_msg(mut c, r, XDG_TOPLEVEL_E_WM_CAPABILITIES, m)
+        }
+    }
+    let list = std.bytes.Bytes.new()
+    for b in 1..13 { if st & (1u32 << b.to_u32()) != 0 { list.push_u32_le(b.to_u32()) } }
+    let m = Msg.new()
+    m.i(c.windows.items[i].conf.w)
+    m.i(c.windows.items[i].conf.h)
+    m.a(list)
+    ev_msg(mut c, r, XDG_TOPLEVEL_E_CONFIGURE, m)
+    c.windows.items[i].sent = c.windows.items[i].conf
+    c.windows.items[i].sent_any = true
+    let serial = next_serial(mut c)
+    c.xdgs.items[ix(x)].last_serial = serial
+    ev(mut c, c.xdgs.items[ix(x)].r, XDG_SURFACE_E_CONFIGURE, [serial])
+}
+
+/// Asks for a content rectangle; the window moves there when the client has redrawn for it.
+priv fn move_to(mut c: Comp, w: u32, r: Rect) {
+    let i = ix(w)
+    c.windows.items[i].conf.w = r.w
+    c.windows.items[i].conf.h = r.h
+    configure(mut c, w, true)
+    let x = c.windows.items[i].xdg
+    c.windows.items[i].move_serial = if c.xdgs.ok(x) { c.xdgs.items[ix(x)].last_serial } else { 0 }
+    c.windows.items[i].move_x = r.x
+    c.windows.items[i].move_y = r.y
+}
+
+/// Applies whatever maximize, fullscreen, snap or none of them means for size and position.
+pub fn settle(mut c: Comp, w: u32) {
+    let i = ix(w)
+    if !c.windows.items[i].placed {
+        // Not on screen yet: only the size matters.
+        let o = pointer_output(c)
+        let r = if c.windows.items[i].fullscreen { output_rect(c, o) } else if c.windows.items[i].maximized { fill_area(c, w, usable(c, o)) } else { Rect {} }
+        c.windows.items[i].conf.w = r.w
+        c.windows.items[i].conf.h = r.h
+        if c.windows.items[i].sent_any { configure(mut c, w, false) }
+        return
+    }
+    let o = c.windows.items[i].out
+    if !c.outputs.ok(o) { o = main_output(c) }
+    if c.windows.items[i].fullscreen {
+        move_to(mut c, w, output_rect(c, o))
+    } else if c.windows.items[i].maximized {
+        move_to(mut c, w, fill_area(c, w, usable(c, o)))
+    } else if !(c.windows.items[i].snap is .None) {
+        move_to(mut c, w, fill_area(c, w, snap_area(usable(c, o), c.windows.items[i].snap)))
+    } else if c.windows.items[i].restore is .Some(r) {
+        c.windows.items[i].restore = .None
+        let u = usable(c, o)
+        let top = if titled(c, w) { TITLE_H } else { 0 }
+        let (x, y) = clamp_into(r.x, r.y - top, r.w, r.h + top, u)
+        move_to(mut c, w, Rect { x, y: y + top, w: r.w, h: r.h })
+    } else {
+        c.windows.items[i].recenter = true
+        c.windows.items[i].conf.w = 0
+        c.windows.items[i].conf.h = 0
+        configure(mut c, w, false)
+    }
+    toplevel_state(mut c, w)
+}
+
+/// Remembers where a floating window was before it is maximized, snapped or made fullscreen.
+priv fn keep_place(mut c: Comp, w: u32) {
+    let i = ix(w)
+    if c.windows.items[i].maximized || c.windows.items[i].fullscreen || !(c.windows.items[i].snap is .None) || !c.windows.items[i].placed { return }
+    c.windows.items[i].restore = .Some(content_rect(c, w))
+}
+
+pub fn set_maximized(mut c: Comp, w: u32, on: bool) {
+    let i = ix(w)
+    if c.windows.items[i].maximized == on {
+        // Clients wait for an answer even when nothing changes.
+        if c.windows.items[i].sent_any { configure(mut c, w, true) }
+        return
+    }
+    if on { keep_place(mut c, w) }
+    c.windows.items[i].maximized = on
+    c.windows.items[i].snap = .None
+    settle(mut c, w)
+}
+pub fn set_fullscreen(mut c: Comp, w: u32, on: bool, out: u32) {
+    let i = ix(w)
+    if on && c.outputs.ok(out) { c.windows.items[i].out = out }
+    if c.windows.items[i].fullscreen == on && !on {
+        if c.windows.items[i].sent_any { configure(mut c, w, true) }
+        return
+    }
+    if on { keep_place(mut c, w) }
+    c.windows.items[i].fullscreen = on
+    settle(mut c, w)
+    dirty_all(mut c)
+}
+pub fn set_snap(mut c: Comp, w: u32, s: Snap) {
+    let i = ix(w)
+    keep_place(mut c, w)
+    c.windows.items[i].maximized = false
+    c.windows.items[i].snap = s
+    settle(mut c, w)
+}
+
+/// Sends a window to the next monitor, keeping its place relative to the screen.
+pub fn move_to_next_output(mut c: Comp, w: u32) needs { Sys } {
+    let list: Vec<u32> = []
+    for o in c.outputs.all() { if c.outputs.items[ix(o)].enabled { list.push(o) } }
+    if list.len() < 2 || !c.windows.ok(w) { return }
+    let i = ix(w)
+    let at: u64 = 0
+    for k in 0..list.len() { if list[k] == c.windows.items[i].out { at = k } }
+    let next = list[(at + 1) % list.len()]
+    let from = usable(c, c.windows.items[i].out)
+    let to = usable(c, next)
+    let old = frame_rect(c, w)
+    c.windows.items[i].out = next
+    if c.windows.items[i].restore is .Some(r) { c.windows.items[i].restore = .Some(r.shift(to.x - from.x, to.y - from.y)) }
+    if c.windows.items[i].maximized || c.windows.items[i].fullscreen || !(c.windows.items[i].snap is .None) {
+        settle(mut c, w)
+        return
+    }
+    let (x, y) = clamp_into(old.x + to.x - from.x, old.y + to.y - from.y, old.w, old.h, to)
+    c.windows.items[i].x = x
+    c.windows.items[i].y = y + (c.windows.items[i].y - old.y)
+    animate(mut c, w, .Tween, old.float(), c.cfg.maximize_ms)
+}
+
+// ---- appearing, committing, leaving ----
+
+/// A toplevel committed. Answers the first commit, shows the window on its first picture,
+/// and carries out moves the client has now redrawn for.
+pub fn window_commit(mut c: Comp, w: u32, old_frame: Rect) needs { Sys, std.Unsafe } {
+    let i = ix(w)
+    let s = c.windows.items[i].surf
+    let x = c.windows.items[i].xdg
+    let shown = c.surfaces.items[ix(s)].w > 0
+    if !shown {
+        if !c.windows.items[i].sent_any {
+            settle(mut c, w)
+            configure(mut c, w, true)
+        }
+        return
+    }
+    if !c.windows.items[i].placed {
+        map_window(mut c, w)
+        return
+    }
+    let now = frame_rect(c, w)
+    let acked = c.xdgs.items[ix(x)].acked
+    if c.windows.items[i].move_serial != 0 && serial_reached(acked, c.windows.items[i].move_serial) {
+        c.windows.items[i].move_serial = 0
+        c.windows.items[i].x = c.windows.items[i].move_x
+        c.windows.items[i].y = c.windows.items[i].move_y
+        animate(mut c, w, .Tween, old_frame.float(), c.cfg.maximize_ms)
+    } else if c.windows.items[i].recenter && now.w > 0 {
+        c.windows.items[i].recenter = false
+        put_new(mut c, w)
+        animate(mut c, w, .Tween, old_frame.float(), c.cfg.maximize_ms)
+    } else if c.windows.items[i].resize_edges != 0 {
+        // The edge opposite the dragged one stays put.
+        let from = c.windows.items[i].resize_from
+        let r = content_rect(c, w)
+        if c.windows.items[i].resize_edges & XDG_TOPLEVEL_RESIZE_EDGE_LEFT != 0 { c.windows.items[i].x = from.x + from.w - r.w }
+        if c.windows.items[i].resize_edges & XDG_TOPLEVEL_RESIZE_EDGE_TOP != 0 { c.windows.items[i].y = from.y + from.h - r.h }
+        if c.windows.items[i].resize_ending && serial_reached(acked, c.xdgs.items[ix(x)].last_serial) {
+            c.windows.items[i].resize_edges = 0
+            c.windows.items[i].resize_ending = false
+        }
+        // The next size goes out only once this one is on screen.
+        if c.windows.items[i].resizing { configure(mut c, w, false) }
+    }
+    if frame_rect(c, w) != old_frame { dirty_all(mut c) }
+}
+pub fn serial_reached(have: u32, want: u32) -> bool { have.wrapping_sub(want) < 0x80000000 }
+
+/// Finds a place for a window that has none: over its parent, or cascading on the pointer's output.
+priv fn put_new(mut c: Comp, w: u32) {
+    let i = ix(w)
+    let r = frame_rect(c, w)
+    let top = c.windows.items[i].y - r.y
+    let p = c.windows.items[i].parent
+    let spot = if c.windows.ok(p) && c.windows.items[ix(p)].placed {
+        let f = frame_rect(c, p)
+        c.windows.items[i].out = c.windows.items[ix(p)].out
+        clamp_into(f.x + (f.w - r.w) / 2, f.y + (f.h - r.h) / 2, r.w, r.h, usable(c, c.windows.items[i].out))
+    } else {
+        if !c.windows.items[i].placed { c.windows.items[i].out = pointer_output(c) }
+        let open: u64 = 0
+        for o in c.stack { if o != w && !c.windows.items[ix(o)].minimized && !c.windows.items[ix(o)].maximized { open += 1 } }
+        place_new_window(usable(c, c.windows.items[i].out), r.w, r.h, open)
+    }
+    c.windows.items[i].x = spot.0
+    c.windows.items[i].y = spot.1 + top
+}
+
+priv fn map_window(mut c: Comp, w: u32) needs { Sys, std.Unsafe } {
+    let i = ix(w)
+    put_new(mut c, w)
+    if c.windows.items[i].fullscreen || c.windows.items[i].maximized {
+        let o = c.windows.items[i].out
+        let r = if c.windows.items[i].fullscreen { output_rect(c, o) } else { fill_area(c, w, usable(c, o)) }
+        c.windows.items[i].x = r.x
+        c.windows.items[i].y = r.y
+    }
+    c.windows.items[i].placed = true
+    c.stack.push(w)
+    c.mru.push(w)
+    toplevel_new(mut c, w)
+    focus_window(mut c, w)
+    animate(mut c, w, .Open, RectF {}, c.cfg.open_ms)
+}
+
+/// Takes a window off the screen; `ghost` is false when its picture is already gone.
+pub fn unmap_window(mut c: Comp, w: u32, ghost: bool) needs { Sys, std.Unsafe } {
+    let i = ix(w)
+    if !c.windows.items[i].placed { return }
+    if ghost && !c.windows.items[i].minimized { leave_ghost(mut c, w, .None, c.cfg.close_ms) }
+    c.windows.items[i].placed = false
+    drop_value(mut c.stack, w)
+    drop_value(mut c.mru, w)
+    if c.seat.grab_window == w { end_grab(mut c) }
+    toplevel_gone(mut c, w)
+    if c.focused == w { focus_next(mut c) }
+    dirty_all(mut c)
+    pointer_refresh(mut c)
+}
+
+// ---- stacking and focus ----
+
+pub fn raise(mut c: Comp, w: u32) {
+    if !c.stack.contains(w) { return }
+    drop_value(mut c.stack, w)
+    c.stack.push(w)
+    // Dialogs stay above the window they belong to.
+    for k in c.stack.clone() { if k != w && c.windows.items[ix(k)].parent == w { raise(mut c, k) } }
+    dirty_all(mut c)
+}
+
+pub fn focus_window(mut c: Comp, w0: u32) needs { Sys, std.Unsafe } {
+    let w = w0
+    // A modal dialog takes the focus meant for its parent.
+    for k in c.stack { if c.windows.items[ix(k)].parent == w0 && c.windows.items[ix(k)].modal && !c.windows.items[ix(k)].minimized { w = k } }
+    let old = c.focused
+    c.focused = if c.windows.ok(w) && c.windows.items[ix(w)].placed { w } else { 0 }
+    c.focus_layer = 0
+    if c.focused != 0 {
+        if c.windows.items[ix(w)].minimized { show_again(mut c, w) }
+        drop_value(mut c.mru, w)
+        let _ = try c.mru.insert(0, w)
+        raise(mut c, w0)
+    }
+    if old != c.focused {
+        if c.windows.ok(old) {
+            c.windows.items[ix(old)].activated = false
+            configure(mut c, old, false)
+            toplevel_state(mut c, old)
+        }
+        if c.focused != 0 {
+            c.windows.items[ix(w)].activated = true
+            configure(mut c, w, false)
+            toplevel_state(mut c, w)
+            layout_for_window(mut c, w)
+        }
+        dirty_all(mut c)
+    }
+    refocus(mut c)
+}
+/// Focus goes to the most recently used window that is still visible.
+pub fn focus_next(mut c: Comp) needs { Sys, std.Unsafe } {
+    for w in c.mru { if !c.windows.items[ix(w)].minimized {
+        focus_window(mut c, w)
+        return
+    } }
+    focus_window(mut c, 0)
+}
+
+pub fn minimize(mut c: Comp, w: u32) needs { Sys, std.Unsafe } {
+    let i = ix(w)
+    if !c.windows.items[i].placed || c.windows.items[i].minimized { return }
+    leave_ghost(mut c, w, .Some(minimize_target(c, w).float()), c.cfg.minimize_ms)
+    c.windows.items[i].minimized = true
+    c.windows.items[i].anim = .None
+    // Its dialogs go with it.
+    for k in c.stack.clone() { if c.windows.items[ix(k)].parent == w { minimize(mut c, k) } }
+    if c.focused == w { focus_next(mut c) }
+    configure(mut c, w, false)
+    toplevel_state(mut c, w)
+    dirty_all(mut c)
+    pointer_refresh(mut c)
+}
+priv fn minimize_target(c: Comp, w: u32) -> Rect {
+    if c.windows.items[ix(w)].minimize_rect is .Some(r) { return r }
+    let o = output_rect(c, c.windows.items[ix(w)].out)
+    Rect { x: o.x + o.w / 2 - 24, y: o.y + o.h - 56, w: 48, h: 48 }
+}
+priv fn show_again(mut c: Comp, w: u32) needs { Sys } {
+    c.windows.items[ix(w)].minimized = false
+    animate(mut c, w, .Restore, minimize_target(c, w).float(), c.cfg.minimize_ms)
+    for k in c.stack.clone() { if c.windows.items[ix(k)].parent == w && c.windows.items[ix(k)].minimized { show_again(mut c, k) } }
+    configure(mut c, w, false)
+    toplevel_state(mut c, w)
+}
+pub fn close_window(mut c: Comp, w: u32) { if c.windows.ok(w) { ev(mut c, c.windows.items[ix(w)].r, XDG_TOPLEVEL_E_CLOSE, []) } }
+
+/// Title or app id changed, or the client chose its decoration.
+pub fn wants_titlebar(c: Comp, w: u32) -> bool {
+    let d = c.windows.items[ix(w)].deco
+    d == ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE && !c.windows.items[ix(w)].app_id.starts_with("lunaria-")
+}
+
+// ---- panels ----
+
+/// Places layer surfaces on `o` and works out what they leave free.
+pub fn arrange(mut c: Comp, o: u32) {
+    if !c.outputs.ok(o) { return }
+    let full = c.outputs.items[ix(o)].rect()
+    let free = full
+    // Surfaces reserving space come first, topmost layer first.
+    for pass in 0..2 {
+        for layer in [3u32, 2, 1, 0] {
+            for l in c.layers.all() {
+                let i = ix(l)
+                if c.layers.items[i].out != o || c.layers.items[i].cur.layer != layer || !c.layers.items[i].configured { continue }
+                let reserves = c.layers.items[i].cur.zone > 0
+                if reserves != (pass == 0) { continue }
+                let st = c.layers.items[i].cur
+                let area = if st.zone == -1 { full } else { free }
+                let r = layer_rect(st, area)
+                c.layers.items[i].rect = r
+                if c.layers.items[i].sent_w != r.w || c.layers.items[i].sent_h != r.h {
+                    c.layers.items[i].sent_w = r.w
+                    c.layers.items[i].sent_h = r.h
+                    let serial = next_serial(mut c)
+                    c.layers.items[i].serial = serial
+                    ev(mut c, c.layers.items[i].r, ZWLR_LAYER_SURFACE_V1_E_CONFIGURE, [serial, r.w.to_u32(), r.h.to_u32()])
+                }
+                if reserves && c.layers.items[i].mapped { free = reserve(st, free) }
+            }
+        }
+    }
+    dirty_all(mut c)
+    if c.outputs.items[ix(o)].usable == free { return }
+    c.outputs.items[ix(o)].usable = free
+    for w in c.windows.all() {
+        let i = ix(w)
+        if c.windows.items[i].out == o && c.windows.items[i].placed && !c.windows.items[i].fullscreen && (c.windows.items[i].maximized || !(c.windows.items[i].snap is .None)) { settle(mut c, w) }
+    }
+}
+
+const TOP: u32 = 1
+const BOTTOM: u32 = 2
+const LEFT: u32 = 4
+const RIGHT: u32 = 8
+
+priv fn layer_rect(s: LayerState, a: Rect) -> Rect {
+    let w = if s.w > 0 { s.w } else { imax(a.w - s.left - s.right, 1) }
+    let h = if s.h > 0 { s.h } else { imax(a.h - s.top - s.bottom, 1) }
+    let l = s.anchor & LEFT != 0
+    let r = s.anchor & RIGHT != 0
+    let t = s.anchor & TOP != 0
+    let b = s.anchor & BOTTOM != 0
+    let x = if l == r { a.x + (a.w - w) / 2 + if l { (s.left - s.right) / 2 } else { 0 } } else if l { a.x + s.left } else { a.x + a.w - w - s.right }
+    let y = if t == b { a.y + (a.h - h) / 2 + if t { (s.top - s.bottom) / 2 } else { 0 } } else if t { a.y + s.top } else { a.y + a.h - h - s.bottom }
+    Rect { x, y, w, h }
+}
+
+/// What is left of `a` once a panel has its exclusive zone.
+priv fn reserve(s: LayerState, a: Rect) -> Rect {
+    let edge = s.edge
+    if edge == 0 {
+        // The edge the panel is anchored to without its opposite.
+        let v = s.anchor & (TOP | BOTTOM)
+        let h = s.anchor & (LEFT | RIGHT)
+        if (v == TOP || v == BOTTOM) && (h == 0 || h == LEFT | RIGHT) { edge = v } else if (h == LEFT || h == RIGHT) && (v == 0 || v == TOP | BOTTOM) { edge = h }
+    }
+    if edge == TOP {
+        let n = imin(s.zone + s.top, a.h)
+        return Rect { x: a.x, y: a.y + n, w: a.w, h: a.h - n }
+    }
+    if edge == BOTTOM { return Rect { x: a.x, y: a.y, w: a.w, h: a.h - imin(s.zone + s.bottom, a.h) } }
+    if edge == LEFT {
+        let n = imin(s.zone + s.left, a.w)
+        return Rect { x: a.x + n, y: a.y, w: a.w - n, h: a.h }
+    }
+    if edge == RIGHT { return Rect { x: a.x, y: a.y, w: a.w - imin(s.zone + s.right, a.w), h: a.h } }
+    a
+}
+
+test "a bottom panel reserves its zone and margin" {
+    let s = LayerState { w: 0, h: 64, anchor: BOTTOM | LEFT | RIGHT, zone: 64, bottom: 8, left: 10, right: 10 }
+    let a = Rect { x: 0, y: 0, w: 1920, h: 1080 }
+    assert layer_rect(s, a) == Rect { x: 10, y: 1008, w: 1900, h: 64 }
+    assert reserve(s, a) == Rect { x: 0, y: 0, w: 1920, h: 1008 }
+}
+
+/// Outputs came, went or moved: nothing may be left where no screen is.
+pub fn outputs_changed(mut c: Comp) needs { Sys, std.Unsafe } {
+    for o in c.outputs.all() { arrange(mut c, o) }
+    for w in c.windows.all() {
+        let i = ix(w)
+        if !c.windows.items[i].placed { continue }
+        let o = c.windows.items[i].out
+        let lost = !c.outputs.ok(o) || !c.outputs.items[ix(o)].enabled
+        if lost { c.windows.items[i].out = main_output(c) }
+        if c.windows.items[i].maximized || c.windows.items[i].fullscreen || !(c.windows.items[i].snap is .None) {
+            settle(mut c, w)
+            continue
+        }
+        let f = frame_rect(c, w)
+        let u = usable(c, c.windows.items[i].out)
+        // The titlebar has to stay whole, or its buttons could end up out of reach.
+        if lost || !u.covers(Rect { x: f.x, y: f.y, w: f.w, h: TITLE_H }) {
+            let (x, y) = clamp_into(f.x, f.y, f.w, f.h, u)
+            c.windows.items[i].y += y - f.y
+            c.windows.items[i].x = x
+        }
+    }
+    let r = output_rect(c, pointer_output(c))
+    if !r.has(c.seat.x, c.seat.y) {
+        c.seat.x = (r.x + r.w / 2).to_f64()
+        c.seat.y = (r.y + r.h / 2).to_f64()
+    }
+    dirty_all(mut c)
+}

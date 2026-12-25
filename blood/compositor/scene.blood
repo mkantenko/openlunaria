@@ -1,0 +1,750 @@
+/// What each output shows: the list of quads, what changed since the last frame, and which
+/// blurred backdrops have to be computed again.
+namespace lunaria
+
+struct Scene { out: u32, sc: f64, ox: f64, oy: f64, draws: Vec<Draw>, blur: bool }
+
+priv fn Scene.px(s: Scene, r: RectF) -> Rect {
+    let x = round_i((r.x - s.ox) * s.sc)
+    let y = round_i((r.y - s.oy) * s.sc)
+    Rect { x, y, w: round_i((r.x + r.w - s.ox) * s.sc) - x, h: round_i((r.y + r.h - s.oy) * s.sc) - y }
+}
+
+/// Where `r` appears while its frame is animated.
+priv fn Pose.map(p: Pose, r: RectF) -> RectF {
+    if p.base == p.show || p.base.w <= 0.0 || p.base.h <= 0.0 { return r }
+    let kx = p.show.w / p.base.w
+    let ky = p.show.h / p.base.h
+    RectF { x: p.show.x + (r.x - p.base.x) * kx, y: p.show.y + (r.y - p.base.y) * ky, w: r.w * kx, h: r.h * ky }
+}
+
+// Kinds of draw ids.
+const D_SURF: u64 = 1
+const D_SHADOW: u64 = 2
+const D_BLUR: u64 = 3
+const D_TITLE: u64 = 4
+const D_RING: u64 = 5
+const D_BACK: u64 = 6
+const D_GHOST: u64 = 7
+const D_HINT: u64 = 8
+const D_CURSOR: u64 = 9
+const D_SURF_BLUR: u64 = 10
+// Panels number their handles separately from windows, so they need kinds of their own.
+const D_PANEL_SHADOW: u64 = 11
+const D_PANEL_BLUR: u64 = 12
+priv fn did(kind: u64, h: u32, n: u64) -> u64 { (kind << 48) | (h.to_u64() << 8) | n }
+
+/// Cuts a picture down to `to`, keeping its texels where they were.
+priv fn cropped(d: Draw, to: Rect) -> Draw {
+    if to.w == 0 || to.covers(d.dst) { return d }
+    let n = d.dst.clip(to)
+    let r = d
+    r.dst = n
+    if n.empty() || !(d.kind is .Image) { return r }
+    let fx = (n.x - d.dst.x).to_f32() / d.dst.w.to_f32()
+    let fy = (n.y - d.dst.y).to_f32() / d.dst.h.to_f32()
+    let fw = n.w.to_f32() / d.dst.w.to_f32()
+    let fh = n.h.to_f32() / d.dst.h.to_f32()
+    r.ou = d.ou + d.xu * fx + d.yu * fy
+    r.ov = d.ov + d.xv * fx + d.yv * fy
+    r.xu = d.xu * fw
+    r.xv = d.xv * fw
+    r.yu = d.yu * fh
+    r.yv = d.yv * fh
+    r.changed = d.changed.clip(n)
+    r
+}
+/// Rounds off `d` by the frame `clip`; square frames only need the crop.
+priv fn masked(d: Draw, clip: Rect, radius: f64) -> Draw {
+    let r = cropped(d, clip)
+    if radius > 0.0 && !clip.empty() {
+        // A quad that stays clear of the corners needs no mask, and can skip blending.
+        let n = radius.ceil().to_i32()
+        let upright = Rect { x: clip.x, y: clip.y + n, w: clip.w, h: clip.h - 2 * n }
+        let flat = Rect { x: clip.x + n, y: clip.y, w: clip.w - 2 * n, h: clip.h }
+        if !upright.covers(r.dst) && !flat.covers(r.dst) {
+            r.clip = clip
+            r.radius = radius.to_f32()
+        }
+    }
+    r
+}
+
+/// The box around a blur region, and the corner radius its first rows suggest.
+priv fn region_shape(ops: Vec<RegionOp>) -> (Rect, i32) {
+    let all = Rect {}
+    for op in ops { if op.add { all = all.join(op.r) } }
+    let inset = all.w
+    for op in ops { if op.add && op.r.y == all.y { inset = imin(inset, op.r.x - all.x) } }
+    (all, iclamp(inset, 0, imin(all.w, all.h) / 2))
+}
+
+/// Every surface of the tree at `root`, whose own corner is at (`x`, `y`).
+priv fn surfaces(c: Comp, mut p: Scene, root: u32, x: f64, y: f64, pose: Pose, alpha: f64, clip: Rect, radius: f64) {
+    for (s, sx, sy) in tree(c, root) {
+        let i = ix(s)
+        let w = c.surfaces.items[i].w.to_f64()
+        let h = c.surfaces.items[i].h.to_f64()
+        let at = RectF { x: x + sx.to_f64(), y: y + sy.to_f64(), w, h }
+        let dst = p.px(pose.map(at))
+        if dst.empty() { continue }
+        let t = c.surfaces.items[i].tex
+        let solid = region_covers(c.surfaces.items[i].opaque, Rect { x: 0, y: 0, w: c.surfaces.items[i].w, h: c.surfaces.items[i].h })
+        let a = alpha * c.surfaces.items[i].alpha.to_f64()
+        if p.blur && c.surfaces.items[i].blur.on && !solid && a > 0.0 {
+            let (r, rr) = if c.surfaces.items[i].blur.all { (Rect { x: 0, y: 0, w: c.surfaces.items[i].w, h: c.surfaces.items[i].h }, 0i32) } else { region_shape(c.surfaces.items[i].blur.zone) }
+            let on = p.px(pose.map(RectF { x: at.x + r.x.to_f64(), y: at.y + r.y.to_f64(), w: r.w.to_f64(), h: r.h.to_f64() }))
+            let k = pose.show.w / pose.base.w.max(1.0) * p.sc
+            if rr > 0 {
+                let d = cropped(Draw { kind: .Blur, id: did(D_SURF_BLUR, s, 0), dst: on, alpha: a.to_f32(), color: Rgba {}, color2: Rgba {}, clip: on, radius: (rr.to_f64() * k).to_f32(), changed: Rect {} }, clip)
+                if !d.dst.empty() { p.draws.push(d) }
+            } else {
+                blur_behind(mut p, did(D_SURF_BLUR, s, 0), on, clip, radius, a)
+            }
+        }
+        let d = Draw { id: did(D_SURF, s, 0), seq: c.surfaces.items[i].seq, dst, alpha: a.to_f32(), color: Rgba {}, color2: Rgba {}, clip: Rect {}, changed: Rect {} }
+        let g = c.surfaces.items[i].damage
+        if !g.empty() {
+            let shown = p.px(pose.map(RectF { x: at.x + g.x.to_f64(), y: at.y + g.y.to_f64(), w: g.w.to_f64(), h: g.h.to_f64() }))
+            // Filtering spreads a texel's change to its neighbours.
+            let exact = p.sc == 1.0 && c.surfaces.items[i].buf_w == c.surfaces.items[i].w
+            d.changed = shown.grow(if exact { 0 } else { 2 }).clip(dst)
+        }
+        if c.surfaces.items[i].solid is .Some(color) {
+            d.kind = .Solid
+            d.color = color
+        } else {
+            if !c.texs.ok(t) { continue }
+            d.tex = c.texs.items[ix(t)].gl
+            d.external = c.texs.items[ix(t)].external
+            d.opaque = solid || !c.texs.items[ix(t)].alpha
+            d.buf = c.surfaces.items[i].buf
+            texture_window(c, i, mut d)
+        }
+        let r = masked(d, clip, radius)
+        if !r.dst.empty() { p.draws.push(r) }
+    }
+}
+
+/// Texture coordinates for a surface's buffer transform and viewport.
+priv fn texture_window(c: Comp, i: u64, mut d: Draw) {
+    let t = c.surfaces.items[i].transform
+    let u0 = 0.0
+    let v0 = 0.0
+    let du = 1.0
+    let dv = 1.0
+    if c.surfaces.items[i].src.w > 0.0 {
+        let k = c.surfaces.items[i].scale.to_f64()
+        let bw = c.surfaces.items[i].buf_w.to_f64() / k
+        let bh = c.surfaces.items[i].buf_h.to_f64() / k
+        let (lw, lh) = if t % 2 == 1 { (bh, bw) } else { (bw, bh) }
+        u0 = c.surfaces.items[i].src.x / lw
+        v0 = c.surfaces.items[i].src.y / lh
+        du = c.surfaces.items[i].src.w / lw
+        dv = c.surfaces.items[i].src.h / lh
+    }
+    let m = turn_of(t, 1, 1)
+    d.ou = (m.a * u0 + m.b * v0 + m.c).to_f32()
+    d.ov = (m.d * u0 + m.e * v0 + m.f).to_f32()
+    d.xu = (m.a * du).to_f32()
+    d.xv = (m.d * du).to_f32()
+    d.yu = (m.b * dv).to_f32()
+    d.yv = (m.e * dv).to_f32()
+}
+
+priv fn blur_behind(mut p: Scene, id: u64, dst: Rect, clip: Rect, radius: f64, alpha: f64) {
+    if !p.blur || alpha <= 0.0 { return }
+    let d = masked(Draw { kind: .Blur, id, dst, alpha: alpha.to_f32(), color: Rgba {}, color2: Rgba {}, clip: Rect {}, changed: Rect {} }, clip, radius)
+    if !d.dst.empty() { p.draws.push(d) }
+}
+priv fn solid(id: u64, dst: Rect, color: Rgba, alpha: f64) -> Draw {
+    Draw { kind: .Solid, id, dst, alpha: alpha.to_f32(), color, color2: Rgba {}, clip: Rect {}, changed: Rect {} }
+}
+
+struct Shade { r1: f64, s1: f64, off: f64, c1: Rgba, r2: f64 = 0.0, s2: f64 = 0.0, c2: Rgba }
+priv fn shadow(mut p: Scene, id: u64, body: Rect, radius: f64, sh: Shade, alpha: f64) {
+    let reach = (sh.r1 * 1.5 + sh.s1 + sh.off.abs()).max(sh.r2 * 1.5 + sh.s2) * p.sc
+    if body.empty() || alpha <= 0.0 || sh.c1.a + sh.c2.a <= 0.0 { return }
+    p.draws.push(Draw {
+        kind: .Shadow, id, dst: body.grow(reach.max(0.0).ceil().to_i32()), alpha: alpha.to_f32(), color: sh.c1, color2: sh.c2, clip: body, radius: radius.to_f32(), changed: Rect {}
+        blur1: (sh.r1 * p.sc).to_f32(), spread1: (sh.s1 * p.sc).to_f32(), off1: (sh.off * p.sc).to_f32(), blur2: (sh.r2 * p.sc).to_f32(), spread2: (sh.s2 * p.sc).to_f32()
+    })
+}
+
+// ---- windows ----
+
+priv fn window(mut c: Comp, mut p: Scene, w: u32, pose: Pose, shade: bool) needs { Sys, std.Unsafe } {
+    let i = ix(w)
+    let s = c.windows.items[i].surf
+    if !c.surfaces.ok(s) { return }
+    let k = pose.show.w / pose.base.w.max(1.0)
+    let body = p.px(pose.show)
+    let square = c.windows.items[i].maximized || c.windows.items[i].fullscreen
+    let radius = if square { 0.0 } else { c.cfg.radius.to_f64() * k * p.sc }
+    let alpha = pose.alpha
+    let wants_blur = false
+    for r in c.cfg.window_rules {
+        if r.app_id == c.windows.items[i].app_id {
+            alpha *= r.opacity
+            wants_blur = r.blur
+        }
+    }
+    if c.windows.items[i].fullscreen {
+        let screen = p.px(output_rect(c, c.windows.items[i].out).float())
+        if !body.covers(screen) && shade { p.draws.push(solid(did(D_BACK, w, 0), screen, Rgba { a: 1.0 }, alpha)) }
+    } else if shade && !square {
+        shadow(mut p, did(D_SHADOW, w, 0), body, radius, Shade { r1: c.cfg.shadow_radius, s1: c.cfg.shadow_spread, off: c.cfg.shadow_offset, c1: c.cfg.shadow_color, r2: c.cfg.outer_radius, s2: c.cfg.outer_spread, c2: c.cfg.outer_color }, alpha)
+    }
+    let bar = titled(c, w)
+    let head = p.px(pose.map(RectF { x: pose.base.x, y: pose.base.y, w: pose.base.w, h: TITLE_H.to_f64() }))
+    if wants_blur && !surface_solid(c, s) {
+        blur_behind(mut p, did(D_BLUR, w, 0), body, body, radius, alpha)
+    } else if bar && c.cfg.title_color.a < 1.0 {
+        blur_behind(mut p, did(D_BLUR, w, 0), head, body, radius, alpha)
+    }
+    if bar {
+        p.draws.push(masked(solid(did(D_TITLE, w, 0), head, c.cfg.title_color, alpha), body, radius))
+        titlebar(mut c, mut p, w, pose, alpha)
+    }
+    let g = xdg_geom(c, c.windows.items[i].xdg)
+    surfaces(c, mut p, s, (c.windows.items[i].x - g.x).to_f64(), (c.windows.items[i].y - g.y).to_f64(), pose, alpha, body, radius)
+    if c.cfg.border && !square && shade && c.focused == w {
+        let n = c.cfg.border_width.to_f64() * p.sc
+        p.draws.push(Draw { kind: .Ring, id: did(D_RING, w, 0), dst: body.grow(n.ceil().to_i32() + 1), alpha: alpha.to_f32(), color: c.cfg.border_color, color2: Rgba {}, clip: body, radius: radius.to_f32(), blur1: n.to_f32(), changed: Rect {} })
+    }
+}
+priv fn surface_solid(c: Comp, s: u32) -> bool {
+    let i = ix(s)
+    let t = c.surfaces.items[i].tex
+    (c.texs.ok(t) && !c.texs.items[ix(t)].alpha) || region_covers(c.surfaces.items[i].opaque, Rect { x: 0, y: 0, w: c.surfaces.items[i].w, h: c.surfaces.items[i].h })
+}
+
+const PILL_W: f64 = 146.0
+const PILL_H: f64 = 44.0
+const PILL_MARGIN: f64 = 12.0
+const ICON: f64 = 22.0
+const ICON_STEP: f64 = 51.0
+const HOVER_R: f64 = 18.0
+const TITLE_X: f64 = 24.0
+const TITLE_PX: f64 = 22.0
+
+/// Centre of titlebar button `n`, from the frame's left edge.
+pub fn button_x(frame_w: i32, n: u32) -> f64 { frame_w.to_f64() - PILL_MARGIN - PILL_W + 11.0 + ICON / 2.0 + n.to_f64() * ICON_STEP }
+
+priv fn titlebar(mut c: Comp, mut p: Scene, w: u32, pose: Pose, alpha: f64) needs { Sys, std.Unsafe } {
+    let i = ix(w)
+    let fx = pose.base.x
+    let fy = pose.base.y
+    let mid = fy + TITLE_H.to_f64() / 2.0
+    let pill_x = fx + pose.base.w - PILL_MARGIN - PILL_W
+    let room = pill_x - fx - TITLE_X - 16.0
+    let title = c.windows.items[i].title.clone()
+    let key = "$title|${p.sc}|${round_i(room)}|${c.cfg.title_text.r}"
+    if key != c.windows.items[i].title_key {
+        tex_unref(mut c, c.windows.items[i].title_tex)
+        c.windows.items[i].title_tex = 0
+        if room > 8.0 && !title.is_empty() {
+            let font = font_path()
+            let v = text_coverage(mut c.fonts, font, title, TITLE_PX * p.sc, round_i(TITLE_H.to_f64() * p.sc), round_i(room * p.sc))
+            c.windows.items[i].title_tex = tint_texture(mut c, v, c.cfg.title_text)
+        }
+        c.windows.items[i].title_key = key
+    }
+    let active = c.windows.items[i].activated
+    let ink = alpha * if active { 1.0 } else { 0.55 }
+    let t = c.windows.items[i].title_tex
+    if c.texs.ok(t) {
+        let at = RectF { x: fx + TITLE_X, y: fy, w: c.texs.items[ix(t)].w.to_f64() / p.sc, h: c.texs.items[ix(t)].h.to_f64() / p.sc }
+        p.draws.push(picture(did(D_TITLE, w, 1), c.texs.items[ix(t)].gl, p.px(pose.map(at)), ink))
+    }
+    let pill = p.px(pose.map(RectF { x: pill_x, y: mid - PILL_H / 2.0, w: PILL_W, h: PILL_H }))
+    let bg = solid(did(D_TITLE, w, 2), pill, premul(1.0, 1.0, 1.0, 1.0), alpha)
+    bg.clip = pill
+    bg.radius = pill.h.to_f32() / 2.0
+    p.draws.push(bg)
+    for n in 0u32..3 {
+        let cx = fx + button_x(round_i(pose.base.w), n)
+        let hot = c.hover is .Some((hw, hn)) && hw == w && hn == n
+        if hot {
+            let r = p.px(pose.map(RectF { x: cx - HOVER_R, y: mid - HOVER_R, w: HOVER_R * 2.0, h: HOVER_R * 2.0 }))
+            let d = solid(did(D_TITLE, w, 3 + n.to_u64()), r, if n == 2 { premul(1.0, 0.271, 0.227, 1.0) } else { premul(0.11, 0.11, 0.11, 0.1) }, alpha)
+            d.clip = r
+            d.radius = r.h.to_f32() / 2.0
+            p.draws.push(d)
+        }
+        let ink = if hot && n == 2 { premul(1.0, 1.0, 1.0, 1.0) } else { c.cfg.title_text }
+        let g = glyph(mut c, n, round_i(ICON * p.sc), ink)
+        let at = p.px(pose.map(RectF { x: cx - ICON / 2.0, y: mid - ICON / 2.0, w: ICON, h: ICON }))
+        if c.texs.ok(g) { p.draws.push(picture(did(D_TITLE, w, 6 + n.to_u64()), c.texs.items[ix(g)].gl, at, alpha)) }
+    }
+}
+priv fn picture(id: u64, tex: u32, dst: Rect, alpha: f64) -> Draw {
+    // Texture names are reused, but a new title always comes with a new size or a new `seq`.
+    Draw { id, seq: tex.to_u64(), dst, tex, alpha: alpha.to_f32(), color: Rgba {}, color2: Rgba {}, clip: Rect {}, changed: dst }
+}
+priv fn glyph(mut c: Comp, which: u32, side: i32, color: Rgba) -> u32 needs { Sys, std.Unsafe } {
+    for g in c.glyphs { if g.which == which && g.side == side && g.color == color { return g.tex } }
+    let tex = tint_texture(mut c, icon_coverage(which, side), color)
+    c.glyphs.push(Glyph { which, side, color, tex })
+    tex
+}
+priv fn font_path() -> str needs { Sys } {
+    let dir = env(c"LUNARIA_ASSETS_DIR")
+    if !dir.is_empty() { return "$dir/fonts/DMSans-VF.ttf" }
+    let data = env(c"XDG_DATA_HOME")
+    if data.is_empty() { data = "${env(c"HOME")}/.local/share" }
+    "$data/fonts/lunaria/DMSans-VF.ttf"
+}
+
+/// A window drawn by itself: with its titlebar for the closing animation, bare for previews.
+pub fn window_scene(mut c: Comp, w: u32, k: f64, frame: bool) -> Vec<Draw> needs { Sys, std.Unsafe } {
+    let r = if frame { frame_rect(c, w) } else { content_rect(c, w) }
+    let p = Scene { out: 0, sc: k, ox: r.x.to_f64(), oy: r.y.to_f64(), draws: [], blur: false }
+    let f = r.float()
+    if frame { window(mut c, mut p, w, Pose { base: f, show: f }, false) } else {
+        let i = ix(w)
+        let g = xdg_geom(c, c.windows.items[i].xdg)
+        surfaces(c, mut p, c.windows.items[i].surf, (r.x - g.x).to_f64(), (r.y - g.y).to_f64(), Pose { base: f, show: f }, 1.0, p.px(f), 0.0)
+    }
+    move p.draws
+}
+/// Paints a window into a texture of its own.
+pub fn window_picture(mut c: Comp, w: u32, k: f64) -> u32 needs { Sys, std.Unsafe } {
+    let r = frame_rect(c, w)
+    let pw = imax(round_i(r.w.to_f64() * k), 1)
+    let ph = imax(round_i(r.h.to_f64() * k), 1)
+    if pw > 8192 || ph > 8192 { return 0 }
+    let draws = window_scene(mut c, w, k, true)
+    let t = new_target(pw, ph, false)
+    paint(mut c, Canvas { fbo: t.fbo, tex: t.tex, w: pw, h: ph, turn: Turn {}, out: 0 }, draws, [Rect { x: 0, y: 0, w: pw, h: ph }], Rgba {})
+    drop_fbo(t.fbo)
+    c.texs.add(Tex { gl: t.tex, w: pw, h: ph, refs: 1 })
+}
+
+// ---- layers and popups ----
+
+/// Corner of a root surface's visible part, in global coordinates.
+pub fn origin_of(c: Comp, s: u32) -> (i32, i32) {
+    if !c.surfaces.ok(s) { return (0, 0) }
+    let h = c.surfaces.items[ix(s)].rh
+    match c.surfaces.items[ix(s)].role {
+        .Toplevel => if c.windows.ok(h) { (c.windows.items[ix(h)].x, c.windows.items[ix(h)].y) } else { (0, 0) }
+        .Layer => if c.layers.ok(h) { (c.layers.items[ix(h)].rect.x, c.layers.items[ix(h)].rect.y) } else { (0, 0) }
+        .Lock => if c.lock_surfs.ok(h) {
+            let r = output_rect(c, c.lock_surfs.items[ix(h)].out)
+            (r.x, r.y)
+        } else { (0, 0) }
+        .Popup => if c.popups.ok(h) {
+            let (x, y) = origin_of(c, c.popups.items[ix(h)].parent)
+            (x + c.popups.items[ix(h)].rect.x, y + c.popups.items[ix(h)].rect.y)
+        } else { (0, 0) }
+        _ => (0, 0)
+    }
+}
+/// Corner of a root surface itself.
+pub fn surface_origin(c: Comp, s: u32) -> (i32, i32) {
+    let (x, y) = origin_of(c, s)
+    let h = c.surfaces.items[ix(s)].rh
+    if c.surfaces.items[ix(s)].role is .Toplevel && c.windows.ok(h) {
+        let g = xdg_geom(c, c.windows.items[ix(h)].xdg)
+        return (x - g.x, y - g.y)
+    }
+    if c.surfaces.items[ix(s)].role is .Popup && c.popups.ok(h) {
+        let g = xdg_geom(c, c.popups.items[ix(h)].xdg)
+        return (x - g.x, y - g.y)
+    }
+    (x, y)
+}
+/// Mapped popups of a surface, each followed by its own.
+pub fn popups_of(c: Comp, s: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for h in c.popups.all() {
+        if c.popups.items[ix(h)].parent != s || !c.popups.items[ix(h)].mapped { continue }
+        out.push(h)
+        for k in popups_of(c, c.popups.items[ix(h)].surf) { out.push(k) }
+    }
+    out
+}
+priv fn popups(c: Comp, mut p: Scene, s: u32, alpha: f64) {
+    let still = Pose { base: RectF { w: 1.0, h: 1.0 }, show: RectF { w: 1.0, h: 1.0 } }
+    for h in popups_of(c, s) {
+        let k = c.popups.items[ix(h)].surf
+        let (x, y) = surface_origin(c, k)
+        surfaces(c, mut p, k, x.to_f64(), y.to_f64(), still, alpha, Rect {}, 0.0)
+    }
+}
+
+priv fn layer(c: Comp, mut p: Scene, l: u32, now: u64) {
+    let i = ix(l)
+    let r = c.layers.items[i].rect.float()
+    let alpha = ease(progress(c.layers.items[i].born, span(c, c.cfg.layer_fade_ms), now))
+    if c.layers.items[i].cur.layer == 0 { alpha = 1.0 }
+    let clip = Rect {}
+    let radius = 0.0
+    for rule in c.cfg.layer_rules {
+        if rule.ns != c.layers.items[i].ns { continue }
+        clip = p.px(r)
+        radius = rule.radius.to_f64() * p.sc
+        radius = radius.min(imin(clip.w, clip.h).to_f64() / 2.0)
+        if rule.shadow { shadow(mut p, did(D_PANEL_SHADOW, l, 0), clip, radius, Shade { r1: rule.shadow_radius, s1: rule.shadow_spread, off: rule.shadow_offset, c1: rule.shadow_color, c2: Rgba {} }, alpha) }
+        if rule.blur && !surface_solid(c, c.layers.items[i].surf) { blur_behind(mut p, did(D_PANEL_BLUR, l, 0), clip, clip, radius, alpha) }
+        break
+    }
+    surfaces(c, mut p, c.layers.items[i].surf, r.x, r.y, Pose { base: r, show: r }, alpha, clip, radius)
+    popups(c, mut p, c.layers.items[i].surf, alpha)
+}
+
+// ---- the whole picture ----
+
+/// Things on an output, bottom first. Both drawing and pointer hits follow this order.
+@derive(Copy)
+pub enum Thing { Layer(u32), Window(u32) }
+pub fn things(c: Comp, o: u32) -> Vec<Thing> {
+    let out: Vec<Thing> = []
+    let full = output_rect(c, o)
+    let tops: Vec<u32> = []
+    let overs: Vec<u32> = []
+    for level in 0u32..4 {
+        for l in c.layers.all() {
+            let i = ix(l)
+            if c.layers.items[i].out != o || !c.layers.items[i].mapped || c.layers.items[i].cur.layer != level { continue }
+            if level < 2 { out.push(Thing.Layer(l)) } else if level == 2 { tops.push(l) } else { overs.push(l) }
+        }
+    }
+    // Panels go under a fullscreen window unless something else has been raised over it.
+    let top_full: u32 = 0
+    for w in c.stack {
+        let i = ix(w)
+        if !c.windows.items[i].minimized && full.meets(frame_rect(c, w)) { top_full = if c.windows.items[i].fullscreen { w } else if c.windows.items[i].parent == top_full { top_full } else { 0 } }
+    }
+    for w in c.stack {
+        if w == top_full && w != 0 { for l in tops { out.push(Thing.Layer(l)) } }
+        if !c.windows.items[ix(w)].minimized { out.push(Thing.Window(w)) }
+    }
+    if top_full == 0 { for l in tops { out.push(Thing.Layer(l)) } }
+    for l in overs { out.push(Thing.Layer(l)) }
+    out
+}
+
+pub fn build(mut c: Comp, o: u32, now: u64) -> Vec<Draw> needs { Sys, std.Unsafe } {
+    let full = output_rect(c, o)
+    let p = Scene { out: o, sc: c.outputs.items[ix(o)].scale, ox: full.x.to_f64(), oy: full.y.to_f64(), draws: [], blur: c.cfg.blur }
+    let still = Pose { base: RectF { w: 1.0, h: 1.0 }, show: RectF { w: 1.0, h: 1.0 } }
+    if c.locked {
+        p.draws.push(solid(did(D_BACK, 0, 1), p.px(full.float()), premul(0.043, 0.071, 0.125, 1.0), 1.0))
+        for l in c.lock_surfs.all() {
+            if c.lock_surfs.items[ix(l)].out != o { continue }
+            surfaces(c, mut p, c.lock_surfs.items[ix(l)].surf, full.x.to_f64(), full.y.to_f64(), still, 1.0, Rect {}, 0.0)
+            popups(c, mut p, c.lock_surfs.items[ix(l)].surf, 1.0)
+        }
+        soft_cursor(mut c, mut p)
+        return move p.draws
+    }
+    for t in things(c, o) {
+        match t {
+            .Layer(l) => layer(c, mut p, l, now)
+            .Window(w) => {
+                if w == c.seat.grab_window && c.seat.grab is .Move && c.windows.items[ix(w)].out == o { snap_hint(c, mut p, o) }
+                window(mut c, mut p, w, pose_of(c, w, now), true)
+                popups(c, mut p, c.windows.items[ix(w)].surf, 1.0)
+            }
+        }
+    }
+    for g in c.ghosts {
+        let t = ease(progress(g.start, g.dur, now))
+        if !c.texs.ok(g.tex) { continue }
+        p.draws.push(picture(did(D_GHOST, g.id.to_u32() & 0xffffff, 0), c.texs.items[ix(g.tex)].gl, p.px(mix_rect(g.from, g.to, t)), 1.0 - t))
+    }
+    for m in c.ims.all() {
+        let s = c.ims.items[ix(m)].popup
+        if !c.surfaces.ok(s) { continue }
+        let (x, y) = input_popup_at(c, m)
+        surfaces(c, mut p, s, x.to_f64(), y.to_f64(), still, 1.0, Rect {}, 0.0)
+    }
+    if c.surfaces.ok(c.seat.drag_icon) {
+        let i = ix(c.seat.drag_icon)
+        surfaces(c, mut p, c.seat.drag_icon, c.seat.x + c.surfaces.items[i].sx.to_f64(), c.seat.y + c.surfaces.items[i].sy.to_f64(), still, 1.0, Rect {}, 0.0)
+    }
+    soft_cursor(mut c, mut p)
+    move p.draws
+}
+
+/// Where a dragged window will land when it is let go at the screen's edge.
+priv fn snap_hint(c: Comp, mut p: Scene, o: u32) {
+    if !c.seat.snap_max && c.seat.snap_hint is .None { return }
+    let r = p.px(snap_area(usable(c, o), c.seat.snap_hint).grow(-8).float())
+    let radius = (c.cfg.radius.to_f64() * p.sc).to_f32()
+    let d = solid(did(D_HINT, 0, 0), r, premul(0.0, 0.498, 1.0, 0.16), 1.0)
+    d.clip = r
+    d.radius = radius
+    p.draws.push(d)
+    p.draws.push(Draw { kind: .Ring, id: did(D_HINT, 0, 1), dst: r.grow(3), color: premul(0.0, 0.498, 1.0, 0.55), color2: Rgba {}, clip: r, radius, blur1: (2.0 * p.sc).to_f32(), changed: Rect {} })
+}
+
+/// The pointer as quads of output `o`.
+pub fn cursor_draws(mut c: Comp, o: u32) -> Vec<Draw> needs { Sys, std.Unsafe } {
+    let full = output_rect(c, o)
+    let p = Scene { out: o, sc: c.outputs.items[ix(o)].scale, ox: full.x.to_f64(), oy: full.y.to_f64(), draws: [], blur: false }
+    draw_cursor(mut c, mut p)
+    move p.draws
+}
+/// The pointer, when no hardware plane shows it.
+priv fn soft_cursor(mut c: Comp, mut p: Scene) needs { Sys, std.Unsafe } { if cursor_is_soft(c) { draw_cursor(mut c, mut p) } }
+priv fn draw_cursor(mut c: Comp, mut p: Scene) needs { Sys, std.Unsafe } {
+    let still = Pose { base: RectF { w: 1.0, h: 1.0 }, show: RectF { w: 1.0, h: 1.0 } }
+    if c.seat.cursor is .Surf && c.seat.cursor_force.is_empty() {
+        if c.surfaces.ok(c.seat.cursor_surf) { surfaces(c, mut p, c.seat.cursor_surf, c.seat.x - c.seat.hot_x.to_f64(), c.seat.y - c.seat.hot_y.to_f64(), still, 1.0, Rect {}, 0.0) }
+        return
+    }
+    if c.seat.cursor is .Hidden && c.seat.cursor_force.is_empty() { return }
+    let (tex, hx, hy) = named_cursor(mut c, p.sc)
+    if !c.texs.ok(tex) { return }
+    let w = c.texs.items[ix(tex)].w
+    let h = c.texs.items[ix(tex)].h
+    let x = round_i((c.seat.x - p.ox) * p.sc) - hx
+    let y = round_i((c.seat.y - p.oy) * p.sc) - hy
+    p.draws.push(picture(did(D_CURSOR, 0, 0), c.texs.items[ix(tex)].gl, Rect { x, y, w, h }, 1.0))
+}
+
+// ---- what changed ----
+
+/// Drops quads nobody can see: outside the screen, or wholly under one opaque quad.
+priv fn cull(draws: Vec<Draw>, full: Rect) -> Vec<Draw> {
+    let solids: Vec<Rect> = []
+    let keep: Vec<bool> = Vec.filled(draws.len(), false)
+    let k = draws.len()
+    while k > 0 {
+        k -= 1
+        let d = draws[k]
+        let on = d.dst.clip(full)
+        if on.empty() || d.alpha <= 0.0 { continue }
+        let hidden = false
+        for s in solids { if s.covers(on) { hidden = true } }
+        if hidden { continue }
+        keep[k] = true
+        let plain = d.alpha >= 1.0 && ((d.kind is .Image && d.opaque) || (d.kind is .Solid && d.color.a >= 1.0))
+        if plain && solids.len() < 16 { solids.push(opaque_part(d)) }
+    }
+    let out: Vec<Draw> = []
+    for i in 0..draws.len() { if keep[i] { out.push(draws[i]) } }
+    out
+}
+
+/// Same quad in the same place, whatever its content.
+priv fn same(a: Draw, b: Draw) -> bool {
+    let x = a
+    x.seq = b.seq
+    x.changed = b.changed
+    x.tex = b.tex
+    x.buf = b.buf
+    x == b
+}
+
+@derive(Copy)
+struct Hit { at: u64, r: Rect }
+/// Areas that differ between two frames, with the height in the stack each starts at.
+priv fn differ(old: Vec<Draw>, new: Vec<Draw>) -> Vec<Hit> {
+    let hits: Vec<Hit> = []
+    let n = new.len()
+    let o = old.len()
+    let head: u64 = 0
+    while head < n && head < o && same(old[head], new[head]) {
+        note(old[head], new[head], head, mut hits)
+        head += 1
+    }
+    while n > head && o > head && same(old[o - 1], new[n - 1]) {
+        n -= 1
+        o -= 1
+        note(old[o], new[n], n, mut hits)
+    }
+    for k in head..o { hits.push(Hit { at: head, r: old[k].dst }) }
+    for k in head..n { hits.push(Hit { at: k, r: new[k].dst }) }
+    hits
+}
+priv fn note(old: Draw, new: Draw, at: u64, mut hits: Vec<Hit>) {
+    if old.seq == new.seq { return }
+    hits.push(Hit { at, r: if new.seq == old.seq + 1 { new.changed } else { new.dst } })
+}
+
+test "only the changed part of an unchanged stack is damaged" {
+    let base = Draw { id: 1, seq: 4, dst: Rect { w: 100, h: 100 }, color: Rgba {}, clip: Rect {}, color2: Rgba {}, changed: Rect {} }
+    let top = Draw { id: 2, seq: 1, dst: Rect { x: 10, y: 10, w: 20, h: 20 }, color: Rgba {}, clip: Rect {}, color2: Rgba {}, changed: Rect {} }
+    let next = base
+    next.seq = 5
+    next.changed = Rect { x: 1, y: 2, w: 3, h: 4 }
+    let hits = differ([base, top], [next, top])
+    assert hits.len() == 1 && hits[0].r == Rect { x: 1, y: 2, w: 3, h: 4 }
+    let moved = top
+    moved.dst.x = 50
+    let both = differ([base, top], [base, moved])
+    assert both.len() == 2 && both[0].r == top.dst && both[1].r == moved.dst
+}
+
+/// Decides which blurs must be computed again and returns every area to repaint.
+priv fn plan(mut c: Comp, o: u32, draws: Vec<Draw>, move hits: Vec<Hit>, full: Rect, turn: Turn, w: i32, h: i32) -> Vec<Rect> needs { Sys } {
+    let extra: Vec<Rect> = []
+    let reach = blur_reach(c.cfg.blur_passes)
+    for b in mut c.blurs { if b.out == o { b.used = false } }
+    for k in 0..draws.len() {
+        let d = draws[k]
+        if !(d.kind is .Blur) { continue }
+        let on = turn.rect(d.dst).clip(Rect { x: 0, y: 0, w, h })
+        let slot = blur_slot(c, d.id, o) ?? c.blurs.len()
+        if slot == c.blurs.len() { c.blurs.push(BlurCache { id: d.id, out: o, tex: 0, w: 0, h: 0, dst: on, valid: false, used: true }) }
+        c.blurs[slot].used = true
+        let from = d.dst.grow(reach).clip(full)
+        if c.blurs[slot].dst != on { c.blurs[slot].valid = false }
+        for x in hits { if x.at <= k && x.r.meets(from) { c.blurs[slot].valid = false } }
+        if !c.blurs[slot].valid {
+            // Its source must be on the canvas, so everything below is painted afresh there.
+            extra.push(from)
+            hits.push(Hit { at: k, r: d.dst })
+        }
+    }
+    let i = c.blurs.len()
+    while i > 0 {
+        i -= 1
+        if c.blurs[i].out == o && !c.blurs[i].used {
+            if c.blurs[i].tex != 0 { drop_tex(c.blurs[i].tex) }
+            let _ = try c.blurs.swap_remove(i)
+        }
+    }
+    let out: Vec<Rect> = []
+    for x in hits { add_damage(mut out, x.r.clip(full)) }
+    for r in extra { add_damage(mut out, r) }
+    out
+}
+
+/// Nanoseconds one frame lasts.
+pub fn period(c: Comp, o: u32) -> u64 { 1000000000000 / imax(c.outputs.items[ix(o)].mode.refresh, 1000).to_u64() }
+
+/// Paints an output if anything on it changed, and hands the image to the backend.
+pub fn render_output(mut c: Comp, o: u32) needs { Sys, std.Unsafe } {
+    let i = ix(o)
+    let now = now_ns()
+    let (w, h) = c.outputs.items[i].pixels()
+    let full = Rect { x: 0, y: 0, w, h }
+    update_outputs(mut c)
+    let draws = cull(build(mut c, o, now), full)
+    c.outputs.items[i].dirty = false
+    if try_direct(mut c, o, draws, full) {
+        c.outputs.items[i].prev = []
+        sent_frame(mut c, o, draws, now)
+        return
+    }
+    let turn = turn_of(c.outputs.items[i].transform, w, h)
+    let bw = c.outputs.items[i].mode.w
+    let bh = c.outputs.items[i].mode.h
+    let first = c.outputs.items[i].prev.len() == 0
+    let whole: Vec<Hit> = [Hit { at: 0, r: full }]
+    let hits = if first { whole } else { differ(c.outputs.items[i].prev, draws) }
+    let damage = plan(mut c, o, draws, move hits, full, turn, bw, bh)
+    if damage.len() == 0 && !capture_wants(c, o) {
+        // Nothing to show, but clients still get their frame, at the usual pace.
+        c.outputs.items[i].due = now + period(c, o)
+        sent_frame(mut c, o, draws, now)
+        return
+    }
+    let pick: Option<u64> = .None
+    for k in 0..c.outputs.items[i].chain.len() { if !c.outputs.items[i].chain[k].busy && pick is .None { pick = .Some(k) } }
+    let .Some(k) = pick else {
+        c.outputs.items[i].dirty = true
+        c.outputs.items[i].due = now + 2000000
+        for b in mut c.blurs { if b.out == o { b.valid = false } }
+        return
+    }
+    for n in 0..c.outputs.items[i].chain.len() { for r in damage { add_damage(mut c.outputs.items[i].chain[n].stale, r) } }
+    let todo = std.mem.replace(mut c.outputs.items[i].chain[k].stale, [])
+    let v = Canvas { fbo: c.outputs.items[i].chain[k].fbo, tex: c.outputs.items[i].chain[k].tex, w: bw, h: bh, turn, out: o }
+    paint(mut c, v, draws, todo, Rgba { a: 1.0 })
+    c.outputs.items[i].frame_seq += 1
+    serve_captures(mut c, o, v)
+    Gles.flush()
+    c.outputs.items[i].veiled = c.locked
+    c.outputs.items[i].prev = draws.clone()
+    c.outputs.items[i].busy = true
+    if c.trace {
+        let area: i64 = 0
+        for r in todo { area += r.w.to_i64() * r.h.to_i64() }
+        log("frame ${c.outputs.items[i].frame_seq}: ${draws.len()} quads, ${todo.len()} areas, ${area * 100 / (w.to_i64() * h.to_i64())}% of the screen, ${(now_ns() - now) / 1000} us")
+    }
+    present(mut c, o, k, todo, turn)
+    sent_frame(mut c, o, draws, now)
+}
+
+/// Tells the clients whose surfaces are in the frame to draw the next one.
+priv fn sent_frame(mut c: Comp, o: u32, draws: Vec<Draw>, now: u64) needs { Sys, std.Unsafe } {
+    let ms = (now / 1000000).to_u32()
+    let done: Vec<u32> = []
+    for d in draws { if d.id >> 48 == D_SURF { done.push(((d.id >> 8) & 0xffffffff).to_u32()) } }
+    if c.surfaces.ok(c.seat.cursor_surf) && !cursor_is_soft(c) { done.push(c.seat.cursor_surf) }
+    for s in done { frame_done(mut c, s, ms, o) }
+}
+priv fn frame_done(mut c: Comp, s: u32, ms: u32, o: u32) needs { Sys, std.Unsafe } {
+    if !c.surfaces.ok(s) { return }
+    let i = ix(s)
+    let cl = c.surfaces.items[i].r.cl
+    let list = std.mem.replace(mut c.surfaces.items[i].frames, [])
+    for f in list {
+        ev(mut c, Res { cl, id: f }, WL_CALLBACK_E_DONE, [ms])
+        end_obj(mut c, Res { cl, id: f })
+    }
+    if !c.outputs.ok(o) { return }
+    let fb = std.mem.replace(mut c.surfaces.items[i].feedback, [])
+    for f in fb { c.outputs.items[ix(o)].feedback.push(Res { cl, id: f }) }
+}
+/// Hidden surfaces get a frame now and then, so their clients neither hang nor burn power.
+pub fn slow_frames(mut c: Comp) needs { Sys, std.Unsafe } {
+    let ms = now_ms()
+    for s in c.surfaces.all() { if c.surfaces.items[ix(s)].frames.len() > 0 { frame_done(mut c, s, ms, 0) } }
+}
+
+/// The frame painted last is on the glass since `at`. `flags` are wp_presentation_feedback's.
+pub fn presented(mut c: Comp, o: u32, at: u64, seq: u64, flags: u32) needs { Sys, std.Unsafe } {
+    let i = ix(o)
+    c.outputs.items[i].busy = false
+    c.outputs.items[i].last_present = at
+    check_locked(mut c)
+    // Start late enough to pick up fresh client content, early enough to make the next refresh.
+    c.outputs.items[i].due = at + period(c, o) * 2 / 5
+    let list = std.mem.replace(mut c.outputs.items[i].feedback, [])
+    for f in list {
+        for r in c.outputs.items[i].res.clone() { if r.cl == f.cl { ev(mut c, f, WP_PRESENTATION_FEEDBACK_E_SYNC_OUTPUT, [r.id]) } }
+        let sec = at / 1000000000
+        ev(mut c, f, WP_PRESENTATION_FEEDBACK_E_PRESENTED, [(sec >> 32).to_u32(), (sec & 0xffffffff).to_u32(), (at % 1000000000).to_u32(), period(c, o).to_u32(), (seq >> 32).to_u32(), (seq & 0xffffffff).to_u32(), flags])
+        end_obj(mut c, f)
+    }
+}
+
+// ---- which surfaces are on which output ----
+
+priv fn update_outputs(mut c: Comp) {
+    let list = c.outputs.all()
+    for w in c.windows.all() {
+        if !c.surfaces.ok(c.windows.items[ix(w)].surf) { continue }
+        let r = if c.windows.items[ix(w)].placed && !c.windows.items[ix(w)].minimized { frame_rect(c, w) } else { Rect {} }
+        spread(mut c, c.windows.items[ix(w)].surf, r, list)
+    }
+    for l in c.layers.all() { spread(mut c, c.layers.items[ix(l)].surf, if c.layers.items[ix(l)].mapped { c.layers.items[ix(l)].rect } else { Rect {} }, list) }
+    for l in c.lock_surfs.all() { spread(mut c, c.lock_surfs.items[ix(l)].surf, output_rect(c, c.lock_surfs.items[ix(l)].out), list) }
+    if c.surfaces.ok(c.seat.cursor_surf) { spread(mut c, c.seat.cursor_surf, Rect { x: c.seat.x.to_i32(), y: c.seat.y.to_i32(), w: 1, h: 1 }, list) }
+}
+/// Sends enter and leave for a tree covering `r`, and for its popups.
+priv fn spread(mut c: Comp, s: u32, r: Rect, list: Vec<u32>) {
+    if !c.surfaces.ok(s) { return }
+    let on: Vec<u32> = []
+    for o in list { if c.outputs.items[ix(o)].enabled && c.outputs.items[ix(o)].rect().meets(r) { on.push(o) } }
+    for (k, _, _) in tree(c, s) { set_outputs(mut c, k, on) }
+    for h in popups_of(c, s) {
+        for (k, _, _) in tree(c, c.popups.items[ix(h)].surf) { set_outputs(mut c, k, on) }
+    }
+}
+priv fn set_outputs(mut c: Comp, s: u32, on: Vec<u32>) {
+    let i = ix(s)
+    if c.surfaces.items[i].outputs == on { return }
+    let was = std.mem.replace(mut c.surfaces.items[i].outputs, on.clone())
+    let r = c.surfaces.items[i].r
+    for o in was { if c.outputs.ok(o) && !on.contains(o) { for x in c.outputs.items[ix(o)].res.clone() { if x.cl == r.cl { ev(mut c, r, WL_SURFACE_E_LEAVE, [x.id]) } } } }
+    for o in on { if !was.contains(o) { for x in c.outputs.items[ix(o)].res.clone() { if x.cl == r.cl { ev(mut c, r, WL_SURFACE_E_ENTER, [x.id]) } } } }
+    if on.len() > 0 { tell_scale(mut c, s, surface_scale(c, s)) }
+}

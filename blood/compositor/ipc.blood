@@ -1,0 +1,181 @@
+/// The control socket: JSON lines, used by the shell and by `lunaria-comp msg`.
+namespace lunaria
+
+const MAX_LINE: u64 = 1048576
+
+pub struct Conn { fd: i32 = -1, inbuf: std.bytes.Bytes, out: std.bytes.Bytes, subscribed: bool = false }
+pub struct Ipc { fd: i32 = -1, path: str = "", conns: Slab<Conn> }
+pub fn Ipc.new() -> Ipc { Ipc { conns: Slab.new() } }
+priv fn blank_conn() -> Conn { Conn { inbuf: std.bytes.Bytes.new(), out: std.bytes.Bytes.new() } }
+
+pub fn open_ipc(mut c: Comp, dir: str) -> bool needs { Sys, std.Unsafe } {
+    c.ipc.path = "$dir/lunaria-${c.socket}.sock"
+    unlink(c.ipc.path)
+    c.ipc.fd = listen_unix(c.ipc.path)
+    if c.ipc.fd < 0 { return false }
+    epoll_set(c.ep, 1, c.ipc.fd, EPOLLIN, tag_of(TAG_IPC_LISTEN, 0))
+    true
+}
+pub fn accept_ipc(mut c: Comp) needs { Sys, std.Unsafe } {
+    while true {
+        let fd = C.accept4(c.ipc.fd, 0, 0, 0x80800)
+        if fd < 0 { return }
+        let k = c.ipc.conns.add(blank_conn())
+        c.ipc.conns.items[ix(k)].fd = fd
+        epoll_set(c.ep, 1, fd, EPOLLIN, tag_of(TAG_IPC, k))
+    }
+}
+priv fn hang_up(mut c: Comp, k: u32) needs { Sys, std.Unsafe } {
+    let fd = c.ipc.conns.items[ix(k)].fd
+    epoll_set(c.ep, 2, fd, 0, 0)
+    let _ = C.close(fd)
+    c.ipc.conns.drop(k, blank_conn())
+}
+pub fn read_ipc(mut c: Comp, k: u32, events: u32) needs { Sys, std.Unsafe } {
+    if !c.ipc.conns.ok(k) { return }
+    let i = ix(k)
+    if events & EPOLLOUT != 0 { push_out(mut c, k) }
+    if events & ~EPOLLOUT == 0 || !c.ipc.conns.ok(k) { return }
+    let chunk: Vec<u8> = Vec.filled(16384, 0)
+    let n = C.read(c.ipc.conns.items[i].fd, mut chunk.items.slice_mut(0, 16384))
+    if n <= 0 || c.ipc.conns.items[i].inbuf.len() > MAX_LINE {
+        hang_up(mut c, k)
+        return
+    }
+    let buf = std.mem.replace(mut c.ipc.conns.items[i].inbuf, std.bytes.Bytes.new())
+    buf.push_bytes(chunk.view_of()[0..n.to_u64()])
+    let from: u64 = 0
+    for at in 0..buf.len() {
+        if buf.view_of()[at] != 10 { continue }
+        if at > from && c.ipc.conns.ok(k) { answer_line(mut c, k, buf.view_of()[from..at]) }
+        from = at + 1
+    }
+    if c.ipc.conns.ok(k) && from < buf.len() { c.ipc.conns.items[i].inbuf.push_bytes(buf.view_of()[from..buf.len()]) }
+}
+/// Queues one line for a connection.
+pub fn reply(mut c: Comp, k: u32, line: str) needs { Sys, std.Unsafe } {
+    if !c.ipc.conns.ok(k) { return }
+    c.ipc.conns.items[ix(k)].out.push_str(line)
+    c.ipc.conns.items[ix(k)].out.push_byte(10)
+    push_out(mut c, k)
+}
+priv fn push_out(mut c: Comp, k: u32) needs { Sys, std.Unsafe } {
+    let i = ix(k)
+    let len = c.ipc.conns.items[i].out.len()
+    if len == 0 { return }
+    let n = send_with_fds(c.ipc.conns.items[i].fd, c.ipc.conns.items[i].out, [])
+    let sent: u64 = if n > 0 { n.to_u64() } else { 0 }
+    let left = std.bytes.Bytes.new()
+    if sent < len { left.push_bytes(c.ipc.conns.items[i].out.view_of()[sent..len]) }
+    let more = left.len() > 0
+    c.ipc.conns.items[i].out = move left
+    // A listener that stopped reading is dropped rather than remembered forever.
+    if len - sent > MAX_LINE { hang_up(mut c, k) } else { epoll_set(c.ep, 3, c.ipc.conns.items[i].fd, if more { EPOLLIN | EPOLLOUT } else { EPOLLIN }, tag_of(TAG_IPC, k)) }
+}
+/// Tells every subscriber.
+pub fn emit(mut c: Comp, line: str) needs { Sys, std.Unsafe } {
+    for k in c.ipc.conns.all() { if c.ipc.conns.items[ix(k)].subscribed { reply(mut c, k, line) } }
+}
+
+/// What the taskbar calls a layout.
+priv fn short_name(layout: str) -> str {
+    match layout {
+        "us" | "gb" | "au" | "ca" => "EN"
+        "ua" => "UK"
+        _ => {
+            let out = std.bytes.Bytes.new()
+            for i in 0..layout.len() {
+                let b = layout.byte(i)
+                if b == '(' { break }
+                out.push_byte(if b >= 'a' && b <= 'z' { b - 32 } else { b })
+            }
+            std.text.from_utf8_lossy(out)
+        }
+    }
+}
+priv fn quoted(list: Vec<str>) -> str {
+    let out = "["
+    for i in 0..list.len() { out = "$out${if i > 0 { "," } else { "" }}${std.json.encode(list[i])}" }
+    "$out]"
+}
+test "layouts have the names the taskbar shows" {
+    assert short_name("us") == "EN" && short_name("ua") == "UK" && short_name("de(neo)") == "DE"
+    assert quoted(["a", "b\"c"]) == "[\"a\",\"b\\\"c\"]"
+}
+
+priv fn answer_line(mut c: Comp, k: u32, line: [u8]) needs { Sys, std.Unsafe } {
+    let cmd = ""
+    let name = ""
+    let path = ""
+    let index: u64 = 0xffffffff
+    try {
+        let j = std.json.Cursor.new(line)
+        cmd = j.opt_str("cmd")? ?? ""
+        name = j.opt_str("name")? ?? ""
+        path = j.opt_str("path")? ?? ""
+        index = j.opt_u64("index")? ?? 0xffffffff
+    } catch { std.json.Bad { .. } => {
+        reply(mut c, k, "{\"ok\":false,\"error\":\"invalid request\"}")
+        return
+    } }
+    match cmd {
+        "subscribe" => {
+            c.ipc.conns.items[ix(k)].subscribed = true
+            reply(mut c, k, "{\"ok\":true}")
+            // The program that locked the screen died; its successor has to bring the prompt back.
+            if c.locked && c.lock_surfs.all().len() == 0 { reply(mut c, k, "{\"event\":\"shell\",\"name\":\"lock\"}") }
+        }
+        "layout_get" => {
+            let short: Vec<str> = []
+            for l in c.layouts { short.push(short_name(l)) }
+            reply(mut c, k, "{\"ok\":true,\"index\":${c.layout},\"names\":${quoted(c.layouts)},\"short\":${quoted(short)}}")
+        }
+        "layout_set" => if index < c.layouts.len() {
+            set_layout(mut c, index.to_u32())
+            reply(mut c, k, "{\"ok\":true}")
+        } else { reply(mut c, k, "{\"ok\":false,\"error\":\"no such layout\"}") }
+        "layout_next" => {
+            run_action(mut c, "layout_next")
+            reply(mut c, k, "{\"ok\":true}")
+        }
+        "action" => if known_action(name) && !name.starts_with("spawn:") && !name.starts_with("shell:") {
+            run_action(mut c, name)
+            reply(mut c, k, "{\"ok\":true}")
+        } else { reply(mut c, k, "{\"ok\":false,\"error\":\"unknown action\"}") }
+        "windows" => {
+            let out = ""
+            for w in c.stack {
+                let i = ix(w)
+                out = "$out${if out.is_empty() { "" } else { "," }}{\"id\":${c.windows.items[i].id},\"app_id\":${std.json.encode(c.windows.items[i].app_id)},\"title\":${std.json.encode(c.windows.items[i].title)},\"focused\":${c.focused == w},\"minimized\":${c.windows.items[i].minimized}}"
+            }
+            reply(mut c, k, "{\"ok\":true,\"windows\":[$out]}")
+        }
+        "screenshot" => if path.starts_with("/") {
+            c.shots.push((k, path))
+            screens_on(mut c)
+            let o = main_output(c)
+            if c.outputs.ok(o) { c.outputs.items[ix(o)].dirty = true }
+        } else { reply(mut c, k, "{\"ok\":false,\"error\":\"the path must be absolute\"}") }
+        _ => reply(mut c, k, "{\"ok\":false,\"error\":\"unknown command\"}")
+    }
+}
+
+/// `lunaria-comp msg`: sends one request and prints what comes back.
+pub fn msg_client(path: str, line: str) -> i32 needs { Sys, std.Unsafe } {
+    let fd = C.socket(1, 0x80001, 0)
+    let addr = unix_addr(path)
+    if C.connect(fd, addr, addr.len().to_u32()) < 0 {
+        log("can't reach the compositor at $path")
+        return 1
+    }
+    let _ = C.write(fd, "$line\n")
+    let forever = line.contains("\"subscribe\"")
+    let chunk: Vec<u8> = Vec.filled(16384, 0)
+    while true {
+        let n = C.read(fd, mut chunk.items.slice_mut(0, 16384))
+        if n <= 0 { return if forever { 0 } else { 1 } }
+        let _ = C.write(1, chunk.view_of()[0..n.to_u64()])
+        if !forever && chunk[n.to_u64() - 1] == 10 { return 0 }
+    }
+    0
+}

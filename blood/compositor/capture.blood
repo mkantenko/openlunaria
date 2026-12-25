@@ -1,0 +1,416 @@
+/// Screenshots, screen sharing and window previews: `wlr-screencopy`, `hyprland-toplevel-export`
+/// and `ext-image-copy-capture`, all answered from the same two copies.
+///
+/// Outputs are copied from the frame just composited, so sharing a screen costs one blit. While the
+/// session is locked an output shows the lock screen and window contents are refused.
+namespace lunaria
+
+priv fn cap_blank() -> Capture { Capture { r: Res {}, kind: .Ext, part: Rect {} } }
+
+pub fn on_screencopy(mut c: Comp, r: Res, op: u32, a: Args) needs { Sys, std.Unsafe } {
+    if op == ZWLR_SCREENCOPY_MANAGER_V1_DESTROY { return }
+    let o = c.arg(r, a.u[2], I_WL_OUTPUT)
+    let k = c.captures.add(Capture { r: Res {}, kind: .Screencopy, out: o, part: Rect {}, cursor: a.u[1] != 0 })
+    let f = new_obj(mut c, r, a.u[0], I_ZWLR_SCREENCOPY_FRAME_V1, k)
+    c.captures.items[ix(k)].r = f
+    if !c.outputs.ok(o) || !c.outputs.items[ix(o)].enabled {
+        ev(mut c, f, ZWLR_SCREENCOPY_FRAME_V1_E_FAILED, [])
+        return
+    }
+    let i = ix(o)
+    let (pw, ph) = c.outputs.items[i].pixels()
+    let part = Rect { x: 0, y: 0, w: pw, h: ph }
+    if op == ZWLR_SCREENCOPY_MANAGER_V1_CAPTURE_OUTPUT_REGION {
+        let sc = c.outputs.items[i].scale
+        part = RectF { x: a.i(3).to_f64() * sc, y: a.i(4).to_f64() * sc, w: a.i(5).to_f64() * sc, h: a.i(6).to_f64() * sc }.outer().clip(part)
+    }
+    // Clients turn the picture upright themselves, so they get it as the screen does.
+    let on = turn_of(c.outputs.items[i].transform, pw, ph).rect(part)
+    c.captures.items[ix(k)].part = on
+    if on.empty() {
+        ev(mut c, f, ZWLR_SCREENCOPY_FRAME_V1_E_FAILED, [])
+        return
+    }
+    ev(mut c, f, ZWLR_SCREENCOPY_FRAME_V1_E_BUFFER, [1, on.w.to_u32(), on.h.to_u32(), on.w.to_u32() * 4])
+    if f.ver >= 3 {
+        ev(mut c, f, ZWLR_SCREENCOPY_FRAME_V1_E_LINUX_DMABUF, [FMT_XRGB, on.w.to_u32(), on.h.to_u32()])
+        ev(mut c, f, ZWLR_SCREENCOPY_FRAME_V1_E_BUFFER_DONE, [])
+    }
+}
+pub fn on_screencopy_frame(mut c: Comp, r: Res, o: Obj, op: u32, a: Args) needs { Sys, std.Unsafe } {
+    if op == ZWLR_SCREENCOPY_FRAME_V1_DESTROY { return }
+    arm(mut c, o.h, c.arg(r, a.u[0], I_WL_BUFFER), op == ZWLR_SCREENCOPY_FRAME_V1_COPY_WITH_DAMAGE)
+}
+
+/// Pixel size a window is captured at.
+priv fn window_pixels(c: Comp, w: u32) -> (i32, i32, f64) {
+    if !c.windows.ok(w) || !c.windows.items[ix(w)].placed { return (0, 0, 1.0) }
+    let r = content_rect(c, w)
+    let o = c.windows.items[ix(w)].out
+    let k = if c.outputs.ok(o) { c.outputs.items[ix(o)].scale } else { 1.0 }
+    (round_i(r.w.to_f64() * k), round_i(r.h.to_f64() * k), k)
+}
+pub fn on_hypr_export(mut c: Comp, r: Res, op: u32, a: Args) needs { Sys, std.Unsafe } {
+    if op == HYPRLAND_TOPLEVEL_EXPORT_MANAGER_V1_DESTROY { return }
+    let w = if op == HYPRLAND_TOPLEVEL_EXPORT_MANAGER_V1_CAPTURE_TOPLEVEL_WITH_WLR_TOPLEVEL_HANDLE { c.arg(r, a.u[2], I_ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1) } else { 0 }
+    let (pw, ph, _) = window_pixels(c, w)
+    let k = c.captures.add(Capture { r: Res {}, kind: .Hypr, window: w, part: Rect { x: 0, y: 0, w: pw, h: ph } })
+    let f = new_obj(mut c, r, a.u[0], I_HYPRLAND_TOPLEVEL_EXPORT_FRAME_V1, k)
+    c.captures.items[ix(k)].r = f
+    if pw <= 0 || ph <= 0 {
+        ev(mut c, f, HYPRLAND_TOPLEVEL_EXPORT_FRAME_V1_E_FAILED, [])
+        return
+    }
+    ev(mut c, f, HYPRLAND_TOPLEVEL_EXPORT_FRAME_V1_E_BUFFER, [0, pw.to_u32(), ph.to_u32(), pw.to_u32() * 4])
+    if f.ver >= 2 {
+        ev(mut c, f, HYPRLAND_TOPLEVEL_EXPORT_FRAME_V1_E_LINUX_DMABUF, [FMT_ARGB, pw.to_u32(), ph.to_u32()])
+        ev(mut c, f, HYPRLAND_TOPLEVEL_EXPORT_FRAME_V1_E_BUFFER_DONE, [])
+    }
+}
+pub fn on_hypr_frame(mut c: Comp, r: Res, o: Obj, op: u32, a: Args) needs { Sys, std.Unsafe } {
+    if op == HYPRLAND_TOPLEVEL_EXPORT_FRAME_V1_COPY { arm(mut c, o.h, c.arg(r, a.u[0], I_WL_BUFFER), a.u[1] == 0) }
+}
+
+// ---- ext-image-copy-capture ----
+
+/// A source object holds the output in `h` with aux 0, or the window with aux 1.
+pub fn on_output_source(mut c: Comp, r: Res, op: u32, a: Args) needs { Sys, std.Unsafe } {
+    if op == 0 { let _ = new_obj(mut c, r, a.u[0], I_EXT_IMAGE_CAPTURE_SOURCE_V1, c.arg(r, a.u[1], I_WL_OUTPUT)) }
+}
+pub fn on_window_source(mut c: Comp, r: Res, op: u32, a: Args) needs { Sys, std.Unsafe } {
+    if op != 0 { return }
+    let w = c.arg(r, a.u[1], I_EXT_FOREIGN_TOPLEVEL_HANDLE_V1)
+    let s = new_obj(mut c, r, a.u[0], I_EXT_IMAGE_CAPTURE_SOURCE_V1, w)
+    set_obj(mut c, s, w, 1)
+}
+pub fn on_copy_manager(mut c: Comp, r: Res, op: u32, a: Args) needs { Sys, std.Unsafe } {
+    let src = c.obj(r.cl, a.u[1])
+    if op == EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_CREATE_SESSION {
+        let s = c.sessions.add(CapSession { r: Res {}, out: if src.aux == 0 { src.h } else { 0 }, window: if src.aux == 1 { src.h } else { 0 }, cursor: a.u[2] & 1 != 0 })
+        c.sessions.items[ix(s)].r = new_obj(mut c, r, a.u[0], I_EXT_IMAGE_COPY_CAPTURE_SESSION_V1, s)
+        tell_session(mut c, s)
+    } else if op == EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_CREATE_POINTER_CURSOR_SESSION {
+        let _ = new_obj(mut c, r, a.u[0], I_EXT_IMAGE_COPY_CAPTURE_CURSOR_SESSION_V1, 0)
+    }
+}
+/// The pointer is only ever painted into the picture, so its own session ends at once.
+pub fn on_cursor_session(mut c: Comp, r: Res, op: u32, a: Args) needs { Sys, std.Unsafe } {
+    if op != EXT_IMAGE_COPY_CAPTURE_CURSOR_SESSION_V1_GET_CAPTURE_SESSION { return }
+    let s = new_obj(mut c, r, a.u[0], I_EXT_IMAGE_COPY_CAPTURE_SESSION_V1, 0)
+    ev(mut c, s, EXT_IMAGE_COPY_CAPTURE_SESSION_V1_E_STOPPED, [])
+}
+priv fn session_size(c: Comp, s: u32) -> (i32, i32) {
+    let i = ix(s)
+    if c.sessions.items[i].window != 0 {
+        let (w, h, _) = window_pixels(c, c.sessions.items[i].window)
+        return (w, h)
+    }
+    let o = c.sessions.items[i].out
+    if !c.outputs.ok(o) { return (0, 0) }
+    (c.outputs.items[ix(o)].mode.w, c.outputs.items[ix(o)].mode.h)
+}
+/// Tells a session what buffers fit, at the start and whenever the size changes.
+priv fn tell_session(mut c: Comp, s: u32) needs { Sys, std.Unsafe } {
+    let i = ix(s)
+    let (w, h) = session_size(c, s)
+    let r = c.sessions.items[i].r
+    if w <= 0 || h <= 0 {
+        ev(mut c, r, EXT_IMAGE_COPY_CAPTURE_SESSION_V1_E_STOPPED, [])
+        return
+    }
+    if c.sessions.items[i].w == w && c.sessions.items[i].h == h { return }
+    c.sessions.items[i].w = w
+    c.sessions.items[i].h = h
+    ev(mut c, r, EXT_IMAGE_COPY_CAPTURE_SESSION_V1_E_BUFFER_SIZE, [w.to_u32(), h.to_u32()])
+    for f in [1u32, 0, FMT_XBGR, FMT_ABGR] { ev(mut c, r, EXT_IMAGE_COPY_CAPTURE_SESSION_V1_E_SHM_FORMAT, [f]) }
+    let dev = std.bytes.Bytes.new()
+    dev.push_u64_le(c.gl.device)
+    let m = Msg.new()
+    m.a(dev)
+    ev_msg(mut c, r, EXT_IMAGE_COPY_CAPTURE_SESSION_V1_E_DMABUF_DEVICE, m)
+    for f in [FMT_XRGB, FMT_ARGB] {
+        let mods = std.bytes.Bytes.new()
+        for x in render_modifiers(c, f) { mods.push_u64_le(x) }
+        let b = Msg.new()
+        b.u(f)
+        b.a(mods)
+        ev_msg(mut c, r, EXT_IMAGE_COPY_CAPTURE_SESSION_V1_E_DMABUF_FORMAT, b)
+    }
+    ev(mut c, r, EXT_IMAGE_COPY_CAPTURE_SESSION_V1_E_DONE, [])
+}
+pub fn on_copy_session(mut c: Comp, r: Res, o: Obj, op: u32, a: Args) needs { Sys, std.Unsafe } {
+    if op != EXT_IMAGE_COPY_CAPTURE_SESSION_V1_CREATE_FRAME { return }
+    let s = o.h
+    let k = c.captures.add(Capture { r: Res {}, kind: .Ext, session: s, part: Rect {} })
+    let f = new_obj(mut c, r, a.u[0], I_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, k)
+    c.captures.items[ix(k)].r = f
+}
+pub fn on_copy_frame(mut c: Comp, r: Res, o: Obj, op: u32, a: Args) needs { Sys, std.Unsafe } {
+    let i = ix(o.h)
+    if op == EXT_IMAGE_COPY_CAPTURE_FRAME_V1_ATTACH_BUFFER {
+        c.captures.items[i].buf = c.arg(r, a.u[0], I_WL_BUFFER)
+    } else if op == EXT_IMAGE_COPY_CAPTURE_FRAME_V1_CAPTURE {
+        let s = c.captures.items[i].session
+        if !c.sessions.ok(s) {
+            ev(mut c, r, EXT_IMAGE_COPY_CAPTURE_FRAME_V1_E_FAILED, [EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_STOPPED])
+            return
+        }
+        let k = ix(s)
+        let (w, h) = session_size(c, s)
+        c.captures.items[i].out = c.sessions.items[k].out
+        c.captures.items[i].window = c.sessions.items[k].window
+        c.captures.items[i].cursor = c.sessions.items[k].cursor
+        c.captures.items[i].part = Rect { x: 0, y: 0, w, h }
+        arm(mut c, o.h, c.captures.items[i].buf, true)
+    }
+}
+
+// ---- answering ----
+
+priv fn content_seq(c: Comp, k: u32) -> u64 {
+    let w = c.captures.items[ix(k)].window
+    if w != 0 { return if c.windows.ok(w) { c.windows.items[ix(w)].commit_seq } else { 0 } }
+    let o = c.captures.items[ix(k)].out
+    if c.outputs.ok(o) { c.outputs.items[ix(o)].frame_seq } else { 0 }
+}
+/// Who last saw what, so a client asking for changes isn't handed the same picture twice.
+priv fn seen_key(c: Comp, k: u32) -> u64 {
+    let i = ix(k)
+    let what = if c.captures.items[i].window != 0 { c.captures.items[i].window } else { c.captures.items[i].out | 0x80000000 }
+    (c.captures.items[i].r.cl.to_u64() << 32) | what.to_u64()
+}
+/// The client handed over its buffer. With `wait` it only wants something it hasn't seen.
+priv fn arm(mut c: Comp, k: u32, b: u32, wait: bool) needs { Sys, std.Unsafe } {
+    let i = ix(k)
+    if c.captures.items[i].armed || c.captures.items[i].done { return }
+    c.captures.items[i].buf = b
+    c.captures.items[i].armed = true
+    c.captures.items[i].wait = wait && content_seq(c, k) == (c.cap_seen.lookup(seen_key(c, k)) ?? 0)
+    let bw = if c.buffers.ok(b) { c.buffers.items[ix(b)].w } else { 0 }
+    let bh = if c.buffers.ok(b) { c.buffers.items[ix(b)].h } else { 0 }
+    let want = c.captures.items[i].part
+    if want.empty() || bw != want.w || bh != want.h {
+        answer(mut c, k, false)
+        return
+    }
+    let o = c.captures.items[i].out
+    if c.captures.items[i].window == 0 && c.outputs.ok(o) {
+        if !c.captures.items[i].wait { c.outputs.items[ix(o)].dirty = true }
+        screens_on(mut c)
+    }
+}
+/// Is someone waiting for this output even if nothing on it changes?
+pub fn capture_wants(c: Comp, o: u32) -> bool {
+    if c.shots.len() > 0 && o == main_output(c) { return true }
+    for k in c.captures.all() { if c.captures.items[ix(k)].armed && c.captures.items[ix(k)].window == 0 && c.captures.items[ix(k)].out == o && !c.captures.items[ix(k)].wait { return true } }
+    false
+}
+/// Any capture or sharing going on for this output; direct scanout would bypass it.
+pub fn capture_watches(c: Comp, o: u32) -> bool {
+    for s in c.sessions.all() { if c.sessions.items[ix(s)].out == o { return true } }
+    for k in c.captures.all() { if c.captures.items[ix(k)].out == o && c.captures.items[ix(k)].armed { return true } }
+    c.shots.len() > 0
+}
+/// Copies the frame just painted on `v` to everyone waiting for output `o`.
+pub fn serve_captures(mut c: Comp, o: u32, v: Canvas) needs { Sys, std.Unsafe } {
+    for k in c.captures.all() {
+        let i = ix(k)
+        if !c.captures.items[i].armed || c.captures.items[i].window != 0 || c.captures.items[i].out != o { continue }
+        let part = c.captures.items[i].part
+        let on = Rect { x: 0, y: 0, w: v.w, h: v.h }
+        let ok = false
+        if on.covers(part) {
+            if c.captures.items[i].cursor && !cursor_is_soft(c) { ok = copy_with_cursor(mut c, v, part, c.captures.items[i].buf, o) } else { ok = copy_out(mut c, v.fbo, part, c.captures.items[i].buf) }
+        }
+        answer(mut c, k, ok)
+    }
+    if c.shots.len() > 0 && o == main_output(c) { save_shots(mut c, o, v) }
+}
+/// Window captures don't wait for a screen to be redrawn.
+pub fn serve_windows(mut c: Comp) needs { Sys, std.Unsafe } {
+    for k in c.captures.all() {
+        let i = ix(k)
+        let w = c.captures.items[i].window
+        if !c.captures.items[i].armed || w == 0 { continue }
+        if !c.windows.ok(w) || !c.windows.items[ix(w)].placed || c.locked {
+            answer(mut c, k, false)
+            continue
+        }
+        if c.captures.items[i].wait && content_seq(c, k) == (c.cap_seen.lookup(seen_key(c, k)) ?? 0) { continue }
+        let part = c.captures.items[i].part
+        let (_, _, scale) = window_pixels(c, w)
+        let draws = window_scene(mut c, w, scale, false)
+        let t = new_target(part.w, part.h, false)
+        paint(mut c, Canvas { fbo: t.fbo, tex: t.tex, w: part.w, h: part.h, turn: Turn {}, out: 0 }, draws, [part], Rgba {})
+        let ok = copy_out(mut c, t.fbo, part, c.captures.items[i].buf)
+        drop_fbo(t.fbo)
+        drop_tex(t.tex)
+        answer(mut c, k, ok)
+    }
+    for s in c.sessions.all() { if c.sessions.items[ix(s)].w > 0 { tell_session(mut c, s) } }
+}
+priv fn answer(mut c: Comp, k: u32, ok: bool) {
+    let i = ix(k)
+    c.captures.items[i].armed = false
+    c.captures.items[i].done = true
+    let r = c.captures.items[i].r
+    let size = c.captures.items[i].part
+    let now = c.clock
+    let sec = now / 1000000000
+    let t: [u32; 3] = [(sec >> 32).to_u32(), (sec & 0xffffffff).to_u32(), (now % 1000000000).to_u32()]
+    let all: [u32; 4] = [0, 0, size.w.to_u32(), size.h.to_u32()]
+    if ok { c.cap_seen.insert(seen_key(c, k), content_seq(c, k)) }
+    match c.captures.items[i].kind {
+        .Screencopy => {
+            if !ok {
+                ev(mut c, r, ZWLR_SCREENCOPY_FRAME_V1_E_FAILED, [])
+                return
+            }
+            ev(mut c, r, ZWLR_SCREENCOPY_FRAME_V1_E_FLAGS, [0])
+            if r.ver >= 2 { ev(mut c, r, ZWLR_SCREENCOPY_FRAME_V1_E_DAMAGE, all) }
+            ev(mut c, r, ZWLR_SCREENCOPY_FRAME_V1_E_READY, t)
+        }
+        .Hypr => {
+            if !ok {
+                ev(mut c, r, HYPRLAND_TOPLEVEL_EXPORT_FRAME_V1_E_FAILED, [])
+                return
+            }
+            ev(mut c, r, HYPRLAND_TOPLEVEL_EXPORT_FRAME_V1_E_FLAGS, [0])
+            ev(mut c, r, HYPRLAND_TOPLEVEL_EXPORT_FRAME_V1_E_DAMAGE, all)
+            ev(mut c, r, HYPRLAND_TOPLEVEL_EXPORT_FRAME_V1_E_READY, t)
+        }
+        .Ext => {
+            if !ok {
+                ev(mut c, r, EXT_IMAGE_COPY_CAPTURE_FRAME_V1_E_FAILED, [EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_BUFFER_CONSTRAINTS])
+                return
+            }
+            let o = c.captures.items[i].out
+            ev(mut c, r, EXT_IMAGE_COPY_CAPTURE_FRAME_V1_E_TRANSFORM, [if c.outputs.ok(o) { c.outputs.items[ix(o)].transform } else { 0 }])
+            ev(mut c, r, EXT_IMAGE_COPY_CAPTURE_FRAME_V1_E_DAMAGE, all)
+            ev(mut c, r, EXT_IMAGE_COPY_CAPTURE_FRAME_V1_E_PRESENTATION_TIME, t)
+            ev(mut c, r, EXT_IMAGE_COPY_CAPTURE_FRAME_V1_E_READY, [])
+        }
+    }
+}
+
+/// The hardware cursor isn't in the frame; a private copy gets it painted on.
+priv fn copy_with_cursor(mut c: Comp, v: Canvas, part: Rect, b: u32, o: u32) -> bool needs { Sys, std.Unsafe } {
+    let t = new_target(v.w, v.h, false)
+    blit(v.fbo, t.fbo, Rect { x: 0, y: 0, w: v.w, h: v.h }, 0, 0)
+    let draws = cursor_draws(mut c, o)
+    let all: Vec<Rect> = []
+    for d in draws { add_damage(mut all, d.dst) }
+    paint_over(mut c, Canvas { fbo: t.fbo, tex: t.tex, w: v.w, h: v.h, turn: v.turn, out: 0 }, draws, all)
+    let ok = copy_out(mut c, t.fbo, part, b)
+    drop_fbo(t.fbo)
+    drop_tex(t.tex)
+    ok
+}
+priv fn blit(from: u32, to: u32, r: Rect, x: i32, y: i32) needs { Sys } {
+    Gles.disable(0x0C11)
+    Gles.bind_framebuffer(0x8CA8, from)
+    Gles.bind_framebuffer(0x8CA9, to)
+    Gles.blit_framebuffer(r.x, r.y, r.x + r.w, r.y + r.h, x, y, x + r.w, y + r.h, 0x4000, 0x2600)
+}
+
+/// Copies part of a framebuffer into a client's buffer.
+priv fn copy_out(mut c: Comp, fbo: u32, part: Rect, b: u32) -> bool needs { Sys, std.Unsafe } {
+    if !c.buffers.ok(b) { return false }
+    let i = ix(b)
+    if c.buffers.items[i].kind is .Dma {
+        let t = c.buffers.items[i].tex
+        if !c.texs.ok(t) || c.texs.items[ix(t)].external { return false }
+        let to = fbo_for(c.texs.items[ix(t)].gl)
+        let ok = Gles.check_framebuffer(FBO) == 0x8CD5
+        if ok { blit(fbo, to, part, 0, 0) }
+        drop_fbo(to)
+        return ok
+    }
+    if !(c.buffers.items[i].kind is .Shm) || !c.pools.ok(c.buffers.items[i].pool) { return false }
+    let fmt = c.buffers.items[i].format
+    let bgra = fmt == FMT_ARGB || fmt == FMT_XRGB
+    if !bgra && fmt != FMT_ABGR && fmt != FMT_XBGR { return false }
+    let row = part.w.to_u64() * 4
+    let mem = read_out(mut c, fbo, part, bgra)
+    let fd = c.pools.items[ix(c.buffers.items[i].pool)].fd
+    let stride = c.buffers.items[i].stride.to_u64()
+    let off = c.buffers.items[i].offset.to_i64()
+    if stride == row { return C.pwrite(fd, mem, row * part.h.to_u64(), off) == (row * part.h.to_u64()).to_i64() }
+    for y in 0..part.h.to_u64() { if C.pwrite(fd, mem + y * row, row, off + (y * stride).to_i64()) < 0 { return false } }
+    true
+}
+/// Pixels of a framebuffer in the staging memory, rows packed.
+priv fn read_out(mut c: Comp, fbo: u32, part: Rect, bgra: bool) -> u64 needs { Sys, std.Unsafe } {
+    let bytes = part.w.to_u64() * 4 * part.h.to_u64()
+    if c.gl.staging_len < bytes {
+        C.free(c.gl.staging)
+        c.gl.staging = C.malloc(bytes)
+        c.gl.staging_len = bytes
+    }
+    Gles.bind_framebuffer(FBO, fbo)
+    Gles.read_pixels(part.x, part.y, part.w, part.h, if bgra { 0x80E1 } else { 0x1908 }, 0x1401, c.gl.staging)
+    c.gl.staging
+}
+
+// ---- screenshots for the shell ----
+
+/// Hands the pixels to a helper process, so compressing them never holds up a frame.
+priv fn save_shots(mut c: Comp, o: u32, v: Canvas) needs { Sys, std.Unsafe } {
+    let (w, h) = c.outputs.items[ix(o)].pixels()
+    let from = v.fbo
+    let t = Target {}
+    if c.outputs.items[ix(o)].transform != 0 {
+        // Files are upright whatever way the screen hangs.
+        t = new_target(w, h, false)
+        let m = turn_of(c.outputs.items[ix(o)].transform, 1, 1)
+        let d = Draw { dst: Rect { x: 0, y: 0, w, h }, tex: v.tex, opaque: true, color: Rgba {}, color2: Rgba {}, clip: Rect {}, changed: Rect {}, ou: m.c.to_f32(), ov: m.f.to_f32(), xu: m.a.to_f32(), xv: m.d.to_f32(), yu: m.b.to_f32(), yv: m.e.to_f32() }
+        paint(mut c, Canvas { fbo: t.fbo, tex: t.tex, w, h, turn: Turn {}, out: 0 }, [d], [d.dst], Rgba { a: 1.0 })
+        from = t.fbo
+    }
+    let mem = read_out(mut c, from, Rect { x: 0, y: 0, w, h }, false)
+    for (conn, path) in std.mem.replace(mut c.shots, []) {
+        let fd = C.memfd_create(c"lunaria-shot", 1)
+        let _ = C.pwrite(fd, mem, w.to_u64() * h.to_u64() * 4, 0)
+        if !spawn_encoder(mut c, fd, w, h, path, conn) { reply(mut c, conn, "{\"ok\":false,\"error\":\"could not start the encoder\"}") }
+        let _ = C.close(fd)
+    }
+    if t.tex != 0 {
+        drop_fbo(t.fbo)
+        drop_tex(t.tex)
+    }
+}
+
+/// `lunaria-comp --encode-png W H PATH` with the RGBA pixels on standard input.
+pub fn encode_png(w: u32, h: u32, path: str) -> bool needs { Sys, std.Unsafe } {
+    let row = w.to_u64() * 4
+    let mem = C.malloc(row * h.to_u64())
+    if C.pread(0, mem, row * h.to_u64(), 0) != (row * h.to_u64()).to_i64() { return false }
+    let px = bytes_at(mem, row * h.to_u64())
+    let raw: Vec<u8> = Vec.with_capacity((w.to_u64() * 3 + 1) * h.to_u64())
+    for y in 0..h.to_u64() {
+        // Filter 1: each byte as the difference to the pixel on its left.
+        raw.push(1)
+        let at = y * row
+        for x in 0..w.to_u64() {
+            for k in 0..3 { raw.push(if x == 0 { px[at + k] } else { px[at + x * 4 + k].wrapping_sub(px[at + x * 4 + k - 4]) }) }
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+    let head = std.bytes.Bytes.new()
+    head.push_u32_be(w)
+    head.push_u32_be(h)
+    head.push_bytes([8, 2, 0, 0, 0])
+    chunk(mut out, "IHDR", head)
+    chunk(mut out, "IDAT", std.compress.deflate.deflate_zlib(raw))
+    chunk(mut out, "IEND", [])
+    write_file(path, out)
+}
+priv fn chunk(mut out: std.bytes.Bytes, name: str, data: [u8]) {
+    let body = std.bytes.Bytes.new()
+    body.push_str(name)
+    body.push_bytes(data)
+    out.push_u32_be(data.len().to_u32())
+    out.push_bytes(body)
+    out.push_u32_be(std.hash.crc32(body))
+}

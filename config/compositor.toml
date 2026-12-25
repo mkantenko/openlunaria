@@ -4,11 +4,34 @@
 [input.keyboard]
 layout = "us,ua"
 options = "compose:rctrl"
+repeat_rate = 25 # keys per second; 0 turns repeating off
+repeat_delay = 400 # milliseconds
+
+[input.pointer]
+speed = 0.0 # -1 to 1
 
 [input.touchpad]
 natural_scroll = true
 tap = true
 click_method = "clickfinger" # clickfinger | button_areas
+
+# Touchpad: three fingers up maximizes, down restores or minimizes, left and right snap to a
+# half. Four fingers up opens the launcher, down the control centre.
+[gestures]
+enabled = true
+
+# Dragging a window to a screen edge or corner fills that half or quarter; the top maximizes.
+[snapping]
+enabled = true
+
+# One block per screen; anything left out is chosen automatically. Names: `wlr-randr`.
+# [[output]]
+# name = "eDP-1"
+# scale = 1.25
+# mode = "1920x1080@60"
+# position = [0, 0]
+# transform = "normal" # normal | 90 | 180 | 270 | flipped | flipped-90 ...
+# enabled = true
 
 [animations]
 enabled = true
@@ -134,6 +157,18 @@ keys = "Super+Down"
 action = "minimize"
 
 [[bind]]
+keys = "Super+Left"
+action = "snap_left"
+
+[[bind]]
+keys = "Super+Right"
+action = "snap_right"
+
+[[bind]]
+keys = "Super+Shift+Right"
+action = "move_to_next_output"
+
+[[bind]]
 keys = "Alt+F4"
 action = "close"
 
@@ -197,7 +232,7 @@ action = "media_next"
 keys = "XF86AudioPrev"
 action = "media_prev"
 
-# Autostart (only in the real session, never with --nested).
+# Autostart (only in the real session, never with --nested or --headless).
 [[spawn]]
 command = "/usr/libexec/kf6/polkit-kde-authentication-agent-1"
 

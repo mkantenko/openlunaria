@@ -4,16 +4,31 @@ APPS_DIR    ?= $(HOME)/.local/share/applications
 CONF_DIR    ?= $(HOME)/.config/lunaria
 QS_CONF     ?= $(HOME)/.config/quickshell/lunaria
 SYSTEMD_DIR ?= $(HOME)/.config/systemd/user
+# The Blood toolchain, pinned in blood/workspace.blood (https://blood-lang.org).
+BLOOD       ?= $(or $(shell command -v blood),$(HOME)/.blood/bin/blood)
 APP_NAMES   := files notes calculator clock terminal settings music weather
 
-.PHONY: all build compositor launcher dev lint install install-session uninstall
+.PHONY: all build compositor blood-defaults blood-protocol launcher dev lint install install-session uninstall
 
 all: build
 
 build: compositor launcher
 
-compositor:
-	cargo build --release -p lunaria-comp
+compositor: blood/compositor/defaults.blood
+	mkdir -p blood/build
+	cd blood && $(BLOOD) build compositor --release -o build/lunaria-comp
+
+# The configuration file is built into the compositor for the first start.
+blood-defaults: blood/compositor/defaults.blood
+blood/compositor/defaults.blood: config/compositor.toml
+	{ printf '%s\n' '/// Generated from config/compositor.toml by `make blood-defaults`; edit that file instead.' \
+	  'namespace lunaria' ''; printf 'pub const DEFAULT_CONFIG: str = r##"'; cat $<; echo '"##'; } > $@
+
+# Run after changing blood/compositor/protocols or the scanner.
+blood-protocol:
+	mkdir -p blood/build
+	cd blood && $(BLOOD) build scanner -o build/scanner && \
+	build/scanner compositor/protocols/*.xml > build/protocol.blood && mv build/protocol.blood compositor/protocol.blood
 
 launcher:
 	cmake -S apps/launcher -B apps/launcher/build -DCMAKE_BUILD_TYPE=Release
@@ -25,15 +40,15 @@ dev: build
 	QML_IMPORT_PATH="$(CURDIR)/ui" \
 	LUNARIA_UI_DIR="$(CURDIR)/ui" \
 	LUNARIA_APPS_DIR="$(CURDIR)/apps" \
-	PATH="$(CURDIR)/apps/launcher/build:$(CURDIR)/target/release:$(PATH)" \
-	target/release/lunaria-comp --nested
+	PATH="$(CURDIR)/apps/launcher/build:$(CURDIR)/blood/build:$(PATH)" \
+	blood/build/lunaria-comp --nested
 
 lint:
-	cargo clippy --all-targets -- -D warnings
+	cd blood && $(BLOOD) check && $(BLOOD) lint
 	find ui shell apps -name '*.qml' -print0 | xargs -0 qmllint -I ui
 
 install: build
-	install -Dm755 target/release/lunaria-comp $(PREFIX_BIN)/lunaria-comp
+	install -Dm755 blood/build/lunaria-comp $(PREFIX_BIN)/lunaria-comp
 	install -Dm755 apps/launcher/build/lunaria-app $(PREFIX_BIN)/lunaria-app
 	install -Dm755 session/lunaria-session $(PREFIX_BIN)/lunaria-session
 	install -Dm755 session/lunaria-session-start $(PREFIX_BIN)/lunaria-session-start

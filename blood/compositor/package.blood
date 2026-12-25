@@ -1,0 +1,20 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+Package {
+    name: "lunaria"
+    version: "0.1.0"
+    entry: "lunaria.main"
+    deps: [Dep { name: "toml", source: .Blood }]
+    ffi: .Some { value: Ffi {
+        symbols: [
+            "@indirect"
+            "accept4", "bind", "chmod", "clock_gettime", "close", "closedir", "connect", "dlsym", "dup", "epoll_*"
+            "fcntl", "flock", "free", "fstat", "ftruncate", "getenv", "getpid", "getuid", "inotify_*", "ioctl", "kill", "listen"
+            "malloc", "memcpy", "memfd_create", "memset", "mkdir", "open", "opendir", "poll", "posix_spawn*"
+            "pread", "pwrite", "read", "readdir", "recvmsg", "sendmsg", "setenv", "signalfd", "sigprocmask"
+            "socket", "strlen", "unlink", "unsetenv", "waitpid", "write"
+            "egl*", "gl*", "gbm_*", "drm*", "libinput_*", "libseat_*", "udev_*", "xkb_*", "FT_*", "Fc*"
+            "lunaria_*"
+        ]
+        linux: Link { libs: ["EGL", "GLESv2", "gbm", "drm", "input", "seat", "udev", "xkbcommon", "freetype", "fontconfig"] }
+    } }
+}

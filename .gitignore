@@ -1,3 +1,5 @@
 target/
 /apps/launcher/build/
 *.png.tmp
+/blood/build/
+/blood/.blood/
