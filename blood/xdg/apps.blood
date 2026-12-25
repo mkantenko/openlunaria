@@ -40,8 +40,11 @@ priv fn locale_rank(tag: str, lang: str) -> u64 {
 priv fn items(s: str) -> Vec<str> { [p.trim() for p in s.split(";") if !p.trim().is_empty()] }
 priv fn unescape(s: str) -> str { if s.contains("\\") { s.replace("\\s", " ").replace("\\n", "\n").replace("\\t", "\t").replace("\\\\", "\\") } else { s.clone() } }
 
+/// What decides which names and entries apply.
+struct User { lang: str, desktop: str }
+
 /// Reads one desktop file; `.None` when it isn't an application or is not for this desktop.
-priv fn parse(id: str, text: str, lang: str, desktop: str) -> Option<Entry> needs { std.sys.Fs, std.sys.Env } {
+priv fn parse(id: str, text: str, user: User) -> Option<Entry> needs { std.sys.Fs, std.sys.Env } {
     let e = Entry { id: id.clone(), categories: [], keywords: [] }
     let here = false
     let app = false
@@ -61,7 +64,7 @@ priv fn parse(id: str, text: str, lang: str, desktop: str) -> Option<Entry> need
         let rank: u64 = 0
         if key.ends_with("]") {
             let p = std.text.split_once(key, "[") ?? std.text.Pair { before: "", after: "]" }
-            rank = locale_rank(p.after[0..p.after.len() - 1], lang)
+            rank = locale_rank(p.after[0..p.after.len() - 1], user.lang)
             if rank == 0 { continue }
             key = p.before.clone()
         }
@@ -79,8 +82,8 @@ priv fn parse(id: str, text: str, lang: str, desktop: str) -> Option<Entry> need
             "Categories" => e.categories = items(value)
             "StartupWMClass" => e.window_class = value
             "Type" => app = value == "Application"
-            "OnlyShowIn" => if !items(value).contains(desktop) { e.hidden = true }
-            "NotShowIn" => if items(value).contains(desktop) { e.hidden = true }
+            "OnlyShowIn" => if !items(value).contains(user.desktop) { e.hidden = true }
+            "NotShowIn" => if items(value).contains(user.desktop) { e.hidden = true }
             "TryExec" => if !runnable(value) { return .None }
             _ => ()
         }
@@ -102,7 +105,7 @@ priv fn list(path: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
 }
 priv fn load(path: str, id: str) -> Option<Entry> needs { std.sys.Fs, std.sys.Env } {
     let .Some(text) = read(path) else { return .None }
-    parse(id, text, or(var("LC_ALL"), or(var("LC_MESSAGES"), var("LANG"))), or(var("XDG_CURRENT_DESKTOP"), "Lunaria"))
+    parse(id, text, User { lang: or(var("LC_ALL"), or(var("LC_MESSAGES"), var("LANG"))), desktop: or(var("XDG_CURRENT_DESKTOP"), "Lunaria") })
 }
 
 /// The entry with this id (a trailing `.desktop` is fine), hidden ones included.
