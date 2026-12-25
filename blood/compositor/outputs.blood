@@ -1,0 +1,459 @@
+/// Monitors: adding and arranging them, `wlr-output-management`, night-light gamma, power and idle.
+namespace lunaria
+
+pub fn blank_output(name: str) -> Output {
+    Output { name: name.clone(), mode: Mode {}, modes: [], usable: Rect {}, res: [], xdg_res: [], chain: [], prev: [], feedback: [], drm_modes: [], gamma: Res {}, plane_mods: [] }
+}
+
+/// A scale that keeps text readable, in quarter steps, from the panel's pixel density.
+priv fn natural_scale(m: Mode, mm_w: i32) -> f64 {
+    if mm_w < 100 { return 1.0 }
+    let dpi = m.w.to_f64() * 25.4 / mm_w.to_f64()
+    // Laptop panels are read from closer than desktop monitors.
+    let base = if mm_w < 400 { 142.0 } else { 110.0 }
+    ((dpi / base * 4.0).round() / 4.0).clamp(1.0, 3.0)
+}
+test "ordinary panels stay at scale 1 and dense ones grow" {
+    assert natural_scale(Mode { w: 1920, h: 1080 }, 309) == 1.0
+    assert natural_scale(Mode { w: 3840, h: 2160 }, 344) == 2.0
+    assert natural_scale(Mode { w: 3840, h: 2160 }, 600) == 1.5
+}
+
+priv fn rule_index(c: Comp, o: u32) -> Option<u64> {
+    for k in 0..c.cfg.outputs.len() { if c.cfg.outputs[k].name == c.outputs.items[ix(o)].name { return .Some(k) } }
+    .None
+}
+/// Applies `[[output]]` settings and places the monitor right of the others when it has no position.
+priv fn apply_rule(mut c: Comp, o: u32) needs { Sys, std.Unsafe } {
+    let i = ix(o)
+    let m = c.outputs.items[i].mode
+    let mm = c.outputs.items[i].mm_w
+    c.outputs.items[i].scale = natural_scale(m, mm)
+    c.outputs.items[i].transform = 0
+    let placed = false
+    if rule_index(c, o) is .Some(k) {
+        c.outputs.items[i].enabled = c.cfg.outputs[k].enabled || c.outputs.all().len() == 1
+        c.outputs.items[i].transform = c.cfg.outputs[k].transform
+        if c.cfg.outputs[k].scale > 0.0 { c.outputs.items[i].scale = c.cfg.outputs[k].scale }
+        if c.cfg.outputs[k].w > 0 {
+            let want = c.cfg.outputs[k].refresh
+            let best: i32 = -1
+            for x in c.outputs.items[i].modes {
+                if x.w != c.cfg.outputs[k].w || x.h != c.cfg.outputs[k].h { continue }
+                let off = if want == 0 { 0x7fffffff - x.refresh } else { (x.refresh - want).abs() }
+                if best < 0 || off < best {
+                    best = off
+                    c.outputs.items[i].mode = x
+                }
+            }
+        }
+        if c.cfg.outputs[k].placed {
+            placed = true
+            c.outputs.items[i].x = c.cfg.outputs[k].x
+            c.outputs.items[i].y = c.cfg.outputs[k].y
+        }
+    }
+    if !placed {
+        let x: i32 = 0
+        for other in c.outputs.all() {
+            let r = c.outputs.items[ix(other)].rect()
+            if other != o && c.outputs.items[ix(other)].enabled { x = imax(x, r.x + r.w) }
+        }
+        c.outputs.items[i].x = x
+        c.outputs.items[i].y = 0
+    }
+}
+
+/// A monitor was plugged in.
+pub fn add_output(mut c: Comp, move v: Output) -> u32 needs { Sys, std.Unsafe } {
+    let o = c.outputs.add(move v)
+    let i = ix(o)
+    apply_rule(mut c, o)
+    c.outputs.items[i].usable = c.outputs.items[i].rect()
+    c.outputs.items[i].global = add_global(mut c, I_WL_OUTPUT, 4, o)
+    let m = c.outputs.items[i].mode
+    log("output ${c.outputs.items[i].name}: ${m.w}x${m.h} at ${m.refresh / 1000} Hz, scale ${c.outputs.items[i].scale}")
+    outputs_changed(mut c)
+    heads_changed(mut c)
+    o
+}
+/// A monitor was unplugged; its windows move to another one.
+pub fn remove_output(mut c: Comp, o: u32) needs { Sys, std.Unsafe } {
+    let i = ix(o)
+    remove_global(mut c, c.outputs.items[i].global)
+    drop_chain(mut c, o)
+    if c.outputs.items[i].gamma.id != 0 { ev(mut c, c.outputs.items[i].gamma, ZWLR_GAMMA_CONTROL_V1_E_FAILED, []) }
+    for r in c.power_objs.clone() { if c.obj(r.cl, r.id).h == o { ev(mut c, r, ZWLR_OUTPUT_POWER_V1_E_FAILED, []) } }
+    for l in c.layers.all() { if c.layers.items[ix(l)].out == o { ev(mut c, c.layers.items[ix(l)].r, ZWLR_LAYER_SURFACE_V1_E_CLOSED, []) } }
+    for f in std.mem.replace(mut c.outputs.items[i].feedback, []) { discard_feedback(mut c, f) }
+    c.outputs.drop(o, blank_output(""))
+    outputs_changed(mut c)
+    heads_changed(mut c)
+    check_locked(mut c)
+}
+
+/// Frees an output's images; the next frame allocates new ones of the right size.
+pub fn drop_chain(mut c: Comp, o: u32) needs { Sys, std.Unsafe } {
+    let i = ix(o)
+    for s in std.mem.replace(mut c.outputs.items[i].chain, []) {
+        drop_image_link(mut c, s)
+        drop_swap(c, s)
+    }
+    c.outputs.items[i].prev = []
+}
+/// Makes sure the output has images of its mode's size.
+pub fn need_chain(mut c: Comp, o: u32) -> bool needs { Sys, std.Unsafe } {
+    let i = ix(o)
+    if c.outputs.items[i].chain.len() > 0 { return true }
+    let m = c.outputs.items[i].mode
+    let mods = swap_modifiers(c, o)
+    for _ in 0..3 {
+        let .Some(s) = new_swap(mut c, m.w, m.h, mods, c.backend is .Drm) else { break }
+        s.stale = [Rect { x: 0, y: 0, w: m.w, h: m.h }]
+        c.outputs.items[i].chain.push(move s)
+    }
+    if c.outputs.items[i].chain.len() < 2 {
+        log("no memory for output ${c.outputs.items[i].name}")
+        return false
+    }
+    true
+}
+
+/// The images are of the wrong size once the mode changes.
+pub fn change_mode(mut c: Comp, o: u32, m: Mode) needs { Sys, std.Unsafe } {
+    let i = ix(o)
+    let old = c.outputs.items[i].mode
+    if old == m { return }
+    c.outputs.items[i].mode = m
+    c.outputs.items[i].needs_modeset = true
+    if old.w != m.w || old.h != m.h { drop_chain(mut c, o) }
+}
+
+/// The settings file changed: monitors take their new settings.
+pub fn reapply_rules(mut c: Comp) needs { Sys, std.Unsafe } {
+    for o in c.outputs.all() {
+        if rule_index(c, o) is .None { continue }
+        let i = ix(o)
+        let was = c.outputs.items[i].mode
+        let on = c.outputs.items[i].enabled
+        apply_rule(mut c, o)
+        let m = c.outputs.items[i].mode
+        c.outputs.items[i].mode = was
+        change_mode(mut c, o, m)
+        if on != c.outputs.items[i].enabled { set_enabled(mut c, o, !on) }
+        output_changed(mut c, o)
+    }
+}
+priv fn set_enabled(mut c: Comp, o: u32, on: bool) needs { Sys, std.Unsafe } {
+    let i = ix(o)
+    c.outputs.items[i].enabled = on
+    if on {
+        c.outputs.items[i].needs_modeset = true
+        c.outputs.items[i].on = true
+        c.outputs.items[i].global = add_global(mut c, I_WL_OUTPUT, 4, o)
+    } else {
+        remove_global(mut c, c.outputs.items[i].global)
+        c.outputs.items[i].global = 0
+        power_hardware(mut c, o, false)
+        drop_chain(mut c, o)
+    }
+}
+
+// ---- wlr-output-management ----
+
+/// Changes one client wants to make at once.
+pub struct OutPlan { r: Res, serial: u32, heads: Vec<OutWish>, used: bool = false }
+@derive(Copy)
+pub struct OutWish { out: u32, on: bool, mode: Mode, x: i32, y: i32, transform: u32, scale: f64 }
+
+pub fn on_out_manager(mut c: Comp, r: Res, op: u32, a: Args) needs { Sys, std.Unsafe } {
+    if op == ZWLR_OUTPUT_MANAGER_V1_CREATE_CONFIGURATION {
+        let k = c.plans.add(OutPlan { r: Res {}, serial: a.u[1], heads: [] })
+        c.plans.items[ix(k)].r = new_obj(mut c, r, a.u[0], I_ZWLR_OUTPUT_CONFIGURATION_V1, k)
+    } else {
+        ev(mut c, r, ZWLR_OUTPUT_MANAGER_V1_E_FINISHED, [])
+        end_obj(mut c, r)
+    }
+}
+pub fn out_manager_bound(mut c: Comp, r: Res) needs { Sys, std.Unsafe } {
+    c.out_managers.push(r)
+    tell_heads(mut c, r)
+}
+/// Every manager hears about the current monitors.
+pub fn heads_changed(mut c: Comp) needs { Sys, std.Unsafe } {
+    c.out_serial += 1
+    for r in c.out_managers.clone() { tell_heads(mut c, r) }
+}
+priv fn tell_heads(mut c: Comp, m: Res) needs { Sys, std.Unsafe } {
+    let k = c.out_heads.len()
+    while k > 0 {
+        k -= 1
+        let h = c.out_heads[k].r
+        if h.cl != m.cl || c.outputs.ok(c.out_heads[k].out) { continue }
+        for id in c.out_heads[k].modes.clone() { ev(mut c, Res { cl: h.cl, id }, ZWLR_OUTPUT_MODE_V1_E_FINISHED, []) }
+        ev(mut c, h, ZWLR_OUTPUT_HEAD_V1_E_FINISHED, [])
+        let _ = try c.out_heads.remove(k)
+    }
+    for o in c.outputs.all() {
+        let i = ix(o)
+        let at: Option<u64> = .None
+        for n in 0..c.out_heads.len() { if c.out_heads[n].r.cl == m.cl && c.out_heads[n].out == o { at = .Some(n) } }
+        if at is .None {
+            let h = server_obj(mut c, m, I_ZWLR_OUTPUT_HEAD_V1, o)
+            ev(mut c, m, ZWLR_OUTPUT_MANAGER_V1_E_HEAD, [h.id])
+            ev_str(mut c, h, ZWLR_OUTPUT_HEAD_V1_E_NAME, c.outputs.items[i].name)
+            ev_str(mut c, h, ZWLR_OUTPUT_HEAD_V1_E_DESCRIPTION, "${c.outputs.items[i].make} ${c.outputs.items[i].model}")
+            if c.outputs.items[i].mm_w > 0 { ev(mut c, h, ZWLR_OUTPUT_HEAD_V1_E_PHYSICAL_SIZE, [c.outputs.items[i].mm_w.to_u32(), c.outputs.items[i].mm_h.to_u32()]) }
+            if h.ver >= 2 {
+                ev_str(mut c, h, ZWLR_OUTPUT_HEAD_V1_E_MAKE, c.outputs.items[i].make)
+                ev_str(mut c, h, ZWLR_OUTPUT_HEAD_V1_E_MODEL, c.outputs.items[i].model)
+            }
+            let ids: Vec<u32> = []
+            for n in 0..c.outputs.items[i].modes.len() {
+                let x = c.outputs.items[i].modes[n]
+                let q = server_obj(mut c, m, I_ZWLR_OUTPUT_MODE_V1, o)
+                set_obj(mut c, q, o, n.to_u32())
+                ev(mut c, h, ZWLR_OUTPUT_HEAD_V1_E_MODE, [q.id])
+                ev(mut c, q, ZWLR_OUTPUT_MODE_V1_E_SIZE, [x.w.to_u32(), x.h.to_u32()])
+                ev(mut c, q, ZWLR_OUTPUT_MODE_V1_E_REFRESH, [x.refresh.to_u32()])
+                if x.preferred { ev(mut c, q, ZWLR_OUTPUT_MODE_V1_E_PREFERRED, []) }
+                ids.push(q.id)
+            }
+            c.out_heads.push(Head { r: h, out: o, modes: move ids })
+            at = .Some(c.out_heads.len() - 1)
+        }
+        let .Some(n) = at else { continue }
+        let h = c.out_heads[n].r
+        let on = c.outputs.items[i].enabled
+        ev(mut c, h, ZWLR_OUTPUT_HEAD_V1_E_ENABLED, [if on { 1 } else { 0 }])
+        if on {
+            for q in 0..c.outputs.items[i].modes.len() {
+                if same_mode(c.outputs.items[i].modes[q], c.outputs.items[i].mode) && q < c.out_heads[n].modes.len() {
+                    ev(mut c, h, ZWLR_OUTPUT_HEAD_V1_E_CURRENT_MODE, [c.out_heads[n].modes[q]])
+                    break
+                }
+            }
+            ev(mut c, h, ZWLR_OUTPUT_HEAD_V1_E_POSITION, [c.outputs.items[i].x.to_u32(), c.outputs.items[i].y.to_u32()])
+            ev(mut c, h, ZWLR_OUTPUT_HEAD_V1_E_TRANSFORM, [c.outputs.items[i].transform])
+            ev(mut c, h, ZWLR_OUTPUT_HEAD_V1_E_SCALE, [fixed(c.outputs.items[i].scale)])
+        }
+    }
+    ev(mut c, m, ZWLR_OUTPUT_MANAGER_V1_E_DONE, [c.out_serial])
+}
+priv fn same_mode(a: Mode, b: Mode) -> bool { a.w == b.w && a.h == b.h && a.refresh == b.refresh }
+
+pub fn on_out_plan(mut c: Comp, r: Res, o: Obj, op: u32, a: Args) needs { Sys, std.Unsafe } {
+    let i = ix(o.h)
+    if op == ZWLR_OUTPUT_CONFIGURATION_V1_ENABLE_HEAD || op == ZWLR_OUTPUT_CONFIGURATION_V1_DISABLE_HEAD {
+        let on = op == ZWLR_OUTPUT_CONFIGURATION_V1_ENABLE_HEAD
+        let out = c.arg(r, a.u[if on { 1 } else { 0 }], I_ZWLR_OUTPUT_HEAD_V1)
+        let w = OutWish { out, on, mode: Mode {}, x: 0, y: 0, transform: 0, scale: 1.0 }
+        if c.outputs.ok(out) {
+            let k = ix(out)
+            w = OutWish { out, on, mode: c.outputs.items[k].mode, x: c.outputs.items[k].x, y: c.outputs.items[k].y, transform: c.outputs.items[k].transform, scale: c.outputs.items[k].scale }
+        }
+        c.plans.items[i].heads.push(w)
+        if on {
+            let h = new_obj(mut c, r, a.u[0], I_ZWLR_OUTPUT_CONFIGURATION_HEAD_V1, o.h)
+            set_obj(mut c, h, o.h, (c.plans.items[i].heads.len() - 1).to_u32())
+        }
+    } else if op == ZWLR_OUTPUT_CONFIGURATION_V1_APPLY || op == ZWLR_OUTPUT_CONFIGURATION_V1_TEST {
+        if c.plans.items[i].used {
+            protocol_error(mut c, r, ZWLR_OUTPUT_CONFIGURATION_V1_ERROR_ALREADY_USED, "configuration already used")
+            return
+        }
+        c.plans.items[i].used = true
+        if c.plans.items[i].serial != c.out_serial {
+            ev(mut c, r, ZWLR_OUTPUT_CONFIGURATION_V1_E_CANCELLED, [])
+            return
+        }
+        let left: u64 = 0
+        let ok = true
+        for x in c.outputs.all() {
+            let on = c.outputs.items[ix(x)].enabled
+            for w in c.plans.items[i].heads { if w.out == x { on = w.on } }
+            if on { left += 1 }
+        }
+        for w in c.plans.items[i].heads {
+            if !c.outputs.ok(w.out) || w.scale < 0.25 || w.scale > 8.0 || w.transform > 7 { ok = false } else {
+                let known = c.backend is .Headless
+                for m in c.outputs.items[ix(w.out)].modes { if same_mode(m, w.mode) { known = true } }
+                if w.mode.w < 64 || w.mode.h < 64 || w.mode.w > 16384 || w.mode.h > 16384 { known = false }
+                if !known { ok = false }
+            }
+        }
+        // The last screen can't be turned off this way: there would be no way back.
+        if !ok || left == 0 {
+            ev(mut c, r, ZWLR_OUTPUT_CONFIGURATION_V1_E_FAILED, [])
+            return
+        }
+        if op == ZWLR_OUTPUT_CONFIGURATION_V1_APPLY {
+            for w in c.plans.items[i].heads.clone() {
+                let k = ix(w.out)
+                if w.on {
+                    change_mode(mut c, w.out, w.mode)
+                    if (w.transform ^ c.outputs.items[k].transform) != 0 { c.outputs.items[k].prev = [] }
+                    c.outputs.items[k].x = w.x
+                    c.outputs.items[k].y = w.y
+                    c.outputs.items[k].transform = w.transform
+                    c.outputs.items[k].scale = snap_scale(w.scale)
+                }
+                if w.on != c.outputs.items[k].enabled { set_enabled(mut c, w.out, w.on) }
+                output_changed(mut c, w.out)
+            }
+        }
+        ev(mut c, r, ZWLR_OUTPUT_CONFIGURATION_V1_E_SUCCEEDED, [])
+    }
+}
+pub fn on_out_wish(mut c: Comp, r: Res, o: Obj, op: u32, a: Args) {
+    if !c.plans.ok(o.h) { return }
+    let i = ix(o.h)
+    let k = o.aux.to_u64()
+    let out = c.plans.items[i].heads[k].out
+    if op == ZWLR_OUTPUT_CONFIGURATION_HEAD_V1_SET_MODE {
+        let q = c.obj(r.cl, a.u[0])
+        if c.outputs.ok(out) && q.h == out && q.aux.to_u64() < c.outputs.items[ix(out)].modes.len() { c.plans.items[i].heads[k].mode = c.outputs.items[ix(out)].modes[q.aux.to_u64()] }
+    } else if op == ZWLR_OUTPUT_CONFIGURATION_HEAD_V1_SET_CUSTOM_MODE {
+        let m = Mode { w: a.i(0), h: a.i(1), refresh: if a.i(2) > 0 { a.i(2) } else { 60000 } }
+        if c.outputs.ok(out) && a.i(2) == 0 { for x in c.outputs.items[ix(out)].modes { if x.w == m.w && x.h == m.h { m = x } } }
+        c.plans.items[i].heads[k].mode = m
+    } else if op == ZWLR_OUTPUT_CONFIGURATION_HEAD_V1_SET_POSITION {
+        c.plans.items[i].heads[k].x = small(a.i(0).to_i64())
+        c.plans.items[i].heads[k].y = small(a.i(1).to_i64())
+    } else if op == ZWLR_OUTPUT_CONFIGURATION_HEAD_V1_SET_TRANSFORM {
+        c.plans.items[i].heads[k].transform = a.u[0]
+    } else if op == ZWLR_OUTPUT_CONFIGURATION_HEAD_V1_SET_SCALE {
+        c.plans.items[i].heads[k].scale = a.f(0)
+    }
+}
+
+// ---- gamma ----
+
+pub fn on_gamma_manager(mut c: Comp, r: Res, op: u32, a: Args) needs { Sys, std.Unsafe } {
+    if op != ZWLR_GAMMA_CONTROL_MANAGER_V1_GET_GAMMA_CONTROL { return }
+    let o = c.arg(r, a.u[1], I_WL_OUTPUT)
+    let g = new_obj(mut c, r, a.u[0], I_ZWLR_GAMMA_CONTROL_V1, o)
+    if !c.outputs.ok(o) || c.outputs.items[ix(o)].gamma_size == 0 || c.alive(c.outputs.items[ix(o)].gamma) {
+        set_obj(mut c, g, 0, 0)
+        ev(mut c, g, ZWLR_GAMMA_CONTROL_V1_E_FAILED, [])
+        return
+    }
+    c.outputs.items[ix(o)].gamma = g
+    ev(mut c, g, ZWLR_GAMMA_CONTROL_V1_E_GAMMA_SIZE, [c.outputs.items[ix(o)].gamma_size])
+}
+pub fn on_gamma(mut c: Comp, r: Res, o: Obj, op: u32, a: Args) needs { Sys, std.Unsafe } {
+    if op != ZWLR_GAMMA_CONTROL_V1_SET_GAMMA { return }
+    let fd = a.i(0)
+    if c.outputs.ok(o.h) {
+        let n = c.outputs.items[ix(o.h)].gamma_size.to_u64() * 6
+        let mem = zalloc(n)
+        let got = C.pread(fd, mem, n, 0)
+        // Some clients send a pipe.
+        if got < 0 { got = C.read_raw(fd, mem, n) }
+        if got == n.to_i64() && gamma_hardware(mut c, o.h, mem) {
+            C.free(c.outputs.items[ix(o.h)].gamma_table)
+            c.outputs.items[ix(o.h)].gamma_table = mem
+        } else {
+            C.free(mem)
+            ev(mut c, r, ZWLR_GAMMA_CONTROL_V1_E_FAILED, [])
+        }
+    }
+    let _ = C.close(fd)
+}
+pub fn gamma_gone(mut c: Comp, r: Res, o: u32) needs { Sys, std.Unsafe } {
+    if !c.outputs.ok(o) || c.outputs.items[ix(o)].gamma != r { return }
+    let i = ix(o)
+    c.outputs.items[i].gamma = Res {}
+    let n = c.outputs.items[i].gamma_size.to_u64()
+    if n < 2 { return }
+    let mem = C.malloc(n * 6)
+    for k in 0..n { for ch in 0..3 { wr16(mem + (ch * n + k) * 2, (k * 65535 / (n - 1)).to_u16()) } }
+    let _ = gamma_hardware(mut c, o, mem)
+    C.free(mem)
+    C.free(c.outputs.items[i].gamma_table)
+    c.outputs.items[i].gamma_table = 0
+}
+
+// ---- power ----
+
+pub fn on_power_manager(mut c: Comp, r: Res, op: u32, a: Args) needs { Sys, std.Unsafe } {
+    if op != ZWLR_OUTPUT_POWER_MANAGER_V1_GET_OUTPUT_POWER { return }
+    let o = c.arg(r, a.u[1], I_WL_OUTPUT)
+    let p = new_obj(mut c, r, a.u[0], I_ZWLR_OUTPUT_POWER_V1, o)
+    c.power_objs.push(p)
+    if c.outputs.ok(o) { ev(mut c, p, ZWLR_OUTPUT_POWER_V1_E_MODE, [if c.outputs.items[ix(o)].on { 1 } else { 0 }]) } else { ev(mut c, p, ZWLR_OUTPUT_POWER_V1_E_FAILED, []) }
+}
+pub fn on_power(mut c: Comp, r: Res, o: Obj, op: u32, a: Args) needs { Sys, std.Unsafe } {
+    if op == ZWLR_OUTPUT_POWER_V1_SET_MODE && c.outputs.ok(o.h) { set_power(mut c, o.h, a.u[0] != 0) }
+}
+pub fn set_power(mut c: Comp, o: u32, on: bool) needs { Sys, std.Unsafe } {
+    let i = ix(o)
+    if c.outputs.items[i].on == on || !c.outputs.items[i].enabled { return }
+    c.outputs.items[i].on = on
+    c.outputs.items[i].dirty = true
+    c.outputs.items[i].prev = []
+    if on { c.outputs.items[i].needs_modeset = true } else {
+        c.off_at = now_ns()
+        c.outputs.items[i].busy = false
+    }
+    power_hardware(mut c, o, on)
+    for r in c.power_objs.clone() { if c.obj(r.cl, r.id).h == o { ev(mut c, r, ZWLR_OUTPUT_POWER_V1_E_MODE, [if on { 1 } else { 0 }]) } }
+    check_locked(mut c)
+}
+pub fn screens_off(mut c: Comp) needs { Sys, std.Unsafe } { for o in c.outputs.all() { set_power(mut c, o, false) } }
+pub fn screens_on(mut c: Comp) needs { Sys, std.Unsafe } {
+    // Letting go of the key that switched the screen off must not switch it on again.
+    if c.off_at == 0 || now_ns() - c.off_at < 700000000 { return }
+    c.off_at = 0
+    for o in c.outputs.all() { set_power(mut c, o, true) }
+}
+
+// ---- idle ----
+
+pub fn on_idle_notifier(mut c: Comp, r: Res, op: u32, a: Args) needs { Sys, std.Unsafe } {
+    if op == EXT_IDLE_NOTIFIER_V1_DESTROY { return }
+    let k = c.idles.add(IdleWatch { r: Res {}, timeout: imax(a.i(1), 1).to_u64() * 1000000, since: now_ns(), ignore_inhibit: op == EXT_IDLE_NOTIFIER_V1_GET_INPUT_IDLE_NOTIFICATION })
+    c.idles.items[ix(k)].r = new_obj(mut c, r, a.u[0], I_EXT_IDLE_NOTIFICATION_V1, k)
+}
+pub fn idle_activity(mut c: Comp) needs { Sys, std.Unsafe } {
+    for k in c.idles.all() {
+        c.idles.items[ix(k)].since = c.last_activity
+        if c.idles.items[ix(k)].idle {
+            c.idles.items[ix(k)].idle = false
+            ev(mut c, c.idles.items[ix(k)].r, EXT_IDLE_NOTIFICATION_V1_E_RESUMED, [])
+        }
+    }
+}
+/// A visible surface, such as a video, asks for the screen to stay on.
+priv fn inhibited_idle(c: Comp) -> bool {
+    for s in c.surfaces.all() { if c.surfaces.items[ix(s)].idle_inhibitors > 0 && c.surfaces.items[ix(root_of(c, s))].outputs.len() > 0 { return true } }
+    false
+}
+/// Fires idle timers that ran out; answers when the next one will.
+pub fn idle_tick(mut c: Comp, now: u64) -> u64 needs { Sys, std.Unsafe } {
+    let next: u64 = 0xffffffffffffffff
+    let held = inhibited_idle(c)
+    if held { c.awake_until = now }
+    for k in c.idles.all() {
+        let i = ix(k)
+        if held && !c.idles.items[i].ignore_inhibit {
+            c.idles.items[i].since = now
+            if c.idles.items[i].idle {
+                c.idles.items[i].idle = false
+                ev(mut c, c.idles.items[i].r, EXT_IDLE_NOTIFICATION_V1_E_RESUMED, [])
+            }
+        }
+        if c.idles.items[i].idle { continue }
+        let at = c.idles.items[i].since + c.idles.items[i].timeout
+        if now >= at {
+            c.idles.items[i].idle = true
+            ev(mut c, c.idles.items[i].r, EXT_IDLE_NOTIFICATION_V1_E_IDLED, [])
+        } else if at < next { next = at }
+    }
+    if c.cfg.dpms_timeout > 0 && c.off_at == 0 {
+        let from = if c.awake_until > c.last_activity { c.awake_until } else { c.last_activity }
+        let at = from + c.cfg.dpms_timeout.to_u64() * 1000000000
+        if now >= at { screens_off(mut c) } else if at < next { next = at }
+    }
+    next
+}

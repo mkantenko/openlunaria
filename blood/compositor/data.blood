@@ -1,0 +1,220 @@
+/// Clipboard, primary selection and drag and drop. The four protocols differ only in opcodes, so
+/// one source, device and offer serve them all.
+namespace lunaria
+
+priv fn offer_iface(k: DataKind) -> u32 {
+    match k {
+        .Core => I_WL_DATA_OFFER
+        .Primary => I_ZWP_PRIMARY_SELECTION_OFFER_V1
+        .WlrControl => I_ZWLR_DATA_CONTROL_OFFER_V1
+        .ExtControl => I_EXT_DATA_CONTROL_OFFER_V1
+    }
+}
+priv fn is_control(k: DataKind) -> bool { k is .WlrControl | .ExtControl }
+
+/// Create a source or a device. The source and device requests come in the same order everywhere.
+pub fn on_data_manager(mut c: Comp, r: Res, k: DataKind, op: u32, a: Args) needs { Sys, std.Unsafe } {
+    if op == 0 {
+        let s = c.sources.add(DataSource { r: Res {}, kind: k, mimes: [] })
+        let iface = if k is .Core { I_WL_DATA_SOURCE } else if k is .Primary { I_ZWP_PRIMARY_SELECTION_SOURCE_V1 } else if k is .WlrControl { I_ZWLR_DATA_CONTROL_SOURCE_V1 } else { I_EXT_DATA_CONTROL_SOURCE_V1 }
+        c.sources.items[ix(s)].r = new_obj(mut c, r, a.u[0], iface, s)
+    } else if op == 1 {
+        let iface = if k is .Core { I_WL_DATA_DEVICE } else if k is .Primary { I_ZWP_PRIMARY_SELECTION_DEVICE_V1 } else if k is .WlrControl { I_ZWLR_DATA_CONTROL_DEVICE_V1 } else { I_EXT_DATA_CONTROL_DEVICE_V1 }
+        let d = DataDev { r: new_obj(mut c, r, a.u[0], iface, 0), kind: k }
+        c.seat.devices.push(d)
+        let focused = c.surfaces.ok(c.seat.kb) && c.surfaces.items[ix(c.seat.kb)].r.cl == r.cl
+        if is_control(k) || focused { send_selections(mut c, d) }
+    }
+}
+pub fn on_source(mut c: Comp, o: Obj, op: u32, a: Args) {
+    // offer is 0 and wl_data_source.set_actions 2 in every protocol; destroy never gets here with work to do.
+    let i = ix(o.h)
+    if op == 0 && c.sources.items[i].mimes.len() < 256 { c.sources.items[i].mimes.push(a.str(0)) } else if op == 2 { c.sources.items[i].actions = a.u[0] & 7 }
+}
+pub fn on_device(mut c: Comp, r: Res, k: DataKind, op: u32, a: Args) needs { Sys, std.Unsafe } {
+    match k {
+        .Core => if op == WL_DATA_DEVICE_SET_SELECTION { select(mut c, false, c.arg(r, a.u[0], I_WL_DATA_SOURCE)) } else if op == WL_DATA_DEVICE_START_DRAG { start_drag(mut c, r, a) }
+        .Primary => if op == 0 { select(mut c, true, c.arg(r, a.u[0], I_ZWP_PRIMARY_SELECTION_SOURCE_V1)) }
+        .WlrControl => if op != 1 { select(mut c, op == 2, c.arg(r, a.u[0], I_ZWLR_DATA_CONTROL_SOURCE_V1)) }
+        .ExtControl => if op != 1 { select(mut c, op == 2, c.arg(r, a.u[0], I_EXT_DATA_CONTROL_SOURCE_V1)) }
+    }
+}
+priv fn cancel(mut c: Comp, s: u32) {
+    if c.sources.ok(s) { ev(mut c, c.sources.items[ix(s)].r, if c.sources.items[ix(s)].kind is .Core { WL_DATA_SOURCE_E_CANCELLED } else { 1 }, []) }
+}
+priv fn select(mut c: Comp, primary: bool, s: u32) {
+    let old = if primary { c.seat.primary.source } else { c.seat.selection.source }
+    if old == s { return }
+    cancel(mut c, old)
+    if primary { c.seat.primary.source = s } else { c.seat.selection.source = s }
+    announce_selection(mut c, primary)
+}
+priv fn announce_selection(mut c: Comp, primary: bool) {
+    let cl = if c.surfaces.ok(c.seat.kb) { c.surfaces.items[ix(c.seat.kb)].r.cl } else { 0 }
+    for d in c.seat.devices.clone() {
+        let here = is_control(d.kind) || (d.r.cl == cl && (d.kind is .Primary) == primary)
+        if here { send_selection(mut c, d, primary) }
+    }
+}
+priv fn send_selections(mut c: Comp, d: DataDev) {
+    if !(d.kind is .Primary) { send_selection(mut c, d, false) }
+    if !(d.kind is .Core) { send_selection(mut c, d, true) }
+}
+priv fn send_selection(mut c: Comp, d: DataDev, primary: bool) {
+    let op = if d.kind is .Core { WL_DATA_DEVICE_E_SELECTION } else if primary && is_control(d.kind) { 3 } else { 1 }
+    if d.kind is .WlrControl && primary && d.r.ver < 2 { return }
+    let s = if primary { c.seat.primary.source } else { c.seat.selection.source }
+    if !c.sources.ok(s) {
+        ev(mut c, d.r, op, [0])
+        return
+    }
+    let o = make_offer(mut c, d, s, 0)
+    ev(mut c, d.r, op, [o.id])
+}
+/// A new offer of source `s`, with its types already told. `aux` 1 marks a drag.
+priv fn make_offer(mut c: Comp, d: DataDev, s: u32, aux: u32) -> Res {
+    let o = server_obj(mut c, d.r, offer_iface(d.kind), s)
+    set_obj(mut c, o, s, aux)
+    ev(mut c, d.r, 0, [o.id])
+    for m in c.sources.items[ix(s)].mimes.clone() { ev_str(mut c, o, 0, m) }
+    o
+}
+/// The focused client changed: it learns what it could paste.
+pub fn data_focus(mut c: Comp, cl: u32) needs { Sys, std.Unsafe } {
+    for d in c.seat.devices.clone() { if d.r.cl == cl && !is_control(d.kind) { send_selections(mut c, d) } }
+}
+
+pub fn on_offer(mut c: Comp, r: Res, o: Obj, k: DataKind, op: u32, a: Args) needs { Sys, std.Unsafe } {
+    let live = c.sources.ok(o.h)
+    let receive = if k is .Core { WL_DATA_OFFER_RECEIVE } else { 0 }
+    if op == receive {
+        if !live {
+            let _ = C.close(a.i(1))
+            return
+        }
+        let src = c.sources.items[ix(o.h)].r
+        give_fd(mut c, src.cl, a.i(1))
+        ev_str(mut c, src, if c.sources.items[ix(o.h)].kind is .Core { WL_DATA_SOURCE_E_SEND } else { 0 }, a.str(0))
+        return
+    }
+    if !(k is .Core) || !live || o.aux != 1 { return }
+    let i = ix(o.h)
+    let src = c.sources.items[i].r
+    if op == WL_DATA_OFFER_ACCEPT {
+        c.sources.items[i].accepted = a.u[1] != 0xffffffff
+        let m = Msg.new()
+        if c.sources.items[i].accepted { m.s(a.str(1)) } else { m.u(0) }
+        ev_msg(mut c, src, WL_DATA_SOURCE_E_TARGET, m)
+    } else if op == WL_DATA_OFFER_SET_ACTIONS {
+        let both = a.u[0] & c.sources.items[i].actions
+        let pick: u32 = if a.u[1] & both != 0 { a.u[1] } else if both & 1 != 0 { 1 } else if both & 2 != 0 { 2 } else { both & 4 }
+        if pick == c.sources.items[i].action { return }
+        c.sources.items[i].action = pick
+        ev(mut c, r, WL_DATA_OFFER_E_ACTION, [pick])
+        if src.ver >= 3 { ev(mut c, src, WL_DATA_SOURCE_E_ACTION, [pick]) }
+    } else if op == WL_DATA_OFFER_FINISH {
+        if !c.sources.items[i].dropped { return }
+        c.sources.items[i].dropped = false
+        if src.ver >= 3 { ev(mut c, src, WL_DATA_SOURCE_E_DND_FINISHED, []) }
+    }
+}
+/// A drag's offer was thrown away before it was finished.
+pub fn offer_gone(mut c: Comp, o: Obj) {
+    if o.aux != 1 || !c.sources.ok(o.h) || !c.sources.items[ix(o.h)].dropped { return }
+    c.sources.items[ix(o.h)].dropped = false
+    if c.sources.items[ix(o.h)].r.ver >= 3 { cancel(mut c, o.h) }
+}
+pub fn source_gone(mut c: Comp, s: u32) needs { Sys, std.Unsafe } {
+    c.sources.drop(s, DataSource { r: Res {}, kind: .Core, mimes: [] })
+    if c.seat.selection.source == s {
+        c.seat.selection.source = 0
+        announce_selection(mut c, false)
+    }
+    if c.seat.primary.source == s {
+        c.seat.primary.source = 0
+        announce_selection(mut c, true)
+    }
+    if c.seat.grab is .Drag && c.seat.drag == s { stop_drag(mut c) }
+}
+
+// ---- drag and drop ----
+
+priv fn start_drag(mut c: Comp, r: Res, a: Args) needs { Sys, std.Unsafe } {
+    if !(c.seat.grab is .None) { return }
+    if c.seat.buttons.len() == 0 {
+        // Started by a finger, which now acts as the pointer.
+        if c.seat.touch_points.len() == 0 { return }
+        c.seat.touch_pointer = c.seat.touch_points[0].id
+        touch_cancel(mut c)
+        c.seat.buttons = [BTN_LEFT]
+    }
+    c.seat.grab = .Drag
+    c.seat.grab_button = c.seat.buttons[0]
+    c.seat.drag = c.arg(r, a.u[0], I_WL_DATA_SOURCE)
+    c.seat.drag_origin = r.cl
+    c.seat.drag_focus = 0
+    c.seat.drag_icon = c.arg(r, a.u[2], I_WL_SURFACE)
+    if c.seat.drag_icon != 0 { c.surfaces.items[ix(c.seat.drag_icon)].role = .DragIcon }
+    set_ptr_focus(mut c, 0, 0.0, 0.0)
+    drag_motion(mut c, now_ms())
+}
+priv fn core_devices(c: Comp, s: u32) -> Vec<DataDev> {
+    let out: Vec<DataDev> = []
+    if !c.surfaces.ok(s) { return out }
+    for d in c.seat.devices { if d.kind is .Core && d.r.cl == c.surfaces.items[ix(s)].r.cl { out.push(d) } }
+    out
+}
+pub fn drag_motion(mut c: Comp, ms: u32) needs { Sys, std.Unsafe } {
+    if c.seat.drag_icon != 0 { dirty_all(mut c) }
+    let t = target_at(c, c.seat.x, c.seat.y)
+    let s = t.surf
+    // A drag without data stays inside the client that started it.
+    if s != 0 && c.seat.drag == 0 && c.surfaces.items[ix(s)].r.cl != c.seat.drag_origin { s = 0 }
+    if s != c.seat.drag_focus {
+        leave_drag(mut c)
+        c.seat.drag_focus = s
+        let serial = next_serial(mut c)
+        for d in core_devices(c, s) {
+            let offer = Res {}
+            if c.sources.ok(c.seat.drag) {
+                let i = ix(c.seat.drag)
+                c.sources.items[i].accepted = false
+                c.sources.items[i].action = 0
+                offer = make_offer(mut c, d, c.seat.drag, 1)
+                if d.r.ver >= 3 { ev(mut c, offer, WL_DATA_OFFER_E_SOURCE_ACTIONS, [c.sources.items[i].actions]) }
+            }
+            ev(mut c, d.r, WL_DATA_DEVICE_E_ENTER, [serial, c.surfaces.items[ix(s)].r.id, fixed(t.x), fixed(t.y), offer.id])
+        }
+        return
+    }
+    for d in core_devices(c, s) { ev(mut c, d.r, WL_DATA_DEVICE_E_MOTION, [ms, fixed(t.x), fixed(t.y)]) }
+}
+priv fn leave_drag(mut c: Comp) { for d in core_devices(c, c.seat.drag_focus) { ev(mut c, d.r, WL_DATA_DEVICE_E_LEAVE, []) } }
+
+/// The button came up: drop, or cancel when nobody wants it.
+pub fn drag_drop(mut c: Comp) needs { Sys, std.Unsafe } {
+    let s = c.seat.drag
+    let wanted = c.seat.drag_focus != 0 && (s == 0 || (c.sources.ok(s) && c.sources.items[ix(s)].accepted && (c.sources.items[ix(s)].action != 0 || c.sources.items[ix(s)].r.ver < 3)))
+    if wanted {
+        for d in core_devices(c, c.seat.drag_focus) { ev(mut c, d.r, WL_DATA_DEVICE_E_DROP, []) }
+        if c.sources.ok(s) {
+            c.sources.items[ix(s)].dropped = true
+            if c.sources.items[ix(s)].r.ver >= 3 { ev(mut c, c.sources.items[ix(s)].r, WL_DATA_SOURCE_E_DND_DROP_PERFORMED, []) }
+        }
+        c.seat.drag_focus = 0
+    } else {
+        cancel(mut c, s)
+    }
+    stop_drag(mut c)
+}
+priv fn stop_drag(mut c: Comp) needs { Sys, std.Unsafe } {
+    leave_drag(mut c)
+    c.seat.drag = 0
+    c.seat.drag_focus = 0
+    c.seat.drag_icon = 0
+    end_grab(mut c)
+}
+pub fn data_forget(mut c: Comp, s: u32) needs { Sys, std.Unsafe } {
+    if c.seat.drag_focus == s { c.seat.drag_focus = 0 }
+    if c.seat.drag_icon == s { c.seat.drag_icon = 0 }
+}

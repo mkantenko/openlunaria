@@ -1,0 +1,341 @@
+/// The painter: turns a display list into pixels on the CPU, inside the damaged rectangles only.
+namespace kit
+
+@derive(Copy, Eq)
+pub enum Shape { Fill, Stroke, Shadow, Line, Arc, Glyphs, Image }
+
+/// One thing to draw, in pixels. Two equal lists look the same, so comparing them finds the damage.
+@derive(Copy, Eq)
+pub struct Op {
+    shape: Shape
+    at: Area
+    clip: Rect
+    /// Every pixel it can touch.
+    bounds: Rect
+    /// A rounded clip; no corner radius means none.
+    round: Area = Area {}
+    round_r: f64 = 0.0
+    /// Corner radius; for `Arc` the ring's.
+    r: f64 = 0.0
+    /// Stroke or line width; blur reach for `Shadow`.
+    w: f64 = 0.0
+    /// Top and bottom colour, premultiplied.
+    c0: u32 = 0
+    c1: u32 = 0
+    /// Overall opacity, 0 to 255.
+    k: u32 = 255
+    /// The text run or picture.
+    id: u64 = 0
+    /// `Glyphs`: the pen; `Line`: both ends; `Arc`: centre, then start and end angle.
+    p: Ends = Ends {}
+}
+@derive(Copy, Eq)
+pub struct Ends { a: f64 = 0.0, b: f64 = 0.0, c: f64 = 0.0, d: f64 = 0.0 }
+
+/// Pixels being drawn on: premultiplied 0xAARRGGBB, rows without gaps.
+@derive(Copy)
+pub struct Canvas { p: u64, w: i32, h: i32 }
+
+/// Memory for one row of coverage.
+pub struct Scratch { p: u64 = 0, n: i32 = 0 }
+
+/// Scales all four channels of a premultiplied colour by `k` of 255.
+@inline @overflow(wrap)
+pub fn scale(c: u32, k: u32) -> u32 {
+    let rb = (c & 0xff00ff) * k + 0x800080
+    let ag = ((c >> 8) & 0xff00ff) * k + 0x800080
+    (((rb + ((rb >> 8) & 0xff00ff)) >> 8) & 0xff00ff) | ((ag + ((ag >> 8) & 0xff00ff)) & 0xff00ff00)
+}
+@inline @overflow(wrap)
+priv fn over(d: u32, s: u32) -> u32 { s + scale(d, 255 - (s >> 24)) }
+
+// Eight pixels at a time. The addresses need no alignment.
+@inline(always)
+priv fn load8(at: u64) -> simd<u32, 8> needs { std.Unsafe } { std.ffi.Ptr.from_raw<simd<u32, 8>>(at).read() }
+@inline(always)
+priv fn store8(at: u64, v: simd<u32, 8>) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<simd<u32, 8>>(at).write(v) }
+@inline(always) @overflow(wrap)
+priv fn scale8(c: simd<u32, 8>, k: simd<u32, 8>) -> simd<u32, 8> {
+    let m = std.simd.u32x8.splat(0xff00ff)
+    let half = std.simd.u32x8.splat(0x800080)
+    let s8 = std.simd.u32x8.splat(8)
+    let rb = (c & m) * k + half
+    let ag = ((c >> s8) & m) * k + half
+    (((rb + ((rb >> s8) & m)) >> s8) & m) | ((ag + ((ag >> s8) & m)) & std.simd.u32x8.splat(0xff00ff00))
+}
+@inline(always) @overflow(wrap)
+priv fn over8(d: simd<u32, 8>, s: simd<u32, 8>) -> simd<u32, 8> { s + scale8(d, std.simd.u32x8.splat(255) - (s >> std.simd.u32x8.splat(24))) }
+
+/// `n` pixels of one colour.
+@overflow(wrap)
+priv fn span(at: u64, n: i32, c: u32) needs { std.Unsafe } {
+    if n <= 0 || c == 0 { return }
+    let p = at
+    let end = at + n.to_u64() * 4
+    let v = std.simd.u32x8.splat(c)
+    if c >> 24 == 255 {
+        while p + 32 <= end {
+            store8(p, v)
+            p += 32
+        }
+    } else {
+        while p + 32 <= end {
+            store8(p, over8(load8(p), v))
+            p += 32
+        }
+    }
+    while p < end {
+        wr32(p, over(rd32(p), c))
+        p += 4
+    }
+}
+/// `n` pixels of one colour through coverage.
+@overflow(wrap)
+priv fn span_cov(at: u64, cov: u64, n: i32, c: u32) needs { std.Unsafe } {
+    if n <= 0 { return }
+    let m = n.to_u64()
+    let color = std.simd.u32x8.splat(c)
+    let shift = std.simd.u32x8.from_array([0, 8, 16, 24, 0, 8, 16, 24])
+    let byte = std.simd.u32x8.splat(255)
+    let i: u64 = 0
+    while i + 8 <= m {
+        let v = rd64(cov + i)
+        if v != 0 {
+            let p = at + i * 4
+            let lo = (v & 0xffffffff).to_u32()
+            let hi = (v >> 32).to_u32()
+            let k = (std.simd.u32x8.from_array([lo, lo, lo, lo, hi, hi, hi, hi]) >> shift) & byte
+            store8(p, over8(load8(p), if v == 0xffffffffffffffff { color } else { scale8(color, k) }))
+        }
+        i += 8
+    }
+    while i < m {
+        let v = rd8(cov + i).to_u32()
+        if v != 0 { wr32(at + i * 4, over(rd32(at + i * 4), scale(c, v))) }
+        i += 1
+    }
+}
+
+/// Signed distance from a pixel's middle to a rounded rectangle; negative inside.
+@inline
+priv fn distance(a: Area, r: f64, px: f64, py: f64) -> f64 {
+    let qx = (px - a.x - a.w / 2.0).abs() - a.w / 2.0 + r
+    let qy = (py - a.y - a.h / 2.0).abs() - a.h / 2.0 + r
+    if qx > 0.0 && qy > 0.0 { (qx * qx + qy * qy).sqrt() - r } else { qx.max(qy) - r }
+}
+@inline
+priv fn cover(d: f64) -> f64 { (0.5 - d).clamp(0.0, 1.0) }
+@inline
+priv fn byte_of(v: f64) -> u8 { (v * 255.0 + 0.5).to_u8() }
+
+/// Rows that a rounded rectangle doesn't cover from side to side.
+@inline
+priv fn in_corner(a: Area, r: f64, y: i32) -> bool {
+    let py = y.to_f64() + 0.5
+    r > 0.0 && (py < a.y + r || py > a.y + a.h - r)
+}
+
+pub fn Scratch.need(mut s: Scratch, n: i32) needs { Sys } {
+    if s.n >= n { return }
+    if s.p != 0 { C.free(s.p) }
+    s.p = C.malloc(n.to_u64())
+    s.n = n
+}
+
+/// Draws every operation that touches `part`.
+pub fn paint(cv: Canvas, mut s: Scratch, mut f: Fonts, pics: Map<u64, Pic>, ops: Vec<Op>, part: Rect) needs { Sys, std.Unsafe } {
+    s.need(cv.w)
+    let all = part.clip(Rect { w: cv.w, h: cv.h })
+    for y in all.y..all.y + all.h { C.memset(cv.p + ((y * cv.w + all.x) * 4).to_u64(), 0, (all.w * 4).to_u64()) }
+    for o in ops {
+        let z = o.bounds.clip(o.clip).clip(all)
+        if z.empty() || o.k == 0 { continue }
+        match o.shape {
+            .Glyphs => glyphs(cv, s, mut f, o, z)
+            .Image => picture(cv, s, pics, o, z)
+            _ => shape(cv, s, o, z)
+        }
+    }
+}
+
+/// Multiplies a row of coverage by the rounded clip. Only the corners differ from the plain one.
+priv fn clip_row(o: Op, cov: u64, y: i32, z: Rect) needs { std.Unsafe } {
+    let left = iclamp((o.round.x + o.round_r).ceil().to_i32() - z.x, 0, z.w)
+    let right = iclamp((o.round.x + o.round.w - o.round_r).floor().to_i32() - z.x, left, z.w)
+    clip_part(o, cov, y, z.x, 0, left)
+    clip_part(o, cov, y, z.x, right, z.w)
+}
+priv fn clip_part(o: Op, cov: u64, y: i32, x: i32, from: i32, to: i32) needs { std.Unsafe } {
+    for i in from..to {
+        let p = cov + i.to_u64()
+        let v = rd8(p)
+        if v > 0 { wr8(p, byte_of(v.to_f64() / 255.0 * cover(distance(o.round, o.round_r, (x + i).to_f64() + 0.5, y.to_f64() + 0.5)))) }
+    }
+}
+
+/// How much of a pixel a shape covers.
+priv fn cover_at(o: Op, inner: Area, inner_r: f64, px: f64, py: f64) -> u8 {
+    byte_of((match o.shape {
+        .Fill => cover(distance(o.at, o.r, px, py))
+        .Stroke => cover(distance(o.at, o.r, px, py)) - cover(distance(inner, inner_r, px, py))
+        .Shadow => {
+            let t = ((o.w - distance(o.at, o.r, px, py)) / (2.0 * o.w)).clamp(0.0, 1.0)
+            t * t * (3.0 - 2.0 * t)
+        }
+        .Line => cover(to_line(o.p, px, py) - o.w / 2.0)
+        .Arc => cover(to_arc(o, px, py) - o.w / 2.0)
+        _ => 0.0
+    }).max(0.0))
+}
+priv fn shape(cv: Canvas, s: Scratch, o: Op, z: Rect) needs { Sys, std.Unsafe } {
+    let c0 = scale(o.c0, o.k)
+    let c1 = scale(o.c1, o.k)
+    let inner = o.at.grow(0.0 - o.w)
+    let inner_r = (o.r - o.w).max(0.0)
+    let sharp = o.at == o.at.snapped()
+    // The straight middle of a box is the same all along.
+    let boxed = o.shape is .Fill || o.shape is .Stroke || o.shape is .Shadow
+    let edge = o.r + o.w + 2.0
+    let left = if boxed { iclamp((o.at.x + edge).ceil().to_i32() - z.x, 0, z.w) } else { z.w }
+    let right = if boxed { iclamp((o.at.x + o.at.w - edge).floor().to_i32() - z.x, left, z.w) } else { z.w }
+    for y in z.y..z.y + z.h {
+        let row = cv.p + ((y * cv.w + z.x) * 4).to_u64()
+        let py = y.to_f64() + 0.5
+        let c = if c0 == c1 { c0 } else { blend_row(c0, c1, (py - o.at.y) / o.at.h) }
+        let cut = in_corner(o.round, o.round_r, y)
+        if o.shape is .Fill && sharp && !cut && !in_corner(o.at, o.r, y) {
+            span(row, z.w, c)
+            continue
+        }
+        for i in 0..left { wr8(s.p + i.to_u64(), cover_at(o, inner, inner_r, (z.x + i).to_f64() + 0.5, py)) }
+        if right > left {
+            let v = cover_at(o, inner, inner_r, (z.x + left).to_f64() + 0.5, py)
+            C.memset(s.p + left.to_u64(), v.to_i32(), (right - left).to_u64())
+        }
+        for i in right..z.w { wr8(s.p + i.to_u64(), cover_at(o, inner, inner_r, (z.x + i).to_f64() + 0.5, py)) }
+        if cut { clip_row(o, s.p, y, z) }
+        span_cov(row, s.p, z.w, c)
+    }
+}
+priv fn blend_row(a: u32, b: u32, t: f64) -> u32 {
+    let k = (t.clamp(0.0, 1.0) * 255.0).round().to_u32()
+    scale(a, 255 - k) + scale(b, k)
+}
+priv fn to_line(p: Ends, px: f64, py: f64) -> f64 {
+    let dx = p.c - p.a
+    let dy = p.d - p.b
+    let n = dx * dx + dy * dy
+    let t = if n > 0.0 { (((px - p.a) * dx + (py - p.b) * dy) / n).clamp(0.0, 1.0) } else { 0.0 }
+    std.f64.hypot(px - p.a - t * dx, py - p.b - t * dy)
+}
+/// Distance to the ring from angle `p.c` clockwise to `p.d`; 0 is twelve o'clock.
+priv fn to_arc(o: Op, px: f64, py: f64) -> f64 {
+    let dx = px - o.p.a
+    let dy = py - o.p.b
+    let far = (std.f64.hypot(dx, dy) - o.r).abs()
+    if o.p.d - o.p.c >= std.f64.TAU { return far }
+    let a = std.f64.rem_euclid(std.f64.atan2(dx, 0.0 - dy) - o.p.c, std.f64.TAU)
+    if a <= o.p.d - o.p.c { return far }
+    let near = std.f64.MAX
+    for e in [o.p.c, o.p.d] { near = near.min(std.f64.hypot(dx - e.sin() * o.r, dy + e.cos() * o.r)) }
+    near
+}
+
+priv fn glyphs(cv: Canvas, s: Scratch, mut f: Fonts, o: Op, z: Rect) needs { Sys, std.Unsafe } {
+    let color = scale(o.c0, o.k)
+    let count = f.run_len(o.id)
+    for i in 0..count {
+        let g = f.glyph_at(o.id, i)
+        let x = o.p.a + g.x
+        let whole = x.floor()
+        // A quarter of a pixel is as fine as anyone can see.
+        let sub = ((x - whole) * 4.0).to_u32()
+        let key = f.mask(g.face, g.id, sub)
+        let .Some(m) = f.masks.get_view(key) else { continue }
+        if m.w == 0 { continue }
+        let left = whole.to_i32() + m.left
+        let top = (o.p.b + g.y).round().to_i32() - m.top
+        let r = Rect { x: left, y: top, w: m.w, h: m.h }.clip(z)
+        if r.empty() { continue }
+        let src: [u8] = m.px
+        for y in r.y..r.y + r.h {
+            let row = cv.p + ((y * cv.w + r.x) * 4).to_u64()
+            let from = ((y - top) * m.w + r.x - left).to_u64()
+            let cut = in_corner(o.round, o.round_r, y)
+            if m.color {
+                for k in 0..r.w.to_u64() { put(row + k * 4, scale(word(src, (from + k) * 4), o.k)) }
+                continue
+            }
+            let _ = C.memcpy_in(s.p, src[from..from + r.w.to_u64()], r.w.to_u64())
+            if cut { clip_row(o, s.p, y, r) }
+            span_cov(row, s.p, r.w, color)
+        }
+    }
+}
+@inline
+priv fn word(b: [u8], i: u64) -> u32 { b[i].to_u32() | (b[i + 1].to_u32() << 8) | (b[i + 2].to_u32() << 16) | (b[i + 3].to_u32() << 24) }
+@inline
+priv fn put(at: u64, c: u32) needs { std.Unsafe } { if c != 0 { wr32(at, over(rd32(at), c)) } }
+
+/// A picture already scaled to its size on screen.
+priv fn picture(cv: Canvas, s: Scratch, pics: Map<u64, Pic>, o: Op, z: Rect) needs { Sys, std.Unsafe } {
+    let .Some(m) = pics.get_view(o.id) else { return }
+    let left = o.at.x.to_i32()
+    let top = o.at.y.to_i32()
+    let r = z.clip(Rect { x: left, y: top, w: m.w, h: m.h })
+    let px: [u32] = m.px
+    for y in r.y..r.y + r.h {
+        let row = cv.p + ((y * cv.w + r.x) * 4).to_u64()
+        let from = ((y - top) * m.w + r.x - left).to_u64()
+        let cut = in_corner(o.round, o.round_r, y)
+        let own = in_corner(o.at, o.r, y)
+        if !cut && !own {
+            blend_pixels(row, px[from..from + r.w.to_u64()], o.k)
+            continue
+        }
+        for i in 0..r.w.to_u64() { wr8(s.p + i, if own { byte_of(cover(distance(o.at, o.r, (r.x + i.to_i32()).to_f64() + 0.5, y.to_f64() + 0.5))) } else { 255 }) }
+        if cut { clip_row(o, s.p, y, r) }
+        for i in 0..r.w.to_u64() { put(row + i * 4, scale(px[from + i], div255(rd8(s.p + i).to_u32() * o.k))) }
+    }
+}
+@overflow(wrap)
+priv fn blend_pixels(at: u64, src: [u32], k: u32) needs { std.Unsafe } {
+    let n = src.len()
+    let all = std.simd.u32x8.splat(k)
+    let i: u64 = 0
+    while i + 8 <= n {
+        let c = std.simd.u32x8.load_slice(src, i)
+        let p = at + i * 4
+        store8(p, over8(load8(p), if k == 255 { c } else { scale8(c, all) }))
+        i += 8
+    }
+    while i < n {
+        put(at + i * 4, scale(src[i], k))
+        i += 1
+    }
+}
+
+/// What has to be repainted to get from one list to the other.
+pub fn changes(old: Vec<Op>, now: Vec<Op>, mut out: Vec<Rect>) {
+    let head: u64 = 0
+    while head < old.len() && head < now.len() && old[head] == now[head] { head += 1 }
+    let a = old.len()
+    let b = now.len()
+    while a > head && b > head && old[a - 1] == now[b - 1] {
+        a -= 1
+        b -= 1
+    }
+    // Same length in between: most likely the same things, some of them altered.
+    let pairs = a == b
+    for i in head..a { if !pairs || old[i] != now[i] { add_damage(mut out, old[i].bounds.clip(old[i].clip)) } }
+    for i in head..b { if !pairs || old[i] != now[i] { add_damage(mut out, now[i].bounds.clip(now[i].clip)) } }
+}
+
+priv fn square(x: i32) -> Op {
+    Op { shape: .Fill, at: Area { x: x.to_f64(), w: 10.0, h: 10.0 }, clip: Rect { w: 500, h: 100 }, bounds: Rect { x, w: 10, h: 10 }, c0: 0xff000000 }
+}
+test "a changed item damages its old and new place only" {
+    let out: Vec<Rect> = []
+    changes([square(0), square(100), square(200)], [square(0), square(150), square(200)], mut out)
+    assert out == [Rect { x: 100, w: 10, h: 10 }, Rect { x: 150, w: 10, h: 10 }]
+}

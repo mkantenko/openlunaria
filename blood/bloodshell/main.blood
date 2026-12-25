@@ -1,0 +1,11 @@
+/// `bloodshell`: the Lunaria desktop shell. One thread and one connection to the desktop; it sleeps
+/// until something it shows has changed.
+namespace bloodshell
+
+pub fn main() needs { std.sys.Env, std.os.Libc } {
+    let args = std.os.args()
+    let code: u8 = 0
+    // `--pam` is the password check, a process of its own so a module that hangs or crashes can't take the lock with it.
+    provide { std.Unsafe, std.sys.SystemFs, C, Pam } { provide { dbus.C, kit.Sys } { code = if args.len() == 1 && args[0] == "--pam" { pam_main() } else { run() } } }
+    std.os.exit(code)
+}

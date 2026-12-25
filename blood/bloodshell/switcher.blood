@@ -1,0 +1,101 @@
+/// Alt+Tab. The compositor watches the keys and says what to do.
+namespace bloodshell
+
+/// Moves the selection, starting with the window used before this one.
+fn Shell.switch_by(mut s: Shell, mut u: kit.Ui, by: i64) needs { Sys } {
+    if !s.switcher.on {
+        let all = s.windows.by_use()
+        if all.is_empty() { return }
+        if all.len() == 1 {
+            // Nothing to choose; make sure it is in front.
+            s.windows.activate(mut u, all[0])
+            return
+        }
+        s.goal = .None
+        s.preview = Preview {}
+        s.switcher = Switcher { wins: all, on: true }
+        // A quick tap switches without showing anything.
+        u.timer(T_SWITCHER, kit.now_ns() + 120 * MS)
+    }
+    let n = s.switcher.wins.len().to_i64()
+    s.switcher.at = ((s.switcher.at.to_i64() + by + n) % n).to_u64()
+    s.refresh(mut u)
+}
+fn Shell.switch_done(mut s: Shell, mut u: kit.Ui) {
+    if s.switcher.on { s.windows.activate(mut u, s.switcher.wins[s.switcher.at]) }
+    s.switcher = Switcher { wins: [] }
+}
+/// Drops windows that were closed meanwhile.
+fn Shell.check_switcher(mut s: Shell) {
+    if !s.switcher.on { return }
+    let now = s.switcher.wins[s.switcher.at]
+    s.switcher.wins.retain({ w => s.windows.find(w).is_some() })
+    if s.switcher.wins.len() < 2 {
+        s.switcher = Switcher { wins: [] }
+        return
+    }
+    s.switcher.at = s.switcher.wins.find_index({ w => w == now }) ?? std.num.min(s.switcher.at, s.switcher.wins.len() - 1)
+}
+
+/// Size of a preview when `n` of them share the screen.
+fn Shell.tile_size(s: Shell, u: kit.Ui) -> (f64, f64) {
+    let wide: f64 = 1920.0
+    let tall: f64 = 1080.0
+    // Which screen it opens on isn't known yet, so it has to fit all.
+    for x in u.screens { if x.ready {
+        wide = wide.min(x.w.to_f64())
+        tall = tall.min(x.h.to_f64())
+    } }
+    let n = s.switcher.wins.len().to_f64()
+    let k = ((wide * 0.92 - 16.0 - (n - 1.0) * 40.0) / (n * 775.0)).min(tall * 0.6 / 470.0).min(1.0).max(0.1)
+    ((775.0 * k).round(), (470.0 * k).round())
+}
+fn Shell.settle_switcher(mut s: Shell, mut u: kit.Ui) needs { Sys } {
+    if !s.switcher.shown {
+        if !s.has(.Switcher) { return }
+        s.shut(mut u, .Switcher)
+        s.shut(mut u, .Dim)
+        for x in s.windows.shots_taken() { s.windows.forget_shots(mut u, x) }
+        return
+    }
+    if s.has(.Switcher) { return }
+    for x in [x.id for x in u.screens if x.ready] {
+        s.show(mut u, .Dim, kit.Layer { name: "lunaria-dim", level: 3, top: true, bottom: true, left: true, right: true, margin: (0, 0, 0, 0), zone: -1, screen: x, keep: false })
+    }
+    s.show(mut u, .Switcher, kit.Layer { name: "lunaria-switcher", level: 3, margin: (0, 0, 0, 0), zone: -1 })
+    let (w, h) = s.tile_size(u)
+    let k: f64 = 1.0
+    for x in u.screens { k = k.max(x.scale.to_f64()) }
+    for x in s.switcher.wins { s.windows.shoot(mut u, x, (w * k).to_i32(), (h * k).to_i32(), false) }
+}
+fn Shell.draw_switcher(mut s: Shell, mut u: kit.Ui) needs { Sys, std.Unsafe } {
+    let (w, h) = s.tile_size(u)
+    let picked: Option<u64> = .None
+    u.open(.Row, kit.Box { pad: kit.pad(8.0), gap: 40.0 })
+    for i in 0..s.switcher.wins.len() {
+        let win = s.switcher.wins[i]
+        let .Some(n) = s.windows.find(win) else { continue }
+        let k = s.about(s.windows.list[n].app)
+        let name = if s.windows.list[n].app.is_empty() || k.name == s.windows.list[n].app && !s.windows.list[n].title.is_empty() { s.windows.list[n].title.clone() } else { k.name.clone() }
+        let icon = s.icon(u, k.icon, 38.0)
+        u.keyed("window$win")
+        u.open(.Col, kit.Box { w, cross: .Center })
+        u.open(.Stack, kit.Box { w, h, r: kit.R_WINDOW, main: .Center, cross: .Center })
+        if u.touch().clicked { picked = .Some(i) }
+        if i == s.switcher.at { u.draw_rect(kit.Area { x: -5.0, y: -5.0, w: w + 10.0, h: h + 10.0 }, kit.R_WINDOW + 5.0, 0xff017ffe, 0xff017ffe) }
+        // Seen until the picture arrives, and around windows of another shape.
+        u.draw_rect(kit.Area { w, h }, kit.R_WINDOW, 0xff2a2d33, 0xff2a2d33)
+        u.image("mem:${shot_name(win)}", kit.Box { w, h }, .Contain, 0)
+        u.shut()
+        u.open(.Row, kit.Box { h: 48.0, y: -2.0, max_w: w, r: kit.R_BUTTON, bg: kit.GLASS, line: kit.GLASS_LINE, pad: kit.pad2(10.0, 0.0), gap: 7.0, cross: .Center })
+        u.image(icon, kit.Box { w: 38.0, h: 38.0 }, .Contain, 0)
+        u.text(name, kit.Font { size: kit.T_TITLE, weight: kit.STRONG })
+        u.shut()
+        u.shut()
+    }
+    u.shut()
+    if picked is .Some(i) {
+        s.switcher.at = i
+        s.switch_done(mut u)
+    }
+}

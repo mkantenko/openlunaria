@@ -1,0 +1,84 @@
+/// What differs between a real session, a window in another session, and no screen at all.
+namespace lunaria
+
+pub fn cursor_is_soft(c: Comp) -> bool {
+    match c.backend {
+        .Nested => !c.host.pointer || c.seat.cursor is .Surf && c.seat.cursor_force.is_empty()
+        .Headless => true
+        .Drm => c.drm.cursor_soft
+    }
+}
+pub fn cursor_changed(mut c: Comp) needs { Sys, std.Unsafe } {
+    c.cursor_next = 0
+    match c.backend {
+        .Nested => {
+            host_cursor(mut c)
+            dirty_all(mut c)
+        }
+        .Headless => dirty_all(mut c)
+        .Drm => {
+            c.drm.cursor_dirty = true
+            if c.drm.cursor_soft { dirty_all(mut c) }
+        }
+    }
+}
+pub fn cursor_moved(mut c: Comp) needs { Sys, std.Unsafe } {
+    if cursor_is_soft(c) { dirty_all(mut c) } else if c.backend is .Drm { move_drm_cursor(mut c) }
+}
+
+pub fn swap_modifiers(c: Comp, o: u32) -> Vec<u64> {
+    match c.backend {
+        .Nested => host_modifiers(c)
+        .Headless => render_modifiers(c, FMT_XRGB)
+        .Drm => c.outputs.items[ix(o)].plane_mods.clone()
+    }
+}
+/// An image is going away; so does what the display side made of it.
+pub fn drop_image_link(mut c: Comp, s: SwapBuf) { if c.backend is .Drm { drop_drm_fb(mut c, s) } else { drop_host_buffer(mut c, s.host) } }
+
+pub fn present(mut c: Comp, o: u32, k: u64, damage: Vec<Rect>, turn: Turn) needs { Sys, std.Unsafe } {
+    match c.backend {
+        .Nested => present_host(mut c, o, k, damage, turn)
+        .Headless => {
+            let i = ix(o)
+            c.outputs.items[i].chain[k].busy = true
+            let step = period(c, o)
+            c.outputs.items[i].flip_at = (now_ns() / step + 1) * step
+        }
+        .Drm => present_drm(mut c, o, k)
+    }
+}
+pub fn try_direct(mut c: Comp, o: u32, draws: Vec<Draw>, full: Rect) -> bool needs { Sys, std.Unsafe } { c.backend is .Drm && direct_drm(mut c, o, draws, full) }
+
+pub fn power_hardware(mut c: Comp, o: u32, on: bool) needs { Sys, std.Unsafe } { if c.backend is .Drm { power_drm(mut c, o, on) } }
+pub fn gamma_hardware(mut c: Comp, o: u32, mem: u64) -> bool needs { Sys, std.Unsafe } { c.backend is .Drm && gamma_drm(c, o, mem) }
+pub fn switch_vt(mut c: Comp, n: i32) needs { Sys, std.Unsafe } { if c.backend is .Drm { let _ = Seatd.switch_session(c.drm.seat, n) } }
+
+/// Screens without hardware, for tests and remote use.
+pub fn start_headless(mut c: Comp, count: i32, w: i32, h: i32) needs { Sys, std.Unsafe } {
+    for n in 1..count + 1 {
+        let v = blank_output("HEADLESS-$n")
+        v.make = "Lunaria"
+        v.model = "headless"
+        v.mode = Mode { w, h, preferred: true }
+        v.modes = [v.mode]
+        let _ = add_output(mut c, move v)
+    }
+}
+/// Completes frames of headless screens; answers when the next one is due.
+pub fn headless_tick(mut c: Comp, now: u64) -> u64 needs { Sys, std.Unsafe } {
+    let next: u64 = 0xffffffffffffffff
+    if !(c.backend is .Headless) { return next }
+    for o in c.outputs.all() {
+        let i = ix(o)
+        if !c.outputs.items[i].busy { continue }
+        let at = c.outputs.items[i].flip_at
+        if now < at {
+            if at < next { next = at }
+            continue
+        }
+        for k in 0..c.outputs.items[i].chain.len() { c.outputs.items[i].chain[k].busy = false }
+        presented(mut c, o, at, c.outputs.items[i].frame_seq, 0)
+    }
+    next
+}

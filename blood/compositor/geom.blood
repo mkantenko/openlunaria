@@ -1,0 +1,209 @@
+/// Rectangles, regions, handle tables.
+namespace lunaria
+
+@derive(Copy, Eq, Show)
+pub struct Rect { x: i32 = 0, y: i32 = 0, w: i32 = 0, h: i32 = 0 }
+
+@derive(Copy, Eq, Show)
+pub struct RectF { x: f64 = 0.0, y: f64 = 0.0, w: f64 = 0.0, h: f64 = 0.0 }
+
+@derive(Copy, Eq)
+pub struct Rgba { r: f32 = 0.0, g: f32 = 0.0, b: f32 = 0.0, a: f32 = 0.0 }
+
+pub fn imin(a: i32, b: i32) -> i32 { if a < b { a } else { b } }
+pub fn imax(a: i32, b: i32) -> i32 { if a > b { a } else { b } }
+pub fn iclamp(v: i32, lo: i32, hi: i32) -> i32 { imax(lo, imin(v, hi)) }
+/// An integer setting, kept to a sane size.
+pub fn small(v: i64) -> i32 { if v < -1000000 { -1000000 } else if v > 1000000 { 1000000 } else { v.to_i32() } }
+pub fn round_i(v: f64) -> i32 { (v + 0.5).floor().to_i32() }
+
+pub fn Rect.empty(r: Rect) -> bool { r.w <= 0 || r.h <= 0 }
+pub fn Rect.has(r: Rect, x: f64, y: f64) -> bool {
+    x >= r.x.to_f64() && y >= r.y.to_f64() && x < (r.x + r.w).to_f64() && y < (r.y + r.h).to_f64()
+}
+pub fn Rect.meets(a: Rect, b: Rect) -> bool {
+    !a.empty() && !b.empty() && a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
+}
+pub fn Rect.clip(a: Rect, b: Rect) -> Rect {
+    let x = imax(a.x, b.x)
+    let y = imax(a.y, b.y)
+    let r = imin(a.x + a.w, b.x + b.w)
+    let d = imin(a.y + a.h, b.y + b.h)
+    if r <= x || d <= y { return Rect {} }
+    Rect { x, y, w: r - x, h: d - y }
+}
+/// Smallest rectangle around both.
+pub fn Rect.join(a: Rect, b: Rect) -> Rect {
+    if a.empty() { return b }
+    if b.empty() { return a }
+    let x = imin(a.x, b.x)
+    let y = imin(a.y, b.y)
+    Rect { x, y, w: imax(a.x + a.w, b.x + b.w) - x, h: imax(a.y + a.h, b.y + b.h) - y }
+}
+pub fn Rect.covers(a: Rect, b: Rect) -> bool {
+    b.x >= a.x && b.y >= a.y && b.x + b.w <= a.x + a.w && b.y + b.h <= a.y + a.h
+}
+pub fn Rect.grow(r: Rect, n: i32) -> Rect { Rect { x: r.x - n, y: r.y - n, w: r.w + 2 * n, h: r.h + 2 * n } }
+pub fn Rect.shift(r: Rect, dx: i32, dy: i32) -> Rect { Rect { x: r.x + dx, y: r.y + dy, w: r.w, h: r.h } }
+pub fn Rect.float(r: Rect) -> RectF { RectF { x: r.x.to_f64(), y: r.y.to_f64(), w: r.w.to_f64(), h: r.h.to_f64() } }
+
+/// Pixels touched by a fractional rectangle.
+pub fn RectF.outer(r: RectF) -> Rect {
+    let x = r.x.floor().to_i32()
+    let y = r.y.floor().to_i32()
+    Rect { x, y, w: (r.x + r.w).ceil().to_i32() - x, h: (r.y + r.h).ceil().to_i32() - y }
+}
+
+/// Keeps a window inside `area`; one that is larger keeps its top-left corner there.
+pub fn clamp_into(x: i32, y: i32, w: i32, h: i32, area: Rect) -> (i32, i32) {
+    (imax(imin(x, area.x + area.w - w), area.x), imax(imin(y, area.y + area.h - h), area.y))
+}
+
+const CASCADE_STEP: i32 = 32
+
+/// Centres a new window in `usable`, shifted a little for each window already open.
+pub fn place_new_window(usable: Rect, w: i32, h: i32, open: u64) -> (i32, i32) {
+    let off = (open % 8).to_i32() * CASCADE_STEP
+    clamp_into(usable.x + (usable.w - w) / 2 + off, usable.y + (usable.h - h) / 2 + off, w, h, usable)
+}
+
+// ---- damage: a short list of rectangles that never overlap ----
+
+const MAX_DAMAGE: u64 = 12
+
+/// Adds `r`, merging whatever it touches, so no pixel is ever blended twice.
+pub fn add_damage(mut list: Vec<Rect>, r: Rect) {
+    if r.empty() { return }
+    let cur = r
+    let i: u64 = 0
+    while i < list.len() {
+        if list[i].covers(cur) { return }
+        if list[i].meets(cur) {
+            cur = cur.join(list[i])
+            let _ = try list.swap_remove(i)
+            i = 0
+            continue
+        }
+        i += 1
+    }
+    if list.len() < MAX_DAMAGE {
+        list.push(cur)
+        return
+    }
+    // Full: grow the entry that grows least.
+    let best: u64 = 0
+    let cost: i64 = std.i64.MAX
+    for k in 0..list.len() {
+        let j = list[k].join(cur)
+        let extra = j.w.to_i64() * j.h.to_i64() - list[k].w.to_i64() * list[k].h.to_i64()
+        if extra < cost {
+            cost = extra
+            best = k
+        }
+    }
+    let merged = list[best].join(cur)
+    let _ = try list.swap_remove(best)
+    add_damage(mut list, merged)
+}
+
+pub fn damage_meets(list: Vec<Rect>, r: Rect) -> bool {
+    for d in list { if d.meets(r) { return true } }
+    false
+}
+
+// ---- wl_region ----
+
+@derive(Copy)
+pub struct RegionOp { add: bool, r: Rect }
+
+pub fn region_has(ops: Vec<RegionOp>, x: f64, y: f64) -> bool {
+    let inside = false
+    for op in ops { if op.r.has(x, y) { inside = op.add } }
+    inside
+}
+
+/// True when a single added rectangle, with nothing subtracted, covers `r`.
+pub fn region_covers(ops: Vec<RegionOp>, r: Rect) -> bool {
+    let found = false
+    for op in ops {
+        if !op.add && op.r.meets(r) { return false }
+        if op.add && op.r.covers(r) { found = true }
+    }
+    found
+}
+
+// ---- handle tables ----
+
+/// Items addressed by a handle that goes stale once the item is dropped. Handle 0 is never valid.
+pub struct Slab<T> { items: Vec<T>, gens: Vec<u32>, live: Vec<bool>, free: Vec<u32> }
+
+pub fn Slab.new<T>() -> Slab<T> { Slab { items: [], gens: [], live: [], free: [] } }
+
+pub fn Slab.add<T: std.Storable>(mut s: Slab<T>, move v: T) -> u32 {
+    if (try s.free.pop()).ok() is .Some(i) {
+        let at = i.to_u64()
+        let _ = std.mem.replace(mut s.items[at], move v)
+        s.gens[at] = if s.gens[at] >= 0xfff { 1 } else { s.gens[at] + 1 }
+        s.live[at] = true
+        return (s.gens[at] << 20) | i
+    }
+    s.items.push(move v)
+    s.gens.push(1)
+    s.live.push(true)
+    (1u32 << 20) | (s.items.len() - 1).to_u32()
+}
+pub fn Slab.ok<T>(s: Slab<T>, h: u32) -> bool {
+    let i = ix(h)
+    h != 0 && i < s.gens.len() && s.live[i] && s.gens[i] == h >> 20
+}
+/// Drops the item, leaving `blank` in its place.
+pub fn Slab.drop<T: std.Storable>(mut s: Slab<T>, h: u32, move blank: T) {
+    if !s.ok(h) { return }
+    let i = ix(h)
+    let _ = std.mem.replace(mut s.items[i], move blank)
+    s.live[i] = false
+    s.free.push(h & 0xfffff)
+}
+/// Handles of everything alive.
+pub fn Slab.all<T>(s: Slab<T>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..s.gens.len() { if s.live[i] { out.push((s.gens[i] << 20) | i.to_u32()) } }
+    out
+}
+/// Position of a handle in `items`.
+@inline
+pub fn ix(h: u32) -> u64 { (h & 0xfffff).to_u64() }
+
+pub fn drop_value(mut v: Vec<u32>, x: u32) { v.retain({ e => e != x }) }
+
+test "a new window stays inside the usable area" {
+    // 1920x1080 minus a 64 px panel at the bottom.
+    let usable = Rect { x: 0, y: 0, w: 1920, h: 1016 }
+    for n in 0..20 {
+        let sizes: [i32; 4] = [50, 800, 1016, 2400]
+        for size in sizes {
+            let (x, y) = place_new_window(usable, size, size, n)
+            assert x >= 0 && y >= 0
+            assert size > 1016 || (x + size <= 1920 && y + size <= 1016)
+        }
+    }
+}
+
+test "damage rectangles never overlap" {
+    let list: Vec<Rect> = []
+    for i in 0..40 {
+        let k = i.to_i32()
+        add_damage(mut list, Rect { x: (k * 37) % 300, y: (k * 91) % 200, w: 20 + k, h: 15 })
+    }
+    for a in 0..list.len() {
+        for b in 0..list.len() { assert a == b || !list[a].meets(list[b]) }
+    }
+}
+
+test "a dropped handle goes stale when its slot is reused" {
+    let s: Slab<u32> = Slab.new()
+    let a = s.add(1)
+    s.drop(a, 0)
+    let b = s.add(2)
+    assert !s.ok(a) && s.ok(b) && ix(a) == ix(b)
+}

@@ -1,0 +1,224 @@
+/// A small D-Bus client for logind: hold back sleep until the screen is locked, lock when asked,
+/// and set the brightness.
+namespace lunaria
+
+pub struct Bus {
+    fd: i32 = -1
+    inbuf: std.bytes.Bytes
+    fds: Vec<i32>
+    serial: u32 = 0
+    /// Calls whose answers matter.
+    inhibit: u32 = 0
+    session: u32 = 0
+    session_path: str = ""
+    /// Holding this open delays sleep.
+    hold: i32 = -1
+    /// Sleep goes ahead at this time even without a lock screen.
+    until: u64 = 0
+}
+pub fn Bus.new() -> Bus { Bus { inbuf: std.bytes.Bytes.new(), fds: [] } }
+
+// ---- marshalling ----
+
+priv fn pad(mut b: std.bytes.Bytes, n: u64) { while b.len() % n != 0 { b.push_byte(0) } }
+priv fn put_s(mut b: std.bytes.Bytes, s: str) {
+    pad(mut b, 4)
+    b.push_u32_le(s.len().to_u32())
+    b.push_str(s)
+    b.push_byte(0)
+}
+priv fn put_field(mut b: std.bytes.Bytes, code: u8, sig: str, v: str) {
+    pad(mut b, 8)
+    b.push_byte(code)
+    b.push_byte(1)
+    b.push_str(sig)
+    b.push_byte(0)
+    if sig == "g" {
+        b.push_byte(v.len().to_u8())
+        b.push_str(v)
+        b.push_byte(0)
+    } else { put_s(mut b, v) }
+}
+/// Sends a method call; answers its serial.
+priv fn call(mut c: Comp, dest: str, path: str, iface: str, member: str, sig: str, body: [u8]) -> u32 needs { Sys, std.Unsafe } {
+    if c.bus.fd < 0 { return 0 }
+    c.bus.serial += 1
+    let f = std.bytes.Bytes.new()
+    put_field(mut f, 1, "o", path)
+    put_field(mut f, 2, "s", iface)
+    put_field(mut f, 3, "s", member)
+    put_field(mut f, 6, "s", dest)
+    if !sig.is_empty() { put_field(mut f, 8, "g", sig) }
+    let b = std.bytes.Bytes.new()
+    b.push_bytes([108, 1, 0, 1])
+    b.push_u32_le(body.len().to_u32())
+    b.push_u32_le(c.bus.serial)
+    b.push_u32_le(f.len().to_u32())
+    b.push_bytes(f)
+    pad(mut b, 8)
+    b.push_bytes(body)
+    let _ = send_with_fds(c.bus.fd, b, [])
+    c.bus.serial
+}
+
+@derive(Copy)
+struct Reader { at: u64 = 0 }
+priv fn get_u(mut r: Reader, b: [u8]) -> u32 {
+    r.at = (r.at + 3) & ~3u64
+    if r.at + 4 > b.len() { return 0 }
+    let v = b[r.at].to_u32() | (b[r.at + 1].to_u32() << 8) | (b[r.at + 2].to_u32() << 16) | (b[r.at + 3].to_u32() << 24)
+    r.at += 4
+    v
+}
+priv fn get_s(mut r: Reader, b: [u8]) -> str {
+    let n = get_u(mut r, b).to_u64()
+    if r.at + n + 1 > b.len() { return "" }
+    let s = std.text.from_utf8_lossy(b[r.at..r.at + n])
+    r.at += n + 1
+    s
+}
+
+// ---- connection ----
+
+/// Connects and authenticates; without a system bus the desktop works all the same.
+pub fn open_bus(mut c: Comp) needs { Sys, std.Unsafe } {
+    let fd = C.socket(1, 0x80001, 0)
+    let addr = unix_addr("/run/dbus/system_bus_socket")
+    if C.connect(fd, addr, addr.len().to_u32()) < 0 {
+        let _ = C.close(fd)
+        return
+    }
+    let hello = std.bytes.Bytes.new()
+    hello.push_byte(0)
+    hello.push_str("AUTH EXTERNAL ")
+    let uid = "${C.getuid()}"
+    for i in 0..uid.len() { hello.push_hex(uid.byte(i).to_u64(), 2, .Lower) }
+    hello.push_str("\r\nNEGOTIATE_UNIX_FD\r\n")
+    let _ = C.write(fd, hello)
+    let seen = ""
+    let chunk: Vec<u8> = Vec.filled(512, 0)
+    while !seen.contains("AGREE_UNIX_FD") {
+        let n = C.read(fd, mut chunk.items.slice_mut(0, 512))
+        if n <= 0 || seen.contains("REJECTED") || seen.contains("ERROR") {
+            let _ = C.close(fd)
+            return
+        }
+        seen = "$seen${std.text.from_utf8_lossy(chunk.view_of()[0..n.to_u64()])}"
+    }
+    let _ = C.write(fd, "BEGIN\r\n")
+    c.bus.fd = fd
+    epoll_set(c.ep, 1, fd, EPOLLIN, tag_of(TAG_BUS, 0))
+    let _ = call(mut c, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello", "", [])
+    for rule in ["type='signal',interface='org.freedesktop.login1.Manager',member='PrepareForSleep'", "type='signal',interface='org.freedesktop.login1.Session',member='Lock'"] {
+        let b = std.bytes.Bytes.new()
+        put_s(mut b, rule)
+        let _ = call(mut c, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "AddMatch", "s", b)
+    }
+    let b = std.bytes.Bytes.new()
+    put_s(mut b, "auto")
+    c.bus.session = manager(mut c, "GetSession", "s", b)
+    hold_sleep(mut c)
+}
+priv fn manager(mut c: Comp, member: str, sig: str, body: [u8]) -> u32 needs { Sys, std.Unsafe } {
+    call(mut c, "org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager", member, sig, body)
+}
+priv fn hold_sleep(mut c: Comp) needs { Sys, std.Unsafe } {
+    if !(c.backend is .Drm) || c.bus.hold >= 0 { return }
+    let b = std.bytes.Bytes.new()
+    for s in ["sleep", "Lunaria", "Lock the screen first", "delay"] { put_s(mut b, s) }
+    c.bus.inhibit = manager(mut c, "Inhibit", "ssss", b)
+}
+pub fn bus_brightness(mut c: Comp, device: str, value: u32) needs { Sys, std.Unsafe } {
+    let b = std.bytes.Bytes.new()
+    put_s(mut b, "backlight")
+    put_s(mut b, device)
+    pad(mut b, 4)
+    b.push_u32_le(value)
+    let _ = call(mut c, "org.freedesktop.login1", "/org/freedesktop/login1/session/auto", "org.freedesktop.login1.Session", "SetBrightness", "ssu", b)
+}
+
+pub fn read_bus(mut c: Comp) needs { Sys, std.Unsafe } {
+    let buf = std.mem.replace(mut c.bus.inbuf, std.bytes.Bytes.new())
+    let fds = std.mem.replace(mut c.bus.fds, [])
+    let got = recv_with_fds(c.bus.fd, mut buf, mut fds)
+    if got == 0 {
+        epoll_set(c.ep, 2, c.bus.fd, 0, 0)
+        let _ = C.close(c.bus.fd)
+        c.bus.fd = -1
+        return
+    }
+    let at: u64 = 0
+    while buf.len() - at >= 16 {
+        let b = buf.view_of()[at..buf.len()]
+        let r = Reader { at: 4 }
+        let body = get_u(mut r, b).to_u64()
+        r.at = 12
+        let fields = get_u(mut r, b).to_u64()
+        let head = (16 + fields + 7) & ~7u64
+        if b.len() < head + body { break }
+        message(mut c, b[0..head + body], head, fields, mut fds)
+        at += head + body
+    }
+    if at < buf.len() { c.bus.inbuf.push_bytes(buf.view_of()[at..buf.len()]) }
+    c.bus.fds = move fds
+}
+priv fn message(mut c: Comp, b: [u8], head: u64, fields: u64, mut fds: Vec<i32>) needs { Sys, std.Unsafe } {
+    let member = ""
+    let path = ""
+    let answers: u32 = 0
+    let carried: u32 = 0
+    let r = Reader { at: 16 }
+    while r.at < 16 + fields {
+        r.at = (r.at + 7) & ~7u64
+        if r.at + 4 > b.len() { break }
+        let code = b[r.at]
+        let kind = b[r.at + 2]
+        r.at += 4
+        if kind == 'g' { r.at += b[r.at].to_u64() + 2 } else if kind == 'u' {
+            let v = get_u(mut r, b)
+            if code == 5 { answers = v } else if code == 9 { carried = v }
+        } else {
+            let v = get_s(mut r, b)
+            if code == 3 { member = v } else if code == 1 { path = v }
+        }
+    }
+    let at = Reader { at: head }
+    let mine: i32 = -1
+    for _ in 0..carried {
+        if fds.len() == 0 { break }
+        if mine >= 0 { let _ = C.close(mine) }
+        mine = fds[0]
+        let _ = try fds.remove(0)
+    }
+    if b[1] == 2 && answers == c.bus.inhibit && mine >= 0 {
+        c.bus.hold = mine
+        return
+    }
+    if mine >= 0 { let _ = C.close(mine) }
+    if b[1] == 2 && answers == c.bus.session { c.bus.session_path = get_s(mut at, b) }
+    if b[1] != 4 { return }
+    if member == "PrepareForSleep" {
+        if get_u(mut at, b) != 0 {
+            c.bus.until = now_ns() + 2000000000
+            run_action(mut c, "shell:lock")
+        } else {
+            let_sleep(mut c)
+            hold_sleep(mut c)
+            woke(mut c)
+        }
+    } else if member == "Lock" && path == c.bus.session_path && c.backend is .Drm { run_action(mut c, "shell:lock") }
+}
+priv fn let_sleep(mut c: Comp) needs { Sys } {
+    c.bus.until = 0
+    if c.bus.hold >= 0 { let _ = C.close(c.bus.hold) }
+    c.bus.hold = -1
+}
+/// Lets the machine sleep once the lock screen is up, or when it takes too long.
+pub fn bus_tick(mut c: Comp, now: u64) -> u64 needs { Sys, std.Unsafe } {
+    if c.bus.until == 0 { return 0xffffffffffffffff }
+    if now >= c.bus.until || c.locked && !c.lock_pending {
+        let_sleep(mut c)
+        return 0xffffffffffffffff
+    }
+    c.bus.until
+}

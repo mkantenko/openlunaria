@@ -1,0 +1,244 @@
+/// Generated from config/compositor.toml by `make blood-defaults`; edit that file instead.
+namespace lunaria
+
+pub const DEFAULT_CONFIG: str = r##"# LunariaOS compositor configuration.
+# Installed to ~/.config/lunaria/compositor.toml on first run if missing.
+
+[input.keyboard]
+layout = "us,ua"
+options = "compose:rctrl"
+repeat_rate = 25 # keys per second; 0 turns repeating off
+repeat_delay = 400 # milliseconds
+
+[input.pointer]
+speed = 0.0 # -1 to 1
+
+[input.touchpad]
+natural_scroll = true
+tap = true
+click_method = "clickfinger" # clickfinger | button_areas
+
+# Touchpad: three fingers up maximizes, down restores or minimizes, left and right snap to a
+# half. Four fingers up opens the launcher, down the control centre.
+[gestures]
+enabled = true
+
+# Dragging a window to a screen edge or corner fills that half or quarter; the top maximizes.
+[snapping]
+enabled = true
+
+# One block per screen; anything left out is chosen automatically. Names: `wlr-randr`.
+# [[output]]
+# name = "eDP-1"
+# scale = 1.25
+# mode = "1920x1080@60"
+# position = [0, 0]
+# transform = "normal" # normal | 90 | 180 | 270 | flipped | flipped-90 ...
+# enabled = true
+
+[animations]
+enabled = true
+speed = 1.0
+
+[blur]
+enabled = true
+passes = 3
+
+[border]
+enabled = false
+width = 2
+
+# Window frame look, exact Figma values (Files window, node 248:305; docs/design-tokens.md).
+# Colours are #RRGGBB or #AARRGGBB. Durations are in milliseconds (animations.enabled = false skips them).
+[decoration]
+radius = 29 # Theme.radius.window
+shadow_radius = 68 # Theme.shadow.radius
+shadow_spread = 2
+shadow_offset_y = 0
+shadow_color = "#21000000" # #000000 @ 13%
+outer_shadow_radius = 45 # group shadow
+outer_shadow_spread = 1
+outer_shadow_color = "#21000000"
+titlebar_color = "#CCF6FBFF" # #F6FBFF @ 80%, the app window body
+titlebar_text_color = "#1C1C1C"
+open_ms = 180
+close_ms = 140
+minimize_ms = 220
+maximize_ms = 200
+layer_fade_ms = 150
+
+[idle]
+dpms_timeout = 600 # seconds of inactivity before the screen is switched off; 0 disables
+
+[[layer_rule]]
+namespace = "lunaria-taskbar"
+radius = 23 # Figma 248:283
+blur = true
+shadow = true
+shadow_radius = 9
+shadow_spread = 2
+shadow_offset_y = 3
+shadow_color = "#40000000" # #000000 @ 25%
+
+# Shell popups: radius matches each card's own corner radius, so the clip and shadow hug the card.
+# lunaria-notifications (a stack of separate cards) has no rule.
+[[layer_rule]]
+namespace = "lunaria-controlcenter"
+radius = 24
+blur = true
+shadow = true
+
+[[layer_rule]]
+namespace = "lunaria-launcher"
+radius = 22 # 19 collapsed, 22 open
+blur = true
+shadow = true
+
+[[layer_rule]]
+namespace = "lunaria-osd"
+radius = 26
+blur = true
+shadow = true
+
+[[layer_rule]]
+namespace = "lunaria-power"
+radius = 32 # 27 while it asks to confirm, 32 otherwise
+blur = true
+shadow = true
+
+[[layer_rule]]
+namespace = "lunaria-preview"
+radius = 20
+blur = true
+shadow = true
+
+[[layer_rule]]
+namespace = "lunaria-miniplayer"
+radius = 33
+blur = true
+shadow = true
+
+[[layer_rule]]
+namespace = "lunaria-notification-center"
+radius = 32
+blur = true
+shadow = true
+
+[[layer_rule]]
+namespace = "lunaria-switcher"
+radius = 16
+blur = true
+shadow = true
+
+[[window_rule]]
+app_id = "lunaria-terminal"
+blur = true
+
+# Bind values: "shell:<action>", "spawn:<shell command>" or a builtin.
+[[bind]]
+keys = "Super"
+action = "shell:launcher.toggle"
+
+[[bind]]
+keys = "Alt+Tab"
+action = "shell:switcher.next"
+
+[[bind]]
+keys = "Alt+Shift+Tab"
+action = "shell:switcher.prev"
+
+[[bind]]
+keys = "Super+L"
+action = "shell:lock"
+
+[[bind]]
+keys = "Super+Up"
+action = "maximize"
+
+[[bind]]
+keys = "Super+Down"
+action = "minimize"
+
+[[bind]]
+keys = "Super+Left"
+action = "snap_left"
+
+[[bind]]
+keys = "Super+Right"
+action = "snap_right"
+
+[[bind]]
+keys = "Super+Shift+Right"
+action = "move_to_next_output"
+
+[[bind]]
+keys = "Alt+F4"
+action = "close"
+
+[[bind]]
+keys = "Super+N"
+action = "shell:notifications.toggle"
+
+[[bind]]
+keys = "Super+A"
+action = "shell:controlcenter.toggle"
+
+[[bind]]
+keys = "Ctrl+Alt+Delete"
+action = "shell:power.show"
+
+[[bind]]
+keys = "Super+Return"
+action = "spawn:konsole"
+
+[[bind]]
+keys = "Super+Shift+E"
+action = "quit"
+
+[[bind]]
+keys = "Super+space"
+action = "layout_next"
+
+[[bind]]
+keys = "Super+Alt+L"
+action = "layout_last"
+
+[[bind]]
+keys = "XF86AudioRaiseVolume"
+action = "volume_up"
+
+[[bind]]
+keys = "XF86AudioLowerVolume"
+action = "volume_down"
+
+[[bind]]
+keys = "XF86AudioMute"
+action = "volume_mute"
+
+[[bind]]
+keys = "XF86MonBrightnessUp"
+action = "brightness_up"
+
+[[bind]]
+keys = "XF86MonBrightnessDown"
+action = "brightness_down"
+
+[[bind]]
+keys = "XF86AudioPlay"
+action = "media_play_pause"
+
+[[bind]]
+keys = "XF86AudioNext"
+action = "media_next"
+
+[[bind]]
+keys = "XF86AudioPrev"
+action = "media_prev"
+
+# Autostart (only in the real session, never with --nested or --headless).
+[[spawn]]
+command = "/usr/libexec/kf6/polkit-kde-authentication-agent-1"
+
+[[spawn]]
+command = "/usr/libexec/xdg-desktop-portal-gtk"
+"##

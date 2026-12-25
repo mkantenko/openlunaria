@@ -1,0 +1,697 @@
+/// `Ui`: one connection to the desktop, its surfaces, and the event loop.
+///
+/// The program owns its state and the loop:
+///
+/// ```
+/// let u = kit.Ui.new("lunaria-example")
+/// let win = u.window(kit.Window { title: "Example" })
+/// while true { match move u.next() {
+///     .Draw { win } => draw(mut state, mut u)
+///     .Close { win } => break
+///     .Quit => break
+///     _ => {}
+/// } }
+/// ```
+namespace kit
+
+pub enum Event {
+    /// Build this surface now. After input it comes again until the picture has settled.
+    Draw { win: u32 }
+    /// The user or the desktop wants it closed; layer surfaces are gone already.
+    Close { win: u32 }
+    /// A watched descriptor: 1 readable, 2 writable, 4 closed or broken.
+    Fd { tag: u32, ready: u32 }
+    Timer { tag: u32 }
+    /// An event of an object made with `bind` or `new_id`. Read it with `Reader`.
+    Wire { obj: u32, op: u32, args: Vec<u8> }
+    /// Screens were added, removed or changed.
+    Outputs
+    Locked
+    /// The lock was refused or taken away.
+    LockEnded
+    /// The desktop is gone.
+    Quit
+}
+
+@derive(Copy, Eq)
+pub enum Role { Dead, Registry, Sync, Shm, Wm, Seat, Pointer, Keyboard, Touch, Output, XdgOutput, Surface, Xdg, Toplevel, Layer, Fraction, Frame, Buffer, Device, Offer, Source, Lock, LockSurface, Mine }
+
+pub struct Global { name: u32, iface: str, version: u32 }
+@derive(Copy)
+pub struct Obj { role: Role, of: u32 }
+@derive(Copy)
+pub struct Watch { fd: i32, tag: u32, want: u32 }
+@derive(Copy)
+pub struct Alarm { tag: u32, at: u64 }
+
+pub struct Screen {
+    name: str = ""
+    /// Size in window units, after scale and rotation.
+    w: i32 = 0
+    h: i32 = 0
+    x: i32 = 0
+    y: i32 = 0
+    scale: i32 = 1
+    transform: u32 = 0
+    /// The `wl_output`.
+    id: u32 = 0
+    global: u32 = 0
+    ready: bool = false
+    mode: (i32, i32)
+}
+
+@derive(Copy, Eq)
+pub enum Kind { Window, Layer, Lock }
+
+pub struct Buf { id: u32, p: u64, n: u64, w: i32, h: i32, busy: bool, gone: bool = false, stale: Vec<Rect> }
+
+/// Something under the pointer that wants to know.
+@derive(Copy)
+pub struct Hit { id: u64, at: Area, focus: bool, scroll: bool, grab: bool }
+
+/// What a widget remembers between passes.
+@derive(Copy)
+pub struct Mem {
+    seen: u64 = 0
+    at: Area = Area {}
+    /// Scrolling: offset, where it is heading, and the height that doesn't fit.
+    off: f64 = 0.0
+    goal: f64 = 0.0
+    over: f64 = 0.0
+    /// Easing.
+    from: f64 = 0.0
+    to: f64 = 0.0
+    start: u64 = 0
+    /// Text: the cursor and the other end of the selection.
+    cur: u64 = 0
+    sel: u64 = 0
+    open: bool = false
+}
+
+pub struct Surf {
+    id: u32
+    kind: Kind
+    wl: u32
+    shell: u32
+    top: u32 = 0
+    view: u32 = 0
+    fraction: u32 = 0
+    screen: u32 = 0
+    scale: f64 = 1.0
+    w: f64 = 0.0
+    h: f64 = 0.0
+    /// Follow the size of the content.
+    hug_w: bool = false
+    hug_h: bool = false
+    asked: (i32, i32)
+    /// The size a window goes back to.
+    normal: (i32, i32)
+    next: (i32, i32)
+    ready: bool = false
+    maximized: bool = false
+    /// The user can't resize it.
+    fixed: bool = false
+    active: bool = false
+    dirty: bool = true
+    commit: bool = false
+    moving: bool = false
+    frame: u32 = 0
+    keep: bool = true
+    opaque: bool = false
+    drawn: (i32, i32)
+    /// Size on the desktop at the last commit.
+    placed: (i32, i32)
+    bufs: Vec<Buf>
+    ops: Vec<Op>
+    hits: Vec<Hit>
+    mem: Map<u64, Mem>
+    queue: Vec<In>
+    focus: u64 = 0
+    pass: u64 = 0
+}
+
+@derive(Copy, Eq)
+pub enum Act { None, Move, Down, Up, Scroll, Key, Text, Leave, Active }
+
+/// One input event, handled by one pass.
+pub struct In {
+    act: Act = .None
+    x: f64 = 0.0
+    y: f64 = 0.0
+    /// The Linux button code, or the keysym.
+    code: u32 = 0
+    dx: f64 = 0.0
+    dy: f64 = 0.0
+    /// A wheel step rather than a finger.
+    notch: bool = false
+    text: str = ""
+    ctrl: bool = false
+    shift: bool = false
+    alt: bool = false
+    again: bool = false
+    /// Presses in quick succession: 1, 2 or 3.
+    count: u32 = 0
+}
+
+pub struct Seat {
+    pointer: u32 = 0
+    keyboard: u32 = 0
+    touch: u32 = 0
+    shape: u32 = 0
+    device: u32 = 0
+    /// Last input, and when the pointer came in.
+    serial: u32 = 0
+    entered: u32 = 0
+    over: u32 = 0
+    keys: u32 = 0
+    cursor: u32 = 0
+    x: f64 = 0.0
+    y: f64 = 0.0
+    // one pointer frame
+    ax: f64 = 0.0
+    ay: f64 = 0.0
+    steps: i32 = 0
+    steps_x: i32 = 0
+    // clicks in a row
+    last_ms: u32 = 0
+    last_at: (f64, f64)
+    clicks: u32 = 0
+    // keyboard
+    xkb: u64 = 0
+    map: u64 = 0
+    state: u64 = 0
+    compose: u64 = 0
+    rate: u32 = 25
+    delay: u32 = 400
+    held: u32 = 0
+    repeat_at: u64 = 0
+    // one finger
+    finger: i32 = -1
+    finger_win: u32 = 0
+    finger_from: (f64, f64)
+    finger_slid: bool = false
+    // clipboard
+    offer: u32 = 0
+    offer_text: str = ""
+    source: u32 = 0
+    copied: str = ""
+    paste: i32 = -1
+    paste_win: u32 = 0
+    pasted: Vec<u8>
+}
+
+pub struct Ui {
+    app: str
+    fd: i32 = -1
+    inbuf: std.bytes.Bytes
+    in_fds: Vec<i32>
+    out: std.bytes.Bytes
+    out_fds: Vec<i32>
+    next: u32 = 2
+    spare: Vec<u32>
+    objs: Map<u32, Obj>
+    globals: Vec<Global>
+    synced: bool = false
+    compositor: u32 = 0
+    shm: u32 = 0
+    wm: u32 = 0
+    layers: u32 = 0
+    view: u32 = 0
+    fractions: u32 = 0
+    shapes: u32 = 0
+    device: u32 = 0
+    xdg_out: u32 = 0
+    locks: u32 = 0
+    lock: u32 = 0
+    wl_seat: u32 = 0
+    seat: Seat
+    screens: Vec<Screen>
+    surfs: Vec<Surf>
+    last_win: u32 = 0
+    events: Vec<Event>
+    alarms: Vec<Alarm>
+    watches: Vec<Watch>
+    fonts: Fonts
+    pics: Map<u64, Pic>
+    raws: Map<str, Raw>
+    versions: u64 = 0
+    scratch: Scratch
+    // the pass being built
+    cur: u32 = 0
+    si: u64 = 0
+    now: u64 = 0
+    input: In
+    last_input: bool = false
+    again: bool = false
+    moving: bool = false
+    rounds: u32 = 0
+    nodes: Vec<Node>
+    marks: Vec<Mark>
+    texts: Vec<Words>
+    stack: Vec<u32>
+    key: u64 = 0
+    hot: u64 = 0
+    active: u64 = 0
+    clicked: u64 = 0
+    wheel: u64 = 0
+    ring: bool = false
+    cursor: u32 = 0
+    /// Dark glass instead of a light window: set it at the start of a pass.
+    dark: bool = false
+    /// Colour of text that doesn't name one.
+    ink: u32 = 0xff1c1c1c
+    menu: Menu
+}
+
+/// Connects to the desktop; `app` is the application id. `Quit` is the first event if that fails.
+pub fn Ui.new(app: str) -> Ui needs { Sys, std.Unsafe } {
+    let u = Ui {
+        app: app.clone(), inbuf: std.bytes.Bytes.new(), in_fds: [], out: std.bytes.Bytes.new(), out_fds: [], spare: [], objs: Map.new(), globals: []
+        seat: Seat { last_at: (0.0, 0.0), finger_from: (0.0, 0.0), pasted: [] }, screens: [], surfs: [], events: [], alarms: [], watches: [], fonts: Fonts.new(find_assets()), pics: Map.new(), raws: Map.new(), scratch: Scratch {}
+        input: In {}, nodes: [], marks: [], texts: [], stack: [], menu: Menu { items: [] }
+    }
+    let name = env(c"WAYLAND_DISPLAY")
+    if name.is_empty() { name = "wayland-0" }
+    let path = if name.starts_with("/") { name } else { "${env(c"XDG_RUNTIME_DIR")}/$name" }
+    let addr = std.bytes.Bytes.new()
+    addr.push_u16_le(1)
+    addr.push_str(path)
+    addr.push_byte(0)
+    u.fd = C.socket(1, 0x80001, 0)
+    if C.connect(u.fd, addr, addr.len().to_u32()) < 0 {
+        log("no desktop at $path")
+        u.lost()
+        return u
+    }
+    let reg = u.make(.Registry, 0)
+    u.q(1, WL_DISPLAY_GET_REGISTRY, [reg])
+    u.settle()
+    u.compositor = u.bind_as("wl_compositor", 6, .Dead)
+    u.shm = u.bind_as("wl_shm", 1, .Shm)
+    u.wm = u.bind_as("xdg_wm_base", 5, .Wm)
+    u.layers = u.bind_as("zwlr_layer_shell_v1", 4, .Dead)
+    u.view = u.bind_as("wp_viewporter", 1, .Dead)
+    u.fractions = u.bind_as("wp_fractional_scale_manager_v1", 1, .Dead)
+    u.shapes = u.bind_as("wp_cursor_shape_manager_v1", 1, .Dead)
+    u.device = u.bind_as("wl_data_device_manager", 3, .Dead)
+    u.xdg_out = u.bind_as("zxdg_output_manager_v1", 3, .Dead)
+    u.locks = u.bind_as("ext_session_lock_manager_v1", 1, .Dead)
+    u.wl_seat = u.bind_as("wl_seat", 8, .Seat)
+    if u.wl_seat != 0 && u.device != 0 {
+        u.seat.device = u.make(.Device, 0)
+        u.q(u.device, WL_DATA_DEVICE_MANAGER_GET_DATA_DEVICE, [u.seat.device, u.wl_seat])
+    }
+    for i in 0..u.globals.len() { if u.globals[i].iface == "wl_output" { u.add_screen(u.globals[i].name, u.globals[i].version) } }
+    u.settle()
+    u.settle()
+    u.events = []
+    u
+}
+fn Ui.lost(mut u: Ui) needs { Sys } {
+    if u.fd >= 0 { let _ = C.close(u.fd) }
+    u.fd = -1
+    u.events.push(Event.Quit)
+}
+fn find_assets() -> str needs { Sys } {
+    let home = env(c"XDG_DATA_HOME")
+    if home.is_empty() { home = "${env(c"HOME")}/.local/share" }
+    for dir in [env(c"LUNARIA_ASSETS_DIR"), "$home/lunaria/assets", "/usr/share/lunaria/assets"] {
+        if !dir.is_empty() && exists("$dir/fonts/DMSans-VF.ttf") { return dir.clone() }
+    }
+    ""
+}
+pub fn exists(path: str) -> bool needs { Sys } {
+    // O_PATH
+    let fd = open_path(path, 0x200000)
+    if fd >= 0 { let _ = C.close(fd) }
+    fd >= 0
+}
+
+// ---- the wire ----
+
+/// Arguments of a request.
+pub struct Args { b: std.bytes.Bytes, fds: Vec<i32> }
+pub fn Args.new() -> Args { Args { b: std.bytes.Bytes.new(), fds: [] } }
+pub fn Args.u(mut a: Args, v: u32) { a.b.push_u32_le(v) }
+pub fn Args.i(mut a: Args, v: i32) { a.b.push_u32_le(v.to_u32()) }
+pub fn Args.f(mut a: Args, v: f64) { a.i((v * 256.0).round().to_i32()) }
+pub fn Args.s(mut a: Args, v: str) {
+    a.b.push_u32_le((v.len() + 1).to_u32())
+    a.b.push_str(v)
+    a.b.push_byte(0)
+    while a.b.len() % 4 != 0 { a.b.push_byte(0) }
+}
+/// A descriptor; the toolkit closes it once it is sent.
+pub fn Args.fd(mut a: Args, v: i32) { a.fds.push(v) }
+
+/// Reads the arguments of an event in order. Reading past the end gives zeros.
+pub struct Reader { b: Vec<u8>, at: u64 = 0 }
+pub fn Reader.new(move b: Vec<u8>) -> Reader { Reader { b: move b } }
+pub fn Reader.u(mut r: Reader) -> u32 {
+    if r.at + 4 > r.b.len() { return 0 }
+    let b: [u8] = r.b
+    r.at += 4
+    b[r.at - 4].to_u32() | (b[r.at - 3].to_u32() << 8) | (b[r.at - 2].to_u32() << 16) | (b[r.at - 1].to_u32() << 24)
+}
+pub fn Reader.i(mut r: Reader) -> i32 { r.u().to_i32() }
+pub fn Reader.f(mut r: Reader) -> f64 { r.i().to_f64() / 256.0 }
+pub fn Reader.a(mut r: Reader) -> Vec<u8> {
+    let n = r.u().to_u64()
+    if n == 0 || r.at + n > r.b.len() { return [] }
+    let out: Vec<u8> = []
+    out.push_bytes(r.b.view_of()[r.at..r.at + n])
+    r.at += (n + 3) & ~3u64
+    out
+}
+pub fn Reader.s(mut r: Reader) -> str {
+    let v = r.a()
+    if v.is_empty() { return "" }
+    std.text.from_utf8_lossy(v.view_of()[0..v.len() - 1])
+}
+
+fn Ui.make(mut u: Ui, role: Role, of: u32) -> u32 {
+    let id = u.next
+    if u.spare.is_empty() { u.next += 1 } else {
+        id = u.spare[u.spare.len() - 1]
+        u.spare.truncate(u.spare.len() - 1)
+    }
+    u.objs.insert(id, Obj { role, of })
+    id
+}
+/// Sends a request to any object.
+pub fn Ui.send(mut u: Ui, obj: u32, op: u32, a: Args) {
+    if u.fd < 0 { return }
+    u.out.push_u32_le(obj)
+    u.out.push_u32_le(((8 + a.b.len()).to_u32() << 16) | op)
+    u.out.push_bytes(a.b)
+    for f in a.fds { u.out_fds.push(f) }
+}
+fn Ui.q(mut u: Ui, obj: u32, op: u32, args: [u32]) {
+    if u.fd < 0 { return }
+    u.out.push_u32_le(obj)
+    u.out.push_u32_le(((8 + args.len() * 4).to_u32() << 16) | op)
+    for v in args { u.out.push_u32_le(v) }
+}
+/// Sends a destructor; events still on their way are dropped.
+fn Ui.end(mut u: Ui, obj: u32, op: u32) {
+    if obj == 0 { return }
+    u.q(obj, op, [])
+    u.objs.insert(obj, Obj { role: .Dead, of: 0 })
+}
+/// Name and version of a global, if the desktop has it.
+pub fn Ui.global(u: Ui, iface: str) -> Option<(u32, u32)> {
+    for g in u.globals { if g.iface == iface { return .Some((g.name, g.version)) } }
+    .None
+}
+fn Ui.bind_as(mut u: Ui, iface: str, max: u32, role: Role) -> u32 {
+    let .Some((name, version)) = u.global(iface) else { return 0 }
+    u.bind_name(name, iface, if version < max { version } else { max }, role, 0)
+}
+fn Ui.bind_name(mut u: Ui, name: u32, iface: str, version: u32, role: Role, of: u32) -> u32 {
+    let id = u.make(role, of)
+    let a = Args.new()
+    a.u(name)
+    a.s(iface)
+    a.u(version)
+    a.u(id)
+    u.send(2, WL_REGISTRY_BIND, a)
+    id
+}
+/// Binds a global for the program's own use; 0 if the desktop lacks it.
+pub fn Ui.bind(mut u: Ui, iface: str, max: u32) -> u32 { u.bind_as(iface, max, .Mine) }
+/// An id for a request that makes an object. Its events come as `Wire`.
+pub fn Ui.new_id(mut u: Ui) -> u32 { u.make(.Mine, 0) }
+/// Takes over an object that an event made.
+pub fn Ui.adopt(mut u: Ui, id: u32) { u.objs.insert(id, Obj { role: .Mine, of: 0 }) }
+/// Call after a request that destroys one of the program's objects.
+pub fn Ui.drop_id(mut u: Ui, id: u32) { if id >= 0xff000000 { let _ = u.objs.remove(id) } else { u.objs.insert(id, Obj { role: .Dead, of: 0 }) } }
+/// The descriptor that came with the event just handled; -1 if there is none. The caller closes it.
+pub fn Ui.take_fd(mut u: Ui) -> i32 {
+    if u.in_fds.is_empty() { return -1 }
+    let f = u.in_fds[0]
+    u.in_fds.drop_front(1)
+    f
+}
+/// The `wl_surface` of a window or layer.
+pub fn Ui.surface_of(u: Ui, win: u32) -> u32 { if u.find(win) is .Some(i) { u.surfs[i].wl } else { 0 } }
+pub fn Ui.seat_id(u: Ui) -> u32 { u.wl_seat }
+/// Serial of the last key or button, for requests that need one.
+pub fn Ui.serial(u: Ui) -> u32 { u.seat.serial }
+
+/// Shared memory with a `wl_buffer` on it.
+@derive(Copy)
+pub struct Shm { id: u32, p: u64, n: u64 }
+/// `format` is a `wl_shm` one: 0 ARGB, 1 XRGB. Events of the buffer come as `Wire`.
+pub fn Ui.shm_buffer(mut u: Ui, w: i32, h: i32, stride: i32, format: u32) -> Shm needs { Sys } { u.share(w, h, stride, format, .Mine, 0) }
+pub fn Ui.free_buffer(mut u: Ui, b: Shm) needs { Sys } {
+    u.end(b.id, WL_BUFFER_DESTROY)
+    let _ = C.munmap(b.p, b.n)
+}
+fn Ui.share(mut u: Ui, w: i32, h: i32, stride: i32, format: u32, role: Role, of: u32) -> Shm needs { Sys } {
+    let n = stride.to_u64() * h.to_u64()
+    let fd = C.memfd_create(c"lunaria", 1)
+    let _ = C.ftruncate(fd, n.to_i64())
+    let p = C.mmap(0, n, 3, 1, fd, 0)
+    let pool = u.make(.Dead, 0)
+    let a = Args.new()
+    a.u(pool)
+    a.fd(fd)
+    a.u(n.to_u32())
+    u.send(u.shm, WL_SHM_CREATE_POOL, a)
+    let id = u.make(role, of)
+    u.q(pool, WL_SHM_POOL_CREATE_BUFFER, [id, 0, w.to_u32(), h.to_u32(), stride.to_u32(), format])
+    u.end(pool, WL_SHM_POOL_DESTROY)
+    Shm { id, p, n }
+}
+
+pub fn Ui.flush(mut u: Ui) needs { Sys, std.Unsafe } {
+    while u.fd >= 0 && u.out.len() > 0 {
+        // The kernel takes at most 28 descriptors at a time, in order, with or before their bytes.
+        let some = [f for f in u.out_fds.view_of()[0..std.num.min(u.out_fds.len(), 28)]]
+        let n = send_with_fds(u.fd, u.out, some)
+        if n <= 0 { return }
+        for f in some { let _ = C.close(f) }
+        u.out_fds.drop_front(some.len())
+        let left = std.bytes.Bytes.new()
+        left.push_bytes(u.out.view_of()[n.to_u64()..u.out.len()])
+        u.out = move left
+    }
+}
+/// Waits until the desktop has answered everything sent so far.
+fn Ui.settle(mut u: Ui) needs { Sys, std.Unsafe } {
+    u.synced = false
+    let id = u.make(.Sync, 0)
+    u.q(1, WL_DISPLAY_SYNC, [id])
+    while !u.synced && u.fd >= 0 { u.wait(5000000000) }
+}
+fn Ui.read(mut u: Ui) needs { Sys, std.Unsafe } {
+    let buf = std.mem.replace(mut u.inbuf, std.bytes.Bytes.new())
+    let fds = std.mem.replace(mut u.in_fds, [])
+    let got = recv_with_fds(u.fd, mut buf, mut fds)
+    u.in_fds = move fds
+    if got == 0 {
+        u.lost()
+        return
+    }
+    let at: u64 = 0
+    let all: [u8] = buf
+    while all.len() - at >= 8 {
+        let id = word(all, at)
+        let head = word(all, at + 4)
+        let size = (head >> 16).to_u64()
+        if size < 8 || all.len() - at < size { break }
+        let r = Reader { b: [] }
+        r.b.push_bytes(all[at + 8..at + size])
+        u.take(id, head & 0xffff, move r)
+        at += size
+        if u.fd < 0 { return }
+    }
+    if at < all.len() { u.inbuf.push_bytes(all[at..all.len()]) }
+}
+
+/// One message from the desktop.
+fn Ui.take(mut u: Ui, id: u32, op: u32, move r: Reader) needs { Sys, std.Unsafe } {
+    if id == 1 {
+        if op == WL_DISPLAY_E_DELETE_ID {
+            let gone = r.u()
+            let _ = u.objs.remove(gone)
+            u.spare.push(gone)
+        } else {
+            let _ = r.u()
+            let _ = r.u()
+            log("the desktop reports an error: ${r.s()}")
+            u.lost()
+        }
+        return
+    }
+    let .Some(o) = u.objs.lookup(id) else {
+        // An object the desktop has just made: its first events come along with the one that names it,
+        // before the program can adopt it.
+        if id >= 0xff000000 { u.events.push(Event.Wire { obj: id, op, args: std.mem.replace(mut r.b, []) }) }
+        return
+    }
+    match o.role {
+        .Mine => u.events.push(Event.Wire { obj: id, op, args: std.mem.replace(mut r.b, []) })
+        .Registry => {
+            let name = r.u()
+            if op == WL_REGISTRY_E_GLOBAL {
+                let iface = r.s()
+                let version = r.u()
+                if iface == "wl_output" && u.compositor != 0 { u.add_screen(name, version) }
+                u.globals.push(Global { name, iface, version })
+            } else {
+                u.globals.retain({ g => g.name != name })
+                for i in 0..u.screens.len() { if u.screens[i].global == name {
+                    u.end(u.screens[i].id, WL_OUTPUT_RELEASE)
+                    let _ = try u.screens.remove(i)
+                    u.events.push(Event.Outputs)
+                    break
+                } }
+            }
+        }
+        .Sync => u.synced = true
+        .Wm => u.q(id, XDG_WM_BASE_PONG, [r.u()])
+        .Output | .XdgOutput => u.on_screen(o, op, mut r)
+        .Seat => if op == WL_SEAT_E_CAPABILITIES { u.on_seat(r.u()) }
+        .Pointer => u.on_pointer(op, mut r)
+        .Keyboard => u.on_keyboard(op, mut r)
+        .Touch => u.on_touch(op, mut r)
+        .Device | .Offer | .Source => u.on_clipboard(id, o, op, mut r)
+        .Lock => {
+            u.events.push(if op == EXT_SESSION_LOCK_V1_E_LOCKED { Event.Locked } else { Event.LockEnded })
+        }
+        .Dead | .Shm => {}
+        _ => u.on_surface(id, o, op, mut r)
+    }
+}
+
+// ---- screens ----
+
+fn Ui.add_screen(mut u: Ui, name: u32, version: u32) {
+    if version < 4 { return }
+    let id = u.bind_name(name, "wl_output", 4, .Output, name)
+    if u.xdg_out != 0 {
+        let x = u.make(.XdgOutput, name)
+        u.q(u.xdg_out, ZXDG_OUTPUT_MANAGER_V1_GET_XDG_OUTPUT, [x, id])
+    }
+    u.screens.push(Screen { id, global: name, mode: (0, 0) })
+}
+fn Ui.on_screen(mut u: Ui, o: Obj, op: u32, mut r: Reader) {
+    let .Some(i) = u.screens.find_index({ s => s.global == o.of }) else { return }
+    if o.role is .XdgOutput {
+        if op == ZXDG_OUTPUT_V1_E_LOGICAL_POSITION {
+            u.screens[i].x = r.i()
+            u.screens[i].y = r.i()
+        } else if op == ZXDG_OUTPUT_V1_E_LOGICAL_SIZE {
+            u.screens[i].w = r.i()
+            u.screens[i].h = r.i()
+        }
+    } else if op == WL_OUTPUT_E_GEOMETRY {
+        for _ in 0..5 { let _ = r.u() }
+        let _ = r.s()
+        let _ = r.s()
+        u.screens[i].transform = r.u()
+    } else if op == WL_OUTPUT_E_MODE {
+        let _ = r.u()
+        let w = r.i()
+        u.screens[i].mode = (w, r.i())
+    } else if op == WL_OUTPUT_E_SCALE {
+        u.screens[i].scale = r.i()
+    } else if op == WL_OUTPUT_E_NAME {
+        u.screens[i].name = r.s()
+    } else if op == WL_OUTPUT_E_DONE {
+        if u.screens[i].w == 0 { u.screens[i].w = u.screens[i].mode.0 / u.screens[i].scale }
+        if u.screens[i].h == 0 { u.screens[i].h = u.screens[i].mode.1 / u.screens[i].scale }
+        if !u.screens[i].ready && u.lock != 0 { u.lock_screen(u.screens[i].id) }
+        u.screens[i].ready = true
+        if !u.events.view_of().is_empty() && u.events[u.events.len() - 1] is .Outputs { return }
+        u.events.push(Event.Outputs)
+    }
+}
+
+// ---- waiting ----
+
+/// Calls back with `Fd` while `fd` is ready. `want`: 1 to read, 2 to write, 3 both.
+pub fn Ui.watch(mut u: Ui, fd: i32, tag: u32, want: u32) {
+    for w in mut u.watches { if w.fd == fd {
+        w = Watch { fd, tag, want }
+        return
+    } }
+    u.watches.push(Watch { fd, tag, want })
+}
+pub fn Ui.unwatch(mut u: Ui, fd: i32) { u.watches.retain({ w => w.fd != fd }) }
+/// One `Timer` event at `at` (monotonic nanoseconds, see `now_ns`). The same tag replaces it.
+pub fn Ui.timer(mut u: Ui, tag: u32, at: u64) {
+    u.cancel(tag)
+    u.alarms.push(Alarm { tag, at })
+}
+pub fn Ui.cancel(mut u: Ui, tag: u32) { u.alarms.retain({ a => a.tag != tag }) }
+
+/// Sleeps until something happens, at most `limit` nanoseconds; nothing is ever polled.
+fn Ui.wait(mut u: Ui, limit: u64) needs { Sys, std.Unsafe } {
+    u.flush()
+    if u.fd < 0 { return }
+    let due = std.u64.MAX
+    for a in u.alarms { due = std.num.min(due, a.at) }
+    if u.seat.repeat_at != 0 { due = std.num.min(due, u.seat.repeat_at) }
+    let now = now_ns()
+    let left = if due == std.u64.MAX { limit } else if due > now { std.num.min(due - now, limit) } else { 0 }
+    let n = u.watches.len() + 2
+    let p = zalloc(n * 8)
+    wr32(p, u.fd.to_u32())
+    wr16(p + 4, if u.out.len() > 0 { 5 } else { 1 })
+    // Negative descriptors are skipped.
+    wr32(p + 8, u.seat.paste.to_u32())
+    wr16(p + 12, 1)
+    for i in 0..u.watches.len() {
+        wr32(p + 16 + i * 8, u.watches[i].fd.to_u32())
+        wr16(p + 20 + i * 8, (if u.watches[i].want & 1 != 0 { 1u16 } else { 0 }) | (if u.watches[i].want & 2 != 0 { 4u16 } else { 0 }))
+    }
+    let ms = if left == std.u64.MAX { -1 } else { std.num.min((left + 999999) / 1000000, 1000000000).to_i32() }
+    let got = C.poll(p, n, ms)
+    if got > 0 {
+        let again: Vec<Event> = []
+        for i in 0..u.watches.len() {
+            let e = rd16(p + 22 + i * 8).to_u32()
+            let ready = (if e & 1 != 0 { 1u32 } else { 0 }) | (if e & 4 != 0 { 2u32 } else { 0 }) | (if e & 0x38 != 0 { 4u32 } else { 0 })
+            if ready != 0 { again.push(Event.Fd { tag: u.watches[i].tag, ready }) }
+        }
+        if rd16(p + 14) != 0 { u.read_paste() }
+        if rd16(p + 6) != 0 { u.read() }
+        for e in move again { u.events.push(move e) }
+    }
+    C.free(p)
+    let then = now_ns()
+    if u.seat.repeat_at != 0 && u.seat.repeat_at <= then { u.repeat_key(then) }
+    let k: u64 = 0
+    while k < u.alarms.len() {
+        if u.alarms[k].at > then {
+            k += 1
+            continue
+        }
+        u.events.push(Event.Timer { tag: u.alarms[k].tag })
+        let _ = try u.alarms.remove(k)
+    }
+}
+
+/// The next thing for the program to do. Blocks until there is one.
+pub fn Ui.next(mut u: Ui) -> Event needs { Sys, std.Unsafe } {
+    while true {
+        if u.cur != 0 && u.finish() { return Event.Draw { win: u.cur } }
+        if !u.events.is_empty() {
+            let e = std.mem.replace(mut u.events[0], Event.Outputs)
+            u.events.drop_front(1)
+            return e
+        }
+        for i in 0..u.surfs.len() {
+            let ready = u.surfs[i].ready || u.surfs[i].hug_w || u.surfs[i].hug_h
+            if !u.surfs[i].queue.is_empty() && u.surfs[i].ready || u.surfs[i].dirty && ready && u.surfs[i].frame == 0 {
+                u.begin(i)
+                return Event.Draw { win: u.cur }
+            }
+        }
+        if u.fd < 0 { return Event.Quit }
+        u.wait(std.u64.MAX)
+    }
+    Event.Quit
+}

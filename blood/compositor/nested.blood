@@ -1,0 +1,385 @@
+/// Runs the desktop in a window of another Wayland session, as that session's client.
+namespace lunaria
+
+// Our objects on the host, in the order they are created.
+const H_REGISTRY: u32 = 2
+const H_SYNC: u32 = 3
+const H_COMPOSITOR: u32 = 4
+const H_WM: u32 = 5
+const H_DMABUF: u32 = 6
+const H_SEAT: u32 = 7
+const H_DECO: u32 = 8
+const H_SHAPES: u32 = 9
+const H_SURFACE: u32 = 10
+const H_XDG: u32 = 11
+const H_TOPLEVEL: u32 = 12
+const H_DECORATION: u32 = 13
+const H_POINTER: u32 = 14
+const H_KEYBOARD: u32 = 15
+const H_TOUCH: u32 = 16
+const H_SHAPE: u32 = 17
+const H_FIRST_FREE: u32 = 18
+
+pub struct Host {
+    fd: i32 = -1
+    inbuf: std.bytes.Bytes
+    fds: Vec<i32>
+    out: std.bytes.Bytes
+    out_fds: Vec<i32>
+    names: Map<str, (u32, u32)>
+    mods: Vec<u64>
+    synced: bool = false
+    configured: bool = false
+    w: i32 = 0
+    h: i32 = 0
+    next: u32 = 18
+    /// Ids the host has let go of.
+    spare: Vec<u32>
+    frame: u32 = 0
+    serial: u32 = 0
+    inside: bool = false
+    pointer: bool = false
+    keyboard: bool = false
+    touch: bool = false
+    // one pointer frame
+    ax_v: f64 = 0.0
+    ax_h: f64 = 0.0
+    ax_v120: i32 = 0
+    ax_h120: i32 = 0
+    ax_source: u32 = 0
+    ax_stop: u32 = 0
+    ax_time: u32 = 0
+    ax_any: bool = false
+}
+pub fn Host.new() -> Host { Host { inbuf: std.bytes.Bytes.new(), fds: [], out: std.bytes.Bytes.new(), out_fds: [], names: Map.new(), mods: [], spare: [] } }
+
+priv fn hs(mut c: Comp, id: u32, op: u32, m: Msg) {
+    c.host.out.push_u32_le(id)
+    c.host.out.push_u32_le(((8 + m.b.len()).to_u32() << 16) | op)
+    c.host.out.push_bytes(m.b)
+}
+priv fn hq(mut c: Comp, id: u32, op: u32, args: [u32]) {
+    let m = Msg.new()
+    for v in args { m.u(v) }
+    hs(mut c, id, op, m)
+}
+priv fn host_id(mut c: Comp) -> u32 {
+    let n = c.host.spare.len()
+    if n > 0 {
+        let id = c.host.spare[n - 1]
+        let _ = try c.host.spare.remove(n - 1)
+        return id
+    }
+    c.host.next += 1
+    c.host.next - 1
+}
+pub fn flush_host(mut c: Comp) needs { Sys, std.Unsafe } {
+    if c.host.fd < 0 || c.host.out.len() == 0 { return }
+    let n = send_with_fds(c.host.fd, c.host.out, c.host.out_fds)
+    if n <= 0 { return }
+    for f in c.host.out_fds { let _ = C.close(f) }
+    c.host.out_fds = []
+    let left = std.bytes.Bytes.new()
+    if n.to_u64() < c.host.out.len() { left.push_bytes(c.host.out.view_of()[n.to_u64()..c.host.out.len()]) }
+    c.host.out = move left
+}
+priv fn round_trip(mut c: Comp) needs { Sys, std.Unsafe } {
+    c.host.synced = false
+    hq(mut c, 1, WL_DISPLAY_SYNC, [H_SYNC])
+    while !c.host.synced && c.running { wait_host(mut c) }
+}
+priv fn wait_host(mut c: Comp) needs { Sys, std.Unsafe } {
+    flush_host(mut c)
+    let p = zalloc(8)
+    wr32(p, c.host.fd.to_u32())
+    wr16(p + 4, 1)
+    let _ = C.poll(p, 1, 5000)
+    C.free(p)
+    read_host(mut c)
+}
+priv fn bind_host(mut c: Comp, iface: str, max: u32, id: u32) -> bool {
+    let .Some((name, ver)) = c.host.names.lookup(iface) else { return false }
+    let m = Msg.new()
+    m.u(name)
+    m.s(iface)
+    m.u(if ver < max { ver } else { max })
+    m.u(id)
+    hs(mut c, H_REGISTRY, WL_REGISTRY_BIND, m)
+    true
+}
+
+/// Connects to the host session.
+pub fn connect_host(mut c: Comp, dir: str, display: str, size: (i32, i32)) -> bool needs { Sys, std.Unsafe } {
+    let fd = C.socket(1, 0x80001, 0)
+    let addr = unix_addr(if display.starts_with("/") { display.clone() } else { "$dir/$display" })
+    if C.connect(fd, addr, addr.len().to_u32()) < 0 {
+        let _ = C.close(fd)
+        return false
+    }
+    c.host.fd = fd
+    hq(mut c, 1, WL_DISPLAY_GET_REGISTRY, [H_REGISTRY])
+    round_trip(mut c)
+    let ok = bind_host(mut c, "wl_compositor", 4, H_COMPOSITOR) && bind_host(mut c, "xdg_wm_base", 2, H_WM) && bind_host(mut c, "zwp_linux_dmabuf_v1", 3, H_DMABUF) && bind_host(mut c, "wl_seat", 8, H_SEAT)
+    if !ok { return false }
+    // The id after a missing global would leave a gap, which the host refuses.
+    let deco = bind_host(mut c, "zxdg_decoration_manager_v1", 1, H_DECO)
+    if !deco { hq(mut c, H_COMPOSITOR, WL_COMPOSITOR_CREATE_REGION, [H_DECO]) }
+    let shapes = bind_host(mut c, "wp_cursor_shape_manager_v1", 1, H_SHAPES)
+    if !shapes { hq(mut c, H_COMPOSITOR, WL_COMPOSITOR_CREATE_REGION, [H_SHAPES]) }
+    c.host.pointer = shapes
+    round_trip(mut c)
+    hq(mut c, H_COMPOSITOR, WL_COMPOSITOR_CREATE_SURFACE, [H_SURFACE])
+    hq(mut c, H_WM, XDG_WM_BASE_GET_XDG_SURFACE, [H_XDG, H_SURFACE])
+    hq(mut c, H_XDG, XDG_SURFACE_GET_TOPLEVEL, [H_TOPLEVEL])
+    if deco {
+        hq(mut c, H_DECO, ZXDG_DECORATION_MANAGER_V1_GET_TOPLEVEL_DECORATION, [H_DECORATION, H_TOPLEVEL])
+        hq(mut c, H_DECORATION, ZXDG_TOPLEVEL_DECORATION_V1_SET_MODE, [2])
+    } else { hq(mut c, H_COMPOSITOR, WL_COMPOSITOR_CREATE_REGION, [H_DECORATION]) }
+    hq(mut c, H_SEAT, WL_SEAT_GET_POINTER, [H_POINTER])
+    hq(mut c, H_SEAT, WL_SEAT_GET_KEYBOARD, [H_KEYBOARD])
+    if c.host.touch { hq(mut c, H_SEAT, WL_SEAT_GET_TOUCH, [H_TOUCH]) } else { hq(mut c, H_COMPOSITOR, WL_COMPOSITOR_CREATE_REGION, [H_TOUCH]) }
+    if shapes { hq(mut c, H_SHAPES, WP_CURSOR_SHAPE_MANAGER_V1_GET_POINTER, [H_SHAPE, H_POINTER]) } else { hq(mut c, H_COMPOSITOR, WL_COMPOSITOR_CREATE_REGION, [H_SHAPE]) }
+    for (op, text) in [(XDG_TOPLEVEL_SET_TITLE, "Lunaria"), (XDG_TOPLEVEL_SET_APP_ID, "nested-lunaria")] {
+        let m = Msg.new()
+        m.s(text)
+        hs(mut c, H_TOPLEVEL, op, m)
+    }
+    hq(mut c, H_SURFACE, WL_SURFACE_COMMIT, [])
+    while !c.host.configured && c.running { wait_host(mut c) }
+    if c.host.w == 0 || c.host.h == 0 {
+        c.host.w = size.0
+        c.host.h = size.1
+    }
+    c.running
+}
+/// The host's window becomes our only monitor.
+pub fn start_nested(mut c: Comp) needs { Sys, std.Unsafe } {
+    let v = blank_output("nested")
+    v.make = "Lunaria"
+    v.model = "window"
+    v.mode = Mode { w: c.host.w, h: c.host.h, preferred: true }
+    v.modes = [v.mode]
+    c.seat.has_touch = c.host.touch
+    let _ = add_output(mut c, move v)
+    epoll_set(c.ep, 1, c.host.fd, EPOLLIN, tag_of(TAG_HOST, 0))
+}
+
+pub fn host_modifiers(c: Comp) -> Vec<u64> { c.host.mods.clone() }
+pub fn drop_host_buffer(mut c: Comp, b: u32) { if b != 0 { hq(mut c, b, WL_BUFFER_DESTROY, []) } }
+
+pub fn present_host(mut c: Comp, o: u32, k: u64, damage: Vec<Rect>, turn: Turn) needs { Sys, std.Unsafe } {
+    let i = ix(o)
+    let m = c.outputs.items[i].mode
+    if c.outputs.items[i].chain[k].host == 0 {
+        let bo = c.outputs.items[i].chain[k].bo
+        let p = host_id(mut c)
+        hq(mut c, H_DMABUF, ZWP_LINUX_DMABUF_V1_CREATE_PARAMS, [p])
+        let q = Gbm.bo_modifier(bo)
+        let planes = bo_planes(bo)
+        for n in 0..planes.len() {
+            c.host.out_fds.push(planes[n].fd)
+            hq(mut c, p, ZWP_LINUX_BUFFER_PARAMS_V1_ADD, [n.to_u32(), planes[n].offset, planes[n].stride, (q >> 32).to_u32(), (q & 0xffffffff).to_u32()])
+        }
+        let b = host_id(mut c)
+        hq(mut c, p, ZWP_LINUX_BUFFER_PARAMS_V1_CREATE_IMMED, [b, m.w.to_u32(), m.h.to_u32(), FMT_XRGB, 0])
+        hq(mut c, p, ZWP_LINUX_BUFFER_PARAMS_V1_DESTROY, [])
+        c.outputs.items[i].chain[k].host = b
+    }
+    c.outputs.items[i].chain[k].busy = true
+    hq(mut c, H_SURFACE, WL_SURFACE_ATTACH, [c.outputs.items[i].chain[k].host, 0, 0])
+    for r in damage {
+        let x = turn.rect(r)
+        hq(mut c, H_SURFACE, WL_SURFACE_DAMAGE_BUFFER, [x.x.to_u32(), x.y.to_u32(), x.w.to_u32(), x.h.to_u32()])
+    }
+    c.host.frame = host_id(mut c)
+    hq(mut c, H_SURFACE, WL_SURFACE_FRAME, [c.host.frame])
+    hq(mut c, H_SURFACE, WL_SURFACE_COMMIT, [])
+}
+
+/// Shows our cursor through the host's.
+pub fn host_cursor(mut c: Comp) {
+    if !c.host.inside { return }
+    if cursor_is_soft(c) || c.seat.cursor is .Hidden && c.seat.cursor_force.is_empty() {
+        hq(mut c, H_POINTER, WL_POINTER_SET_CURSOR, [c.host.serial, 0, 0, 0])
+        return
+    }
+    let name = if c.seat.cursor_force.is_empty() { c.seat.cursor_name.clone() } else { c.seat.cursor_force.clone() }
+    hq(mut c, H_SHAPE, WP_CURSOR_SHAPE_DEVICE_V1_SET_SHAPE, [c.host.serial, shape_number(name)])
+}
+
+pub fn read_host(mut c: Comp) needs { Sys, std.Unsafe } {
+    let buf = std.mem.replace(mut c.host.inbuf, std.bytes.Bytes.new())
+    let fds = std.mem.replace(mut c.host.fds, [])
+    let got = recv_with_fds(c.host.fd, mut buf, mut fds)
+    c.host.fds = move fds
+    if got == 0 {
+        log("the host session closed the connection")
+        c.running = false
+        return
+    }
+    let at: u64 = 0
+    while buf.len() - at >= 8 {
+        let r = Reader { at }
+        let id = get_u(mut r, buf)
+        let word = get_u(mut r, buf)
+        let size = (word >> 16).to_u64()
+        if size < 8 || buf.len() - at < size { break }
+        host_event(mut c, id, word & 0xffff, buf.view_of()[at + 8..at + size])
+        at += size
+    }
+    if at < buf.len() { c.host.inbuf.push_bytes(buf.view_of()[at..buf.len()]) }
+}
+priv fn fx(v: u32) -> f64 { v.to_i32().to_f64() / 256.0 }
+
+priv fn host_event(mut c: Comp, id: u32, op: u32, b: [u8]) needs { Sys, std.Unsafe } {
+    let r = Reader {}
+    if id == 1 {
+        if op == WL_DISPLAY_E_DELETE_ID {
+            let gone = get_u(mut r, b)
+            if gone >= H_FIRST_FREE { c.host.spare.push(gone) }
+        } else {
+            let _ = get_u(mut r, b)
+            let _ = get_u(mut r, b)
+            log("the host session reports an error: ${host_text(mut r, b)}")
+            c.running = false
+        }
+    } else if id == H_REGISTRY {
+        if op == WL_REGISTRY_E_GLOBAL {
+            let name = get_u(mut r, b)
+            let iface = host_text(mut r, b)
+            c.host.names.insert(iface, (name, get_u(mut r, b)))
+        }
+    } else if id == H_SYNC {
+        c.host.synced = true
+    } else if id == H_DMABUF {
+        if op == ZWP_LINUX_DMABUF_V1_E_MODIFIER && get_u(mut r, b) == FMT_XRGB {
+            let hi = get_u(mut r, b).to_u64()
+            c.host.mods.push((hi << 32) | get_u(mut r, b).to_u64())
+        }
+    } else if id == H_WM {
+        hq(mut c, H_WM, XDG_WM_BASE_PONG, [get_u(mut r, b)])
+    } else if id == H_XDG {
+        hq(mut c, H_XDG, XDG_SURFACE_ACK_CONFIGURE, [get_u(mut r, b)])
+        c.host.configured = true
+        for o in c.outputs.all() {
+            let m = Mode { w: c.host.w, h: c.host.h, preferred: true }
+            if c.host.w > 0 && c.outputs.items[ix(o)].mode != m {
+                c.outputs.items[ix(o)].modes = [m]
+                change_mode(mut c, o, m)
+                output_changed(mut c, o)
+            }
+        }
+    } else if id == H_TOPLEVEL {
+        if op == XDG_TOPLEVEL_E_CONFIGURE {
+            let w = get_u(mut r, b).to_i32()
+            let h = get_u(mut r, b).to_i32()
+            if w > 0 && h > 0 {
+                c.host.w = w
+                c.host.h = h
+            }
+        } else if op == XDG_TOPLEVEL_E_CLOSE { c.running = false }
+    } else if id == H_SEAT {
+        if op == WL_SEAT_E_CAPABILITIES { c.host.touch = get_u(mut r, b) & 4 != 0 }
+    } else if id == H_POINTER {
+        host_pointer(mut c, op, mut r, b)
+    } else if id == H_KEYBOARD {
+        if op == WL_KEYBOARD_E_KEYMAP {
+            if c.host.fds.len() > 0 {
+                let _ = C.close(c.host.fds[0])
+                let _ = try c.host.fds.remove(0)
+            }
+        } else if op == WL_KEYBOARD_E_KEY {
+            let _ = get_u(mut r, b)
+            let ms = get_u(mut r, b)
+            let code = get_u(mut r, b)
+            let state = get_u(mut r, b)
+            if state < 2 { key(mut c, code, state == 1, ms) }
+        } else if op == WL_KEYBOARD_E_LEAVE { release_keys(mut c) }
+    } else if id == H_TOUCH {
+        host_touch(mut c, op, mut r, b)
+    } else if id == c.host.frame {
+        c.host.frame = 0
+        for o in c.outputs.all() { presented(mut c, o, now_ns(), c.outputs.items[ix(o)].frame_seq, 0) }
+    } else if op == WL_BUFFER_E_RELEASE {
+        for o in c.outputs.all() { for s in mut c.outputs.items[ix(o)].chain { if s.host == id { s.busy = false } } }
+    }
+}
+priv fn host_text(mut r: Reader, b: [u8]) -> str {
+    let n = get_u(mut r, b).to_u64()
+    if n == 0 || r.at + n > b.len() { return "" }
+    let s = std.text.from_utf8_lossy(b[r.at..r.at + n - 1])
+    r.at += (n + 3) & ~3u64
+    s
+}
+/// A point of the host's window in our coordinates.
+priv fn from_host(c: Comp, x: f64, y: f64) -> (f64, f64) {
+    let k = c.outputs.items[ix(main_output(c))].scale
+    (x / k, y / k)
+}
+priv fn host_pointer(mut c: Comp, op: u32, mut r: Reader, b: [u8]) needs { Sys, std.Unsafe } {
+    if op == WL_POINTER_E_ENTER {
+        c.host.serial = get_u(mut r, b)
+        let _ = get_u(mut r, b)
+        c.host.inside = true
+        host_cursor(mut c)
+        let hx = fx(get_u(mut r, b))
+        let (x, y) = from_host(c, hx, fx(get_u(mut r, b)))
+        pointer_to(mut c, x, y, now_ms())
+    } else if op == WL_POINTER_E_LEAVE {
+        c.host.inside = false
+    } else if op == WL_POINTER_E_MOTION {
+        let ms = get_u(mut r, b)
+        let hx = fx(get_u(mut r, b))
+        let (x, y) = from_host(c, hx, fx(get_u(mut r, b)))
+        let dx = x - c.seat.x
+        let dy = y - c.seat.y
+        pointer_motion(mut c, dx, dy, dx, dy, ms.to_u64() * 1000)
+    } else if op == WL_POINTER_E_BUTTON {
+        let _ = get_u(mut r, b)
+        let ms = get_u(mut r, b)
+        let button = get_u(mut r, b)
+        pointer_button(mut c, button, get_u(mut r, b) == 1, ms)
+    } else if op == WL_POINTER_E_AXIS {
+        c.host.ax_time = get_u(mut r, b)
+        c.host.ax_any = true
+        let axis = get_u(mut r, b)
+        if axis == 0 { c.host.ax_v += fx(get_u(mut r, b)) } else { c.host.ax_h += fx(get_u(mut r, b)) }
+    } else if op == WL_POINTER_E_AXIS_SOURCE {
+        c.host.ax_source = get_u(mut r, b)
+    } else if op == WL_POINTER_E_AXIS_STOP {
+        c.host.ax_time = get_u(mut r, b)
+        c.host.ax_stop |= 1 << (get_u(mut r, b) & 1)
+        c.host.ax_any = true
+    } else if op == WL_POINTER_E_AXIS_VALUE120 {
+        if get_u(mut r, b) == 0 { c.host.ax_v120 += get_u(mut r, b).to_i32() } else { c.host.ax_h120 += get_u(mut r, b).to_i32() }
+    } else if op == WL_POINTER_E_FRAME && c.host.ax_any {
+        pointer_axis(mut c, c.host.ax_time, c.host.ax_source, c.host.ax_v, c.host.ax_h, c.host.ax_v120, c.host.ax_h120, c.host.ax_stop)
+        c.host.ax_v = 0.0
+        c.host.ax_h = 0.0
+        c.host.ax_v120 = 0
+        c.host.ax_h120 = 0
+        c.host.ax_stop = 0
+        c.host.ax_any = false
+    }
+}
+priv fn host_touch(mut c: Comp, op: u32, mut r: Reader, b: [u8]) needs { Sys, std.Unsafe } {
+    if op == WL_TOUCH_E_DOWN {
+        let _ = get_u(mut r, b)
+        let ms = get_u(mut r, b)
+        let _ = get_u(mut r, b)
+        let finger = get_u(mut r, b).to_i32()
+        let hx = fx(get_u(mut r, b))
+        let (x, y) = from_host(c, hx, fx(get_u(mut r, b)))
+        touch_down(mut c, finger, x, y, ms)
+    } else if op == WL_TOUCH_E_UP {
+        let _ = get_u(mut r, b)
+        let ms = get_u(mut r, b)
+        touch_up(mut c, get_u(mut r, b).to_i32(), ms)
+    } else if op == WL_TOUCH_E_MOTION {
+        let ms = get_u(mut r, b)
+        let finger = get_u(mut r, b).to_i32()
+        let hx = fx(get_u(mut r, b))
+        let (x, y) = from_host(c, hx, fx(get_u(mut r, b)))
+        touch_motion(mut c, finger, x, y, ms)
+    } else if op == WL_TOUCH_E_FRAME { touch_frame(mut c) } else if op == WL_TOUCH_E_CANCEL { touch_cancel(mut c) }
+}

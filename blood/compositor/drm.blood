@@ -1,0 +1,634 @@
+/// The real thing: libseat for access, KMS for screens, a hardware cursor and direct scanout.
+///
+/// KMS and rendering use separate descriptors of the same GPU, so GEM handles made here never
+/// collide with the ones the GL driver keeps.
+namespace lunaria
+
+pub struct Drm {
+    seat: u64 = 0
+    /// Shared with the callbacks: seat active flag, seat pointer, then pairs of descriptor and device id.
+    shared: u64 = 0
+    active: bool = false
+    fd: i32 = -1
+    udev: u64 = 0
+    monitor: u64 = 0
+    input: u64 = 0
+    devices: Vec<u64>
+    /// Framebuffers to remove once they are off the screen.
+    trash: Vec<u32>
+    // cursor
+    cursor_w: i32 = 64
+    cursor_h: i32 = 64
+    cursors: Vec<CursorBo>
+    cursor_at: u64 = 0
+    cursor_dirty: bool = false
+    /// The current picture doesn't fit the cursor plane.
+    cursor_soft: bool = false
+    hot_x: f64 = 0.0
+    hot_y: f64 = 0.0
+}
+@derive(Copy)
+pub struct CursorBo { bo: u64, tex: u32, fbo: u32, handle: u32 }
+pub fn Drm.new() -> Drm { Drm { devices: [], trash: [], cursors: [] } }
+
+const MAX_DEVICES: u64 = 128
+
+@c_fn("lunaria_seat_on")
+pub fn seat_on(seat: u64, user: u64) { provide { std.Unsafe } { wr32(user, 1) } }
+@c_fn("lunaria_seat_off")
+pub fn seat_off(seat: u64, user: u64) { provide { std.Unsafe } { wr32(user, 0) } }
+@c_fn("lunaria_open_device")
+pub fn open_device(path: std.ffi.CStr, flags: i32, user: u64) -> i32 {
+    provide { std.Unsafe, Seatd } { take_device(user, path) }
+}
+@c_fn("lunaria_close_device")
+pub fn close_device(fd: i32, user: u64) {
+    provide { std.Unsafe, Seatd, C } {
+        for k in 0..MAX_DEVICES {
+            let at = user + 64 + k * 8
+            if rd32(at) != fd.to_u32() || rd32(at + 4) == 0 { continue }
+            let _ = Seatd.close_device(rd64(user + 8), rd32(at + 4).to_i32() - 1)
+            wr32(at + 4, 0)
+        }
+        let _ = C.close(fd)
+    }
+}
+/// Opens a device through the seat and remembers its id. Negative on failure.
+priv fn take_device(shared: u64, path: std.ffi.CStr) -> i32 needs { std.Unsafe, Seatd } {
+    let id = Seatd.open_device(rd64(shared + 8), path, shared + 16)
+    if id < 0 { return -13 }
+    let fd = rd32(shared + 16)
+    for k in 0..MAX_DEVICES {
+        let at = shared + 64 + k * 8
+        if rd32(at + 4) == 0 {
+            wr32(at, fd)
+            // One more than the id, so that zero means free.
+            wr32(at + 4, id.to_u32() + 1)
+            break
+        }
+    }
+    fd.to_i32()
+}
+
+// ---- starting ----
+
+pub fn start_drm(mut c: Comp) -> bool needs { Sys, std.Unsafe } {
+    c.drm.shared = zalloc(64 + MAX_DEVICES * 8)
+    let listener = zalloc(16)
+    wr64(listener, Seatd.on_sym().raw())
+    wr64(listener + 8, Seatd.off_sym().raw())
+    c.drm.seat = Seatd.open_seat(listener, c.drm.shared)
+    if c.drm.seat == 0 {
+        log("no access to the seat; start the desktop from the login screen or a text console")
+        return false
+    }
+    wr64(c.drm.shared + 8, c.drm.seat)
+    let tries: i32 = 0
+    while rd32(c.drm.shared) == 0 && tries < 50 {
+        let _ = Seatd.dispatch(c.drm.seat, 100)
+        tries += 1
+    }
+    if rd32(c.drm.shared) == 0 { return false }
+    c.drm.active = true
+    if !open_gpu(mut c) {
+        log("no usable graphics card")
+        return false
+    }
+    c.drm.udev = Udev.new_context()
+    c.drm.monitor = Udev.monitor(c.drm.udev, c"udev")
+    if c.drm.monitor != 0 {
+        let _ = Udev.monitor_filter(c.drm.monitor, c"drm", 0)
+        let _ = Udev.monitor_enable(c.drm.monitor)
+        epoll_set(c.ep, 1, Udev.monitor_fd(c.drm.monitor), EPOLLIN, tag_of(TAG_UDEV, 0))
+    }
+    epoll_set(c.ep, 1, c.drm.fd, EPOLLIN, tag_of(TAG_DRM, 0))
+    epoll_set(c.ep, 1, Seatd.get_fd(c.drm.seat), EPOLLIN, tag_of(TAG_SEAT, 0))
+    make_cursors(mut c)
+    scan_outputs(mut c)
+    let iface = zalloc(16)
+    wr64(iface, Input.open_sym().raw())
+    wr64(iface + 8, Input.close_sym().raw())
+    c.drm.input = Input.udev_context(iface, c.drm.shared, c.drm.udev)
+    if c.drm.input == 0 || Input.assign_seat(c.drm.input, Seatd.seat_name(c.drm.seat)) != 0 {
+        log("no input devices")
+        return false
+    }
+    epoll_set(c.ep, 1, Input.get_fd(c.drm.input), EPOLLIN, tag_of(TAG_INPUT, 0))
+    read_input(mut c)
+    c.outputs.all().len() > 0
+}
+
+/// The GPU the machine started on, or else any that can show something.
+priv fn open_gpu(mut c: Comp) -> bool needs { Sys, std.Unsafe } {
+    let cards: Vec<str> = []
+    let wish = env(c"LUNARIA_DRM_DEVICE")
+    if !wish.is_empty() { cards.push(wish) }
+    for pass in ["1", ""] {
+        for name in list_dir("/dev/dri") {
+            if !name.starts_with("card") { continue }
+            let boot = (read_file("/sys/class/drm/$name/device/boot_vga") ?? "").trim()
+            if (boot == "1") == (pass == "1") { cards.push("/dev/dri/$name") }
+        }
+    }
+    for path in cards {
+        let fd = -1
+        provide { std.mem.Arena } {
+            try { fd = take_device(c.drm.shared, std.ffi.CStr.from_str(path)?) } catch { std.Malformed { .. } => no_c_text(path) }
+        }
+        if fd < 0 { continue }
+        let _ = Kms.set_client_cap(fd, 2, 1)
+        let res = Kms.resources(fd)
+        let usable = res != 0 && rd32(res + 16) > 0 && rd32(res + 32) > 0
+        if res != 0 { Kms.free_resources(res) }
+        if !usable { continue }
+        let name = Kms.render_name(fd)
+        let node = str_at(name)
+        C.free(name)
+        let gpu = open_path(if node.is_empty() { path } else { node }, O_RDWR | O_CLOEXEC)
+        if gpu < 0 || !gl_init(mut c, gpu) { continue }
+        c.drm.fd = fd
+        log("screens on $path")
+        return true
+    }
+    false
+}
+
+// ---- monitors ----
+
+const CONNECTORS: [str; 21] = ["Unknown", "VGA", "DVI-I", "DVI-D", "DVI-A", "Composite", "SVIDEO", "LVDS", "Component", "DIN", "DP", "HDMI-A", "HDMI-B", "TV", "eDP", "Virtual", "DSI", "DPI", "Writeback", "SPI", "USB"]
+
+/// Value and id of a named property; the id is 0 when the object lacks it.
+priv fn property_of(fd: i32, id: u32, ty: u32, name: str) -> (u32, u64) needs { Sys, std.Unsafe } {
+    let list = Kms.properties(fd, id, ty)
+    if list == 0 { return (0, 0) }
+    let out: (u32, u64) = (0, 0)
+    for k in 0..rd32(list).to_u64() {
+        let pid = rd32(rd64(list + 8) + k * 4)
+        let p = Kms.property(fd, pid)
+        if p == 0 { continue }
+        if str_at(p + 8) == name { out = (pid, rd64(rd64(list + 16) + k * 8)) }
+        Kms.free_property(p)
+    }
+    Kms.free_properties(list)
+    out
+}
+const OBJ_CONNECTOR: u32 = 0xc0c0c0c0
+const OBJ_PLANE: u32 = 0xeeeeeeee
+
+/// Modifiers the primary plane of CRTC number `index` takes for XRGB8888.
+priv fn plane_modifiers(fd: i32, index: u32) -> Vec<u64> needs { Sys, std.Unsafe } {
+    let out: Vec<u64> = []
+    let res = Kms.plane_resources(fd)
+    if res == 0 { return out }
+    for k in 0..rd32(res).to_u64() {
+        let id = rd32(rd64(res + 8) + k * 4)
+        let p = Kms.plane(fd, id)
+        if p == 0 { continue }
+        let fits = rd32(p + 44) >> index & 1 != 0
+        Kms.free_plane(p)
+        let (_, kind) = property_of(fd, id, OBJ_PLANE, "type")
+        if !fits || kind != 1 { continue }
+        let (_, blob_id) = property_of(fd, id, OBJ_PLANE, "IN_FORMATS")
+        let blob = if blob_id == 0 { 0 } else { Kms.blob(fd, blob_id.to_u32()) }
+        if blob == 0 { continue }
+        let d = rd64(blob + 8)
+        let at: u64 = 0xffffffff
+        for n in 0..rd32(d + 8).to_u64() { if rd32(d + rd32(d + 12).to_u64() + n * 4) == FMT_XRGB { at = n } }
+        for n in 0..rd32(d + 16).to_u64() {
+            let m = d + rd32(d + 20).to_u64() + n * 24
+            let from = rd32(m + 8).to_u64()
+            if at >= from && at < from + 64 && rd64(m) >> (at - from) & 1 != 0 { out.push(rd64(m + 16)) }
+        }
+        Kms.free_blob(blob)
+        break
+    }
+    Kms.free_plane_resources(res)
+    out
+}
+
+/// Maker and model from the monitor's EDID.
+priv fn edid_names(b: Vec<u8>) -> (str, str) {
+    if b.len() < 128 { return ("Unknown", "Unknown") }
+    let id = (b[8].to_u32() << 8) | b[9].to_u32()
+    let raw = std.bytes.Bytes.new()
+    for shift in [10u32, 5, 0] { raw.push_byte((((id >> shift) & 31) + 64).to_u8()) }
+    let model = ""
+    for k in 0..4 {
+        let at: u64 = 54 + k * 18
+        if b[at] == 0 && b[at + 1] == 0 && b[at + 3] == 0xfc { model = std.text.from_utf8_lossy(b.view_of()[at + 5..at + 18]).trim() }
+    }
+    if model.is_empty() {
+        let code = (b[11].to_u32() << 8) | b[10].to_u32()
+        let hex = std.bytes.Bytes.new()
+        hex.push_hex(code.to_u64(), 4, .Lower)
+        model = "0x${std.text.from_utf8_lossy(hex)}"
+    }
+    (std.text.from_utf8_lossy(raw), model)
+}
+
+/// Looks at every connector: new monitors come up, unplugged ones go.
+pub fn scan_outputs(mut c: Comp) needs { Sys, std.Unsafe } {
+    let fd = c.drm.fd
+    let res = Kms.resources(fd)
+    if res == 0 { return }
+    let fresh: Vec<Output> = []
+    let taken: Vec<u32> = []
+    for o in c.outputs.all() { taken.push(c.outputs.items[ix(o)].crtc) }
+    for k in 0..rd32(res + 32).to_u64() {
+        let id = rd32(rd64(res + 40) + k * 4)
+        let p = Kms.connector(fd, id)
+        if p == 0 { continue }
+        let have: u32 = 0
+        for o in c.outputs.all() { if c.outputs.items[ix(o)].connector == id { have = o } }
+        let there = rd32(p + 16) == 1 && rd32(p + 32) > 0
+        if !there && have != 0 {
+            log("output ${c.outputs.items[ix(have)].name} unplugged")
+            let _ = Kms.set_crtc(fd, c.outputs.items[ix(have)].crtc, 0, 0, 0, 0, 0, 0)
+            drop_value(mut taken, c.outputs.items[ix(have)].crtc)
+            remove_output(mut c, have)
+        }
+        if there && have == 0 {
+            if describe(fd, res, p, id, taken) is .Some(v) {
+                taken.push(v.crtc)
+                fresh.push(v)
+            }
+        }
+        Kms.free_connector(p)
+    }
+    Kms.free_resources(res)
+    for v in move fresh { let _ = add_output(mut c, move v) }
+    c.drm.cursor_dirty = true
+}
+priv fn describe(fd: i32, res: u64, p: u64, id: u32, taken: Vec<u32>) -> Option<Output> needs { Sys, std.Unsafe } {
+    let crtc: u32 = 0
+    let index: u32 = 0
+    for e in 0..rd32(p + 72).to_u64() {
+        let enc = Kms.encoder(fd, rd32(rd64(p + 80) + e * 4))
+        if enc == 0 { continue }
+        let mask = rd32(enc + 12)
+        Kms.free_encoder(enc)
+        for n in 0..rd32(res + 16) {
+            let q = rd32(rd64(res + 24) + n.to_u64() * 4)
+            if crtc == 0 && mask >> n & 1 != 0 && !taken.contains(q) {
+                crtc = q
+                index = n
+            }
+        }
+    }
+    if crtc == 0 { return .None }
+    let kind = rd32(p + 8).to_u64()
+    let v = blank_output("${CONNECTORS[if kind < 21 { kind } else { 0 }]}-${rd32(p + 12)}")
+    v.crtc = crtc
+    v.crtc_index = index
+    v.connector = id
+    v.mm_w = rd32(p + 20).to_i32()
+    v.mm_h = rd32(p + 24).to_i32()
+    let best: Option<u64> = .None
+    for n in 0..rd32(p + 32).to_u64() {
+        let m = rd64(p + 40) + n * 68
+        let total = rd16(m + 10).to_u64() * rd16(m + 20).to_u64()
+        // Interlaced modes are for old televisions.
+        if total == 0 || rd32(m + 28) & 16 != 0 { continue }
+        let preferred = rd32(m + 32) & 8 != 0
+        v.modes.push(Mode { w: rd16(m + 4).to_i32(), h: rd16(m + 14).to_i32(), refresh: (rd32(m).to_u64() * 1000000 / total).to_i32(), preferred })
+        let raw = std.bytes.Bytes.new()
+        raw.push_bytes(bytes_at(m, 68))
+        v.drm_modes.push(move raw)
+        if preferred && best is .None { best = .Some(v.modes.len() - 1) }
+    }
+    if v.modes.len() == 0 { return .None }
+    v.mode = v.modes[best ?? 0]
+    v.plane_mods = plane_modifiers(fd, index)
+    let (dpms, _) = property_of(fd, id, OBJ_CONNECTOR, "DPMS")
+    v.dpms_prop = dpms
+    let (_, edid) = property_of(fd, id, OBJ_CONNECTOR, "EDID")
+    if edid != 0 {
+        let blob = Kms.blob(fd, edid.to_u32())
+        if blob != 0 {
+            let (make, model) = edid_names(bytes_at(rd64(blob + 8), rd32(blob + 4).to_u64()))
+            v.make = make
+            v.model = model
+            Kms.free_blob(blob)
+        }
+    }
+    let q = Kms.crtc(fd, crtc)
+    if q != 0 {
+        v.gamma_size = rd32(q + 96)
+        Kms.free_crtc(q)
+    }
+    .Some(v)
+}
+
+// ---- showing frames ----
+
+/// Makes a framebuffer KMS can scan out of dmabuf planes; 0 when it can't.
+priv fn make_fb(fd: i32, w: i32, h: i32, format: u32, modifier: u64, planes: Vec<Plane>) -> u32 needs { Sys, std.Unsafe } {
+    let mem = zalloc(128)
+    let ok = planes.len() <= 4
+    for k in 0..planes.len() {
+        if !ok { break }
+        let at = k * 4
+        if Kms.prime_to_handle(fd, planes[k].fd, mem + at) != 0 { ok = false }
+        wr32(mem + 16 + at, planes[k].stride)
+        wr32(mem + 32 + at, planes[k].offset)
+        wr64(mem + 48 + k * 8, modifier)
+    }
+    let fb: u32 = 0
+    if ok {
+        let failed = if modifier == MOD_INVALID { Kms.add_fb(fd, w.to_u32(), h.to_u32(), format, mem, mem + 16, mem + 32, mem + 80, 0) } else { Kms.add_fb_mods(fd, w.to_u32(), h.to_u32(), format, mem, mem + 16, mem + 32, mem + 48, mem + 80, 2) }
+        if failed == 0 { fb = rd32(mem + 80) }
+    }
+    // The framebuffer keeps the memory; planes often share one handle.
+    let closed: Vec<u32> = []
+    for k in 0..4 {
+        let h1 = rd32(mem + k * 4)
+        if h1 == 0 || closed.contains(h1) { continue }
+        closed.push(h1)
+        let _ = Kms.close_handle(fd, h1)
+    }
+    C.free(mem)
+    fb
+}
+priv fn trash_fb(mut c: Comp, fb: u32) { if fb != 0 { c.drm.trash.push(fb) } }
+pub fn drop_drm_fb(mut c: Comp, s: SwapBuf) { trash_fb(mut c, s.fb) }
+
+/// A client's buffer goes away; the screen may still be showing it for a moment.
+pub fn drop_scanout_fb(mut c: Comp, b: u32) needs { Sys, std.Unsafe } {
+    if c.buffers.items[ix(b)].fb > 0 { trash_fb(mut c, c.buffers.items[ix(b)].fb.to_u32()) }
+    for o in c.outputs.all() {
+        if c.outputs.items[ix(o)].direct == b { c.outputs.items[ix(o)].direct = 0 }
+        if c.outputs.items[ix(o)].direct_next == b { c.outputs.items[ix(o)].direct_next = 0 }
+    }
+}
+
+/// Puts framebuffer `fb` on the screen at the next refresh.
+priv fn flip(mut c: Comp, o: u32, fb: u32) -> bool needs { Sys, std.Unsafe } {
+    let i = ix(o)
+    let crtc = c.outputs.items[i].crtc
+    if c.outputs.items[i].needs_modeset {
+        let mem = zalloc(96)
+        wr32(mem, c.outputs.items[i].connector)
+        let m = c.outputs.items[i].mode
+        for k in 0..c.outputs.items[i].modes.len() {
+            if c.outputs.items[i].modes[k] == m {
+                let _ = C.memcpy_in(mem + 8, c.outputs.items[i].drm_modes[k], 68)
+                break
+            }
+        }
+        let bad = Kms.set_crtc(c.drm.fd, crtc, fb, 0, 0, mem, 1, mem + 8)
+        C.free(mem)
+        if bad != 0 {
+            log("${c.outputs.items[i].name} refuses its mode ($bad)")
+            return false
+        }
+        c.outputs.items[i].needs_modeset = false
+        c.outputs.items[i].cursor_visible = false
+        c.drm.cursor_dirty = true
+        if c.outputs.items[i].gamma_table != 0 { let _ = gamma_drm(c, o, c.outputs.items[i].gamma_table) }
+    }
+    Kms.page_flip(c.drm.fd, crtc, fb, 1, o.to_u64()) == 0
+}
+
+pub fn present_drm(mut c: Comp, o: u32, k: u64) needs { Sys, std.Unsafe } {
+    let i = ix(o)
+    if c.outputs.items[i].chain[k].fb == 0 {
+        let bo = c.outputs.items[i].chain[k].bo
+        let planes = bo_planes(bo)
+        let m = c.outputs.items[i].mode
+        c.outputs.items[i].chain[k].fb = make_fb(c.drm.fd, m.w, m.h, FMT_XRGB, Gbm.bo_modifier(bo), planes)
+        for p in planes { let _ = C.close(p.fd) }
+    }
+    if c.outputs.items[i].chain[k].fb == 0 || !flip(mut c, o, c.outputs.items[i].chain[k].fb) {
+        // The screen was busy or gone; try once more shortly.
+        c.outputs.items[i].busy = false
+        c.outputs.items[i].prev = []
+        c.outputs.items[i].dirty = true
+        c.outputs.items[i].due = now_ns() + 20000000
+        return
+    }
+    c.outputs.items[i].chain[k].busy = true
+    c.outputs.items[i].next = k + 1
+    c.outputs.items[i].direct_next = 0
+}
+
+/// Shows a client's buffer without composing when it alone covers the screen.
+pub fn direct_drm(mut c: Comp, o: u32, draws: Vec<Draw>, full: Rect) -> bool needs { Sys, std.Unsafe } {
+    let i = ix(o)
+    if draws.len() != 1 || c.locked || cursor_is_soft(c) || c.outputs.items[i].needs_modeset || capture_watches(c, o) { return false }
+    let d = draws[0]
+    let b = d.buf
+    let plain = d.kind is .Image && d.dst == full && d.alpha >= 1.0 && d.opaque && d.radius == 0.0 && d.ou == 0.0 && d.ov == 0.0 && d.xu == 1.0 && d.yv == 1.0 && d.xv == 0.0 && d.yu == 0.0
+    if !plain || !c.buffers.ok(b) || c.outputs.items[i].transform != 0 { return false }
+    let k = ix(b)
+    let m = c.outputs.items[i].mode
+    if !(c.buffers.items[k].kind is .Dma) || c.buffers.items[k].w != m.w || c.buffers.items[k].h != m.h || c.buffers.items[k].fb < 0 { return false }
+    if c.outputs.items[i].direct == b && !c.outputs.items[i].busy {
+        // Same picture still showing; nothing to do until a new buffer comes.
+        c.outputs.items[i].due = now_ns() + period(c, o)
+        return true
+    }
+    if c.buffers.items[k].fb == 0 {
+        let f = c.buffers.items[k].format
+        let fb = make_fb(c.drm.fd, m.w, m.h, if f == FMT_ARGB { FMT_XRGB } else if f == FMT_ABGR { FMT_XBGR } else { f }, c.buffers.items[k].modifier, c.buffers.items[k].planes)
+        c.buffers.items[k].fb = if fb == 0 { -1 } else { fb.to_i64() }
+        if fb == 0 { return false }
+    }
+    if !flip(mut c, o, c.buffers.items[k].fb.to_u32()) {
+        c.buffers.items[k].fb = -1
+        return false
+    }
+    c.outputs.items[i].busy = true
+    c.outputs.items[i].next = 0
+    c.outputs.items[i].direct_next = b
+    c.outputs.items[i].veiled = false
+    true
+}
+
+/// Page flips that completed.
+pub fn read_drm(mut c: Comp) needs { Sys, std.Unsafe } {
+    let mem = C.malloc(4096)
+    let n = C.read_raw(c.drm.fd, mem, 4096)
+    let at: u64 = 0
+    while n > 0 && at + 8 <= n.to_u64() {
+        let e = mem + at
+        at += rd32(e + 4).to_u64()
+        if rd32(e + 4) == 0 { break }
+        if rd32(e) != 2 { continue }
+        let o = rd64(e + 8).to_u32()
+        if c.outputs.ok(o) { flipped(mut c, o, rd32(e + 16).to_u64() * 1000000000 + rd32(e + 20).to_u64() * 1000, rd32(e + 24).to_u64()) }
+    }
+    C.free(mem)
+}
+priv fn flipped(mut c: Comp, o: u32, at: u64, seq: u64) needs { Sys, std.Unsafe } {
+    let i = ix(o)
+    if !c.outputs.items[i].busy { return }
+    let shown = c.outputs.items[i].next
+    for k in 0..c.outputs.items[i].chain.len() { if k + 1 != shown { c.outputs.items[i].chain[k].busy = false } }
+    let old = c.outputs.items[i].direct
+    c.outputs.items[i].direct = c.outputs.items[i].direct_next
+    c.outputs.items[i].direct_next = 0
+    if c.buffers.ok(old) && old != c.outputs.items[i].direct && c.buffers.items[ix(old)].uses == 0 && !on_scanout(c, old) { ev(mut c, c.buffers.items[ix(old)].r, WL_BUFFER_E_RELEASE, []) }
+    let quiet = true
+    for x in c.outputs.all() { if x != o && c.outputs.items[ix(x)].busy { quiet = false } }
+    if quiet { for fb in std.mem.replace(mut c.drm.trash, []) { let _ = Kms.remove_fb(c.drm.fd, fb) } }
+    // vsync | hw_clock | hw_completion, and zero_copy for direct scanout
+    presented(mut c, o, at, seq, if c.outputs.items[i].direct != 0 { 15 } else { 7 })
+}
+
+pub fn power_drm(mut c: Comp, o: u32, on: bool) needs { Sys, std.Unsafe } {
+    let i = ix(o)
+    if !c.drm.active { return }
+    if !c.outputs.items[i].enabled { let _ = Kms.set_crtc(c.drm.fd, c.outputs.items[i].crtc, 0, 0, 0, 0, 0, 0) } else if c.outputs.items[i].dpms_prop != 0 { let _ = Kms.set_property(c.drm.fd, c.outputs.items[i].connector, c.outputs.items[i].dpms_prop, if on { 0 } else { 3 }) }
+    if !on { for k in 0..c.outputs.items[i].chain.len() { c.outputs.items[i].chain[k].busy = k + 1 == c.outputs.items[i].next } }
+}
+pub fn gamma_drm(c: Comp, o: u32, mem: u64) -> bool needs { Sys } {
+    let n = c.outputs.items[ix(o)].gamma_size
+    let step = n.to_u64() * 2
+    !c.drm.active || Kms.set_gamma(c.drm.fd, c.outputs.items[ix(o)].crtc, n, mem, mem + step, mem + 2 * step) == 0
+}
+
+// ---- hardware cursor ----
+
+priv fn make_cursors(mut c: Comp) needs { Sys, std.Unsafe } {
+    let mem = zalloc(16)
+    if Kms.get_cap(c.drm.fd, 8, mem) == 0 && rd64(mem) > 0 { c.drm.cursor_w = rd64(mem).to_i32() }
+    if Kms.get_cap(c.drm.fd, 9, mem) == 0 && rd64(mem) > 0 { c.drm.cursor_h = rd64(mem).to_i32() }
+    let w = c.drm.cursor_w
+    let h = c.drm.cursor_h
+    for _ in 0..2 {
+        // Cursor planes read plain rows of pixels.
+        let bo = Gbm.bo_create_mods(c.gl.gbm, w.to_u32(), h.to_u32(), FMT_ARGB, [0u64], 1, 4)
+        if bo == 0 { bo = Gbm.bo_create(c.gl.gbm, w.to_u32(), h.to_u32(), FMT_ARGB, 20) }
+        if bo == 0 { break }
+        let planes = bo_planes(bo)
+        let image = dmabuf_image(c, w, h, FMT_ARGB, 0, planes)
+        let known = planes.len() == 1 && Kms.prime_to_handle(c.drm.fd, planes[0].fd, mem) == 0
+        for p in planes { let _ = C.close(p.fd) }
+        if image == 0 || !known { break }
+        let ids: [u32; 1] = [0]
+        Gles.gen_textures(1, mut ids)
+        Gles.bind_texture(TEX_2D, ids[0])
+        tex_params(TEX_2D)
+        Ext.image_target_texture(c.gl.f_image, TEX_2D, image)
+        c.drm.cursors.push(CursorBo { bo, tex: ids[0], fbo: fbo_for(ids[0]), handle: rd32(mem) })
+    }
+    C.free(mem)
+    c.drm.cursor_soft = c.drm.cursors.len() < 2
+}
+/// Draws the current pointer into the cursor plane, or falls back to drawing it in the frame.
+pub fn sync_cursor(mut c: Comp) needs { Sys, std.Unsafe } {
+    if !c.drm.cursor_dirty || !c.drm.active || c.drm.cursors.len() < 2 { return }
+    c.drm.cursor_dirty = false
+    let o = pointer_output(c)
+    if !c.outputs.ok(o) || !c.outputs.items[ix(o)].enabled { return }
+    let was = c.drm.cursor_soft
+    let draws = cursor_draws(mut c, o)
+    let hidden = draws.len() == 0
+    let box = Rect {}
+    for d in draws { box = if box.empty() { d.dst } else { box.join(d.dst) } }
+    let w = c.drm.cursor_w
+    let h = c.drm.cursor_h
+    c.drm.cursor_soft = !hidden && (box.w > w || box.h > h || box.w > h || box.h > w)
+    if c.drm.cursor_soft != was { dirty_all(mut c) }
+    if hidden || c.drm.cursor_soft {
+        hide_cursor(mut c)
+        return
+    }
+    let full = output_rect(c, o)
+    let k = c.outputs.items[ix(o)].scale
+    let px = (c.seat.x - full.x.to_f64()) * k
+    let py = (c.seat.y - full.y.to_f64()) * k
+    for i in 0..draws.len() { draws[i].dst = draws[i].dst.shift(0 - box.x, 0 - box.y) }
+    let t = c.outputs.items[ix(o)].transform
+    let turn = if t % 2 == 1 { turn_of(t, h, w) } else { turn_of(t, w, h) }
+    let (hx, hy) = turn.point(px - box.x.to_f64(), py - box.y.to_f64())
+    c.drm.hot_x = hx
+    c.drm.hot_y = hy
+    c.drm.cursor_at = (c.drm.cursor_at + 1) % c.drm.cursors.len()
+    let b = c.drm.cursors[c.drm.cursor_at]
+    paint(mut c, Canvas { fbo: b.fbo, tex: b.tex, w, h, turn, out: 0 }, draws, [if t % 2 == 1 { Rect { w: h, h: w } } else { Rect { w, h } }], Rgba {})
+    // The cursor plane doesn't wait for the GPU.
+    Gles.finish()
+    for x in c.outputs.all() { c.outputs.items[ix(x)].cursor_visible = false }
+    move_drm_cursor(mut c)
+}
+priv fn hide_cursor(mut c: Comp) needs { Sys } {
+    for o in c.outputs.all() {
+        let _ = Kms.set_cursor(c.drm.fd, c.outputs.items[ix(o)].crtc, 0, 0, 0, 0, 0)
+        c.outputs.items[ix(o)].cursor_visible = false
+    }
+}
+pub fn move_drm_cursor(mut c: Comp) needs { Sys, std.Unsafe } {
+    if !c.drm.active || c.drm.cursor_soft || c.drm.cursors.len() < 2 { return }
+    if c.seat.cursor is .Hidden && c.seat.cursor_force.is_empty() { return }
+    let here = pointer_output(c)
+    let b = c.drm.cursors[c.drm.cursor_at]
+    for o in c.outputs.all() {
+        let i = ix(o)
+        if !c.outputs.items[i].enabled || !c.outputs.items[i].on || c.outputs.items[i].needs_modeset { continue }
+        if o != here {
+            if c.outputs.items[i].cursor_visible {
+                let _ = Kms.set_cursor(c.drm.fd, c.outputs.items[i].crtc, 0, 0, 0, 0, 0)
+                c.outputs.items[i].cursor_visible = false
+                // Its picture was made for that screen's scale and rotation.
+                c.drm.cursor_dirty = true
+            }
+            continue
+        }
+        let (w, h) = c.outputs.items[i].pixels()
+        let k = c.outputs.items[i].scale
+        let (x, y) = turn_of(c.outputs.items[i].transform, w, h).point((c.seat.x - c.outputs.items[i].x.to_f64()) * k, (c.seat.y - c.outputs.items[i].y.to_f64()) * k)
+        let _ = Kms.move_cursor(c.drm.fd, c.outputs.items[i].crtc, round_i(x - c.drm.hot_x), round_i(y - c.drm.hot_y))
+        if !c.outputs.items[i].cursor_visible {
+            if Kms.set_cursor(c.drm.fd, c.outputs.items[i].crtc, b.handle, c.drm.cursor_w.to_u32(), c.drm.cursor_h.to_u32(), 0, 0) != 0 {
+                c.drm.cursor_soft = true
+                dirty_all(mut c)
+                return
+            }
+            c.outputs.items[i].cursor_visible = true
+        }
+    }
+}
+
+// ---- switching consoles ----
+
+pub fn read_seat(mut c: Comp) needs { Sys, std.Unsafe } {
+    if Seatd.dispatch(c.drm.seat, 0) < 0 {
+        log("lost the seat")
+        c.running = false
+        return
+    }
+    let on = rd32(c.drm.shared) != 0
+    if on == c.drm.active { return }
+    c.drm.active = on
+    if !on {
+        Input.suspend(c.drm.input)
+        release_keys(mut c)
+        for o in c.outputs.all() { c.outputs.items[ix(o)].busy = false }
+        let _ = Seatd.disable_seat(c.drm.seat)
+        return
+    }
+    let _ = Input.resume(c.drm.input)
+    woke(mut c)
+}
+/// Someone else had the screens, or the machine slept: set everything up again.
+pub fn woke(mut c: Comp) needs { Sys, std.Unsafe } {
+    if !(c.backend is .Drm) { return }
+    for o in c.outputs.all() {
+        let i = ix(o)
+        c.outputs.items[i].needs_modeset = true
+        c.outputs.items[i].busy = false
+        c.outputs.items[i].prev = []
+        for k in 0..c.outputs.items[i].chain.len() { c.outputs.items[i].chain[k].busy = false }
+    }
+    c.drm.cursor_dirty = true
+    scan_outputs(mut c)
+    activity(mut c)
+    dirty_all(mut c)
+}
+pub fn read_udev(mut c: Comp) needs { Sys, std.Unsafe } {
+    let d = Udev.monitor_receive(c.drm.monitor)
+    if d == 0 { return }
+    let _ = Udev.device_unref(d)
+    if c.drm.active { scan_outputs(mut c) }
+}

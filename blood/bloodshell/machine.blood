@@ -1,0 +1,224 @@
+/// What the system bus knows: battery, network, Bluetooth and the power profile.
+namespace bloodshell
+
+@derive(Copy)
+pub struct Battery { present: bool = false, percent: i64 = 0, charging: bool = false }
+pub struct Network {
+    /// The Wi-Fi card, empty without one.
+    card: str = ""
+    wifi: bool = false
+    /// Name of the network the card is on.
+    ssid: str = ""
+    online: bool = false
+}
+pub struct Gadget { path: str, name: str, connected: bool }
+pub struct Bluetooth { adapter: str = "", on: bool = false, gadgets: Vec<Gadget> }
+/// What airplane mode turns back on when it ends.
+@derive(Copy)
+pub struct Airplane { on: bool = false, wifi: bool = true, bluetooth: bool = true }
+
+/// The question a pending call asked.
+enum Ask { Battery, Network, Card(str), Wifi, Ssid, Bluetooth, Profile }
+
+pub struct Machine {
+    bus: dbus.Conn
+    asks: Map<u32, Ask>
+    battery: Battery
+    network: Network
+    bluetooth: Bluetooth
+    /// "power-saver", "balanced" or "performance"; empty when the machine has no profiles.
+    profile: str = ""
+    airplane: Airplane
+}
+
+const NM: str = "org.freedesktop.NetworkManager"
+const NM_DEVICE: str = "org.freedesktop.NetworkManager.Device"
+const NM_WIFI: str = "org.freedesktop.NetworkManager.Device.Wireless"
+const BLUEZ: str = "org.bluez"
+const BLUEZ_ADAPTER: str = "org.bluez.Adapter1"
+const BLUEZ_DEVICE: str = "org.bluez.Device1"
+const UPOWER: str = "org.freedesktop.UPower"
+const PROFILES: str = "net.hadess.PowerProfiles"
+
+priv fn at(dest: str, path: str, iface: str) -> dbus.Target { dbus.Target { dest: dest.clone(), path: path.clone(), iface: iface.clone() } }
+priv fn network() -> dbus.Target { at(NM, "/org/freedesktop/NetworkManager", NM) }
+priv fn display_battery() -> dbus.Target { at(UPOWER, "/org/freedesktop/UPower/devices/DisplayDevice", "org.freedesktop.UPower.Device") }
+priv fn profiles() -> dbus.Target { at(PROFILES, "/net/hadess/PowerProfiles", PROFILES) }
+
+pub fn Machine.open() -> Machine needs { Sys, std.Unsafe } {
+    let m = Machine { bus: dbus.Conn.system(), asks: Map.new(), battery: Battery {}, network: Network {}, bluetooth: Bluetooth { gadgets: [] }, airplane: Airplane {} }
+    // Signal strength and scan results change all the time and aren't shown, so they aren't asked for.
+    for about in [display_battery().iface, NM, NM_WIFI, BLUEZ_ADAPTER, BLUEZ_DEVICE, PROFILES] {
+        m.bus.listen("interface='${dbus.PROPS}',member='PropertiesChanged',arg0='$about'")
+    }
+    for name in [NM, BLUEZ, UPOWER, PROFILES] { m.bus.listen("sender='${dbus.BUS}',member='NameOwnerChanged',arg0='$name'") }
+    m.bus.listen("sender='$BLUEZ',interface='org.freedesktop.DBus.ObjectManager'")
+    m.bus.listen("sender='$NM',interface='$NM',member='DeviceAdded'")
+    m.bus.listen("sender='$NM',interface='$NM',member='DeviceRemoved'")
+    for name in [NM, BLUEZ, UPOWER, PROFILES] { m.refresh(name) }
+    m
+}
+priv fn Machine.want(mut m: Machine, serial: u32, move ask: Ask) { if serial != 0 { m.asks.insert(serial, move ask) } }
+/// Asks a service for everything shown about it.
+priv fn Machine.refresh(mut m: Machine, name: str) needs { Sys, std.Unsafe } {
+    match name {
+        x if x == NM => { let s = m.bus.get_all(network()); m.want(s, .Network) }
+        x if x == BLUEZ => { let s = m.bus.call(at(BLUEZ, "/", "org.freedesktop.DBus.ObjectManager"), "GetManagedObjects", []); m.want(s, .Bluetooth) }
+        x if x == UPOWER => { let s = m.bus.get_all(display_battery()); m.want(s, .Battery) }
+        x if x == PROFILES => { let s = m.bus.get(profiles(), "ActiveProfile"); m.want(s, .Profile) }
+        _ => ()
+    }
+}
+priv fn Machine.forget(mut m: Machine, name: str) {
+    match name {
+        x if x == NM => m.network = Network {}
+        x if x == BLUEZ => m.bluetooth = Bluetooth { gadgets: [] }
+        x if x == UPOWER => m.battery = Battery {}
+        x if x == PROFILES => m.profile = ""
+        _ => ()
+    }
+}
+
+/// What the taskbar and the control centre show, to tell whether a message changed any of it.
+fn Machine.shown(m: Machine) -> str {
+    let names = [g.name.clone() for g in m.bluetooth.gadgets if g.connected]
+    "${m.battery.present} ${m.battery.percent} ${m.battery.charging} ${m.network.card} ${m.network.wifi} ${m.network.ssid} ${m.network.online} ${m.bluetooth.adapter} ${m.bluetooth.on} ${std.text.join(names, ",")} ${m.profile} ${m.airplane.on}"
+}
+/// Handles what arrived; true when something on screen has to change.
+pub fn Machine.read(mut m: Machine) -> bool needs { Sys, std.Unsafe } {
+    let was = m.shown()
+    for msg in m.bus.read() {
+        if msg.answers != 0 {
+            if m.asks.remove(msg.answers) is .Some(ask) { if msg.kind == .Reply { m.answer(ask, msg.arg(0)) } }
+        } else if msg.kind == .Signal { m.heard(msg) }
+    }
+    if m.airplane.on && (m.network.wifi || m.bluetooth.on) && m.asks.len() == 0 { m.airplane.on = false }
+    m.shown() != was
+}
+priv fn Machine.heard(mut m: Machine, msg: dbus.Msg) needs { Sys, std.Unsafe } {
+    match msg.member {
+        "NameOwnerChanged" => if msg.arg(2).text().is_empty() { m.forget(msg.arg(0).text()) } else { m.refresh(msg.arg(0).text()) }
+        "DeviceAdded" | "DeviceRemoved" => m.refresh(NM)
+        "InterfacesAdded" | "InterfacesRemoved" => m.refresh(BLUEZ)
+        "PropertiesChanged" => match msg.arg(0).text() {
+            x if x == NM => m.network_props(msg.arg(1))
+            x if x == NM_WIFI => if msg.path == m.network.card { m.wifi_props(msg.arg(1)) }
+            x if x == BLUEZ_ADAPTER => if msg.path == m.bluetooth.adapter { m.adapter_props(msg.arg(1)) }
+            x if x == BLUEZ_DEVICE => m.gadget_props(msg.path, msg.arg(1))
+            x if x == PROFILES => msg.arg(1).each { k, v => if k == "ActiveProfile" { m.profile = v.text() } }
+            _ => m.battery_props(msg.arg(1))
+        }
+        _ => ()
+    }
+}
+priv fn Machine.answer(mut m: Machine, ask: Ask, v: dbus.Value) needs { Sys, std.Unsafe } {
+    match ask {
+        .Battery => m.battery_props(v)
+        .Profile => m.profile = v.text()
+        .Network => {
+            m.network_props(v)
+            let paths: Vec<str> = []
+            v.each { k, x => if k == "Devices" { paths = x.texts() } }
+            if !paths.contains(m.network.card) {
+                m.network.card = ""
+                m.network.ssid = ""
+            }
+            for p in paths { let s = m.bus.get(at(NM, p, NM_DEVICE), "DeviceType"); m.want(s, .Card(p.clone())) }
+        }
+        // NM_DEVICE_TYPE_WIFI
+        .Card(path) => if v.int() == 2 && (m.network.card.is_empty() || m.network.card == path) {
+            m.network.card = path.clone()
+            let s = m.bus.get_all(at(NM, path, NM_WIFI))
+            m.want(s, .Wifi)
+        }
+        .Wifi => m.wifi_props(v)
+        .Ssid => m.network.ssid = match v {
+            .Variant(b) => match b[0] { .Bytes(raw) => std.text.from_utf8_lossy(raw), _ => "" }
+            _ => ""
+        }
+        .Bluetooth => {
+            m.bluetooth = Bluetooth { gadgets: [] }
+            v.each { path, ifaces => ifaces.each { iface, props =>
+                if iface == BLUEZ_ADAPTER && m.bluetooth.adapter.is_empty() {
+                    m.bluetooth.adapter = path.clone()
+                    m.adapter_props(props)
+                }
+                if iface == BLUEZ_DEVICE {
+                    m.bluetooth.gadgets.push(Gadget { path: path.clone(), name: "", connected: false })
+                    m.gadget_props(path, props)
+                }
+            } }
+        }
+    }
+}
+priv fn Machine.battery_props(mut m: Machine, v: dbus.Value) {
+    v.each { k, x => match k {
+        "IsPresent" => m.battery.present = x.truth()
+        "Percentage" => m.battery.percent = x.num().round().to_i64()
+        // Charging or full
+        "State" => m.battery.charging = x.int() == 1 || x.int() == 4
+        _ => ()
+    } }
+}
+priv fn Machine.network_props(mut m: Machine, v: dbus.Value) {
+    v.each { k, x => match k {
+        "WirelessEnabled" => m.network.wifi = x.truth()
+        // NM_STATE_CONNECTED_LOCAL and better
+        "State" => m.network.online = x.int() >= 50
+        _ => ()
+    } }
+}
+priv fn Machine.wifi_props(mut m: Machine, v: dbus.Value) needs { Sys, std.Unsafe } {
+    let point = ""
+    v.each { k, x => if k == "ActiveAccessPoint" { point = x.text() } }
+    if point == "/" { m.network.ssid = "" } else if !point.is_empty() {
+        let s = m.bus.get(at(NM, point, "org.freedesktop.NetworkManager.AccessPoint"), "Ssid")
+        m.want(s, .Ssid)
+    }
+}
+priv fn Machine.adapter_props(mut m: Machine, v: dbus.Value) {
+    v.each { k, x => if k == "Powered" { m.bluetooth.on = x.truth() } }
+}
+priv fn Machine.gadget_props(mut m: Machine, path: str, v: dbus.Value) {
+    for g in mut m.bluetooth.gadgets {
+        if g.path != path { continue }
+        v.each { k, x => if k == "Connected" { g.connected = x.truth() } else if k == "Alias" { g.name = x.text() } }
+    }
+}
+
+// ---- switches ----
+
+pub fn Machine.set_wifi(mut m: Machine, on: bool) needs { Sys, std.Unsafe } {
+    let _ = m.bus.set(network(), "WirelessEnabled", .Bool(on))
+}
+pub fn Machine.set_bluetooth(mut m: Machine, on: bool) needs { Sys, std.Unsafe } {
+    if !m.bluetooth.adapter.is_empty() { let _ = m.bus.set(at(BLUEZ, m.bluetooth.adapter, BLUEZ_ADAPTER), "Powered", .Bool(on)) }
+}
+/// Turns every radio off, and back to how they were.
+pub fn Machine.set_airplane(mut m: Machine, on: bool) needs { Sys, std.Unsafe } {
+    if on {
+        m.airplane = Airplane { on: true, wifi: m.network.wifi, bluetooth: m.bluetooth.on }
+        m.set_wifi(false)
+        m.set_bluetooth(false)
+        // Counts as pending until the radios are off, so their old state doesn't end airplane mode.
+        m.refresh(NM)
+        m.refresh(BLUEZ)
+    } else {
+        let back = m.airplane
+        m.airplane.on = false
+        if back.wifi { m.set_wifi(true) }
+        if back.bluetooth { m.set_bluetooth(true) }
+    }
+}
+pub fn Machine.set_saver(mut m: Machine, on: bool) needs { Sys, std.Unsafe } {
+    let _ = m.bus.set(profiles(), "ActiveProfile", .Str(if on { "power-saver" } else { "balanced" }))
+}
+/// Second line of the Wi-Fi tile.
+pub fn Machine.wifi_label(m: Machine) -> str {
+    if !m.network.wifi { "Off" } else if m.network.ssid.is_empty() { "Not connected" } else { m.network.ssid.clone() }
+}
+/// Second line of the Bluetooth tile: what is connected.
+pub fn Machine.bluetooth_label(m: Machine) -> str {
+    let names = [g.name.clone() for g in m.bluetooth.gadgets if g.connected]
+    if !m.bluetooth.on { "Off" } else if names.len() == 1 { names[0].clone() } else if names.is_empty() { "Not connected" } else { "${names.len()} devices" }
+}

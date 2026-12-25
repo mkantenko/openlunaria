@@ -1,0 +1,707 @@
+/// Everything the compositor knows. One `Comp` value is passed by `mut` to every handler;
+/// things refer to each other by `Slab` handles, never by reference.
+namespace lunaria
+
+/// A client's object, as the target of an event.
+@derive(Copy, Eq)
+pub struct Res { cl: u32 = 0, id: u32 = 0, ver: u32 = 0 }
+
+/// What an object id of one client stands for. `h` is a handle whose table depends on `iface`.
+@derive(Copy)
+pub struct Obj { used: bool = false, iface: u32 = 0, ver: u32 = 0, h: u32 = 0, aux: u32 = 0 }
+
+pub struct Client {
+    fd: i32 = -1
+    inbuf: std.bytes.Bytes
+    in_fds: Vec<i32>
+    out: std.bytes.Bytes
+    out_fds: Vec<i32>
+    objs: Vec<Obj>
+    server_objs: Vec<Obj>
+    dying: bool = false
+    waiting_write: bool = false
+}
+
+@derive(Copy)
+pub struct Global { iface: u32, ver: u32, h: u32, live: bool }
+
+// ---- buffers and textures ----
+
+/// A GL texture, shared by the buffers and surfaces that show it.
+@derive(Copy)
+pub struct Tex {
+    gl: u32 = 0
+    image: u64 = 0
+    w: i32 = 0
+    h: i32 = 0
+    external: bool = false
+    /// The format has an alpha channel.
+    alpha: bool = true
+    refs: u32 = 0
+}
+
+@derive(Copy)
+pub struct Pool { fd: i32 = -1, size: i32 = 0, refs: u32 = 0 }
+
+@derive(Copy, Eq)
+pub enum BufKind { Shm, Dma, Pixel }
+
+pub struct Buffer {
+    r: Res
+    kind: BufKind
+    pool: u32 = 0
+    offset: i32 = 0
+    w: i32 = 0
+    h: i32 = 0
+    stride: i32 = 0
+    /// DRM fourcc.
+    format: u32 = 0
+    tex: u32 = 0
+    color: Rgba
+    /// Planes of a dmabuf, for direct scanout and capture: fd, offset, stride per plane.
+    planes: Vec<Plane>
+    modifier: u64 = 0
+    /// KMS framebuffer made for direct scanout; -1 when that failed.
+    fb: i64 = 0
+    /// Surfaces showing it now.
+    uses: u32 = 0
+}
+@derive(Copy)
+pub struct Plane { fd: i32, offset: u32, stride: u32 }
+
+pub struct DmaParams { planes: Vec<Plane>, seen: Vec<u32>, modifier: u64 = 0, used: bool = false }
+
+// ---- surfaces ----
+
+@derive(Copy, Eq)
+pub enum Role { None, Toplevel, Popup, Sub, Layer, Lock, Cursor, DragIcon, InputPopup }
+
+pub const SET_BUFFER: u32 = 1
+pub const SET_SCALE: u32 = 2
+pub const SET_TRANSFORM: u32 = 4
+pub const SET_OPAQUE: u32 = 8
+pub const SET_INPUT: u32 = 16
+pub const SET_SRC: u32 = 32
+pub const SET_DST: u32 = 64
+pub const SET_ALPHA: u32 = 128
+pub const SET_BLUR: u32 = 256
+
+/// Double-buffered surface state; `set` says which fields changed.
+pub struct SState {
+    set: u32 = 0
+    /// 0 detaches.
+    buf: u32 = 0
+    dx: i32 = 0
+    dy: i32 = 0
+    scale: i32 = 1
+    transform: u32 = 0
+    dmg: Rect
+    dmg_buf: Rect
+    opaque: Vec<RegionOp>
+    input: Vec<RegionOp>
+    input_all: bool = true
+    src: RectF
+    dst_w: i32 = -1
+    dst_h: i32 = -1
+    alpha: f32 = 1.0
+    blur: BlurWish
+    frames: Vec<u32>
+    feedback: Vec<u32>
+}
+pub fn SState.new() -> SState {
+    SState { dmg: Rect {}, dmg_buf: Rect {}, opaque: [], input: [], src: RectF { w: -1.0 }, blur: BlurWish.new(), frames: [], feedback: [] }
+}
+
+/// Blur a client asked for behind its surface.
+pub struct BlurWish { on: bool = false, all: bool = false, zone: Vec<RegionOp> }
+pub fn BlurWish.new() -> BlurWish { BlurWish { zone: [] } }
+
+pub struct Surface {
+    r: Res
+    role: Role
+    /// Handle of the role's own state.
+    rh: u32 = 0
+    pend: SState
+    /// State a synchronized subsurface committed, waiting for its parent.
+    cached: SState
+    tex: u32 = 0
+    buf: u32 = 0
+    solid: Option<Rgba>
+    buf_w: i32 = 0
+    buf_h: i32 = 0
+    scale: i32 = 1
+    transform: u32 = 0
+    src: RectF
+    dst_w: i32 = -1
+    dst_h: i32 = -1
+    /// Logical size; zero without content.
+    w: i32 = 0
+    h: i32 = 0
+    alpha: f32 = 1.0
+    opaque: Vec<RegionOp>
+    input: Vec<RegionOp>
+    input_all: bool = true
+    blur: BlurWish
+    frames: Vec<u32>
+    feedback: Vec<u32>
+    /// Subsurfaces in stacking order, bottom first; 0 stands for the surface itself.
+    kids: Vec<u32>
+    pend_kids: Vec<u32>
+    parent: u32 = 0
+    sx: i32 = 0
+    sy: i32 = 0
+    pend_sx: i32 = 0
+    pend_sy: i32 = 0
+    sync: bool = true
+    /// Counts content changes.
+    seq: u64 = 0
+    /// Area changed since `seq` last moved, in surface coordinates.
+    damage: Rect
+    viewport: u32 = 0
+    fractional: u32 = 0
+    alpha_obj: u32 = 0
+    sent_scale: f64 = 0.0
+    outputs: Vec<u32>
+    idle_inhibitors: u32 = 0
+}
+
+// ---- shells ----
+
+pub struct XdgSurf {
+    r: Res
+    surf: u32
+    window: u32 = 0
+    popup: u32 = 0
+    geom: Rect
+    pend_geom: Rect
+    has_geom: bool = false
+    /// The first commit was answered with a configure.
+    configured: bool = false
+    acked: u32 = 0
+    last_serial: u32 = 0
+    wants_configure: bool = false
+}
+
+@derive(Copy, Eq)
+pub struct Conf { w: i32 = 0, h: i32 = 0, states: u32 = 0 }
+
+@derive(Copy, Eq)
+pub enum AnimKind { Open, Restore, Tween }
+
+@derive(Copy)
+pub struct Anim { kind: AnimKind, from: RectF, start: u64, dur: u64 }
+
+@derive(Copy, Eq)
+pub enum Snap { None, Left, Right, TopLeft, TopRight, BottomLeft, BottomRight }
+
+pub struct Window {
+    /// Stable number for IPC.
+    id: u64
+    r: Res
+    xdg: u32
+    surf: u32
+    title: str = ""
+    app_id: str = ""
+    parent: u32 = 0
+    min_w: i32 = 0
+    min_h: i32 = 0
+    max_w: i32 = 0
+    max_h: i32 = 0
+    /// Top-left of the content (not the titlebar) in global coordinates.
+    x: i32 = 0
+    y: i32 = 0
+    out: u32 = 0
+    placed: bool = false
+    minimized: bool = false
+    maximized: bool = false
+    fullscreen: bool = false
+    snap: Snap = .None
+    /// Content geometry to return to on unmaximize, unsnap or unfullscreen.
+    restore: Option<Rect>
+    minimize_rect: Option<Rect>
+    conf: Conf
+    sent: Conf
+    sent_any: bool = false
+    activated: bool = false
+    resizing: bool = false
+    /// Edges of the running (or just finished) resize and where it began.
+    resize_edges: u32 = 0
+    resize_from: Rect
+    resize_ending: bool = false
+    /// Where to go once the client has answered the configure with this serial; 0 when settled.
+    move_serial: u32 = 0
+    move_x: i32 = 0
+    move_y: i32 = 0
+    /// Size to centre in the usable area on the next commit, after leaving a state it was born in.
+    recenter: bool = false
+    server_deco: bool = false
+    deco: u32 = 0
+    anim: Option<Anim>
+    title_tex: u32 = 0
+    title_key: str = ""
+    title_w: i32 = 0
+    wlr_handles: Vec<Res>
+    ext_handles: Vec<Res>
+    commit_seq: u64 = 0
+    modal: bool = false
+}
+
+/// The last picture of a closed or minimized window, shrinking away.
+pub struct Ghost { id: u64, tex: u32, from: RectF, to: RectF, start: u64, dur: u64, out: u32 }
+
+@derive(Copy)
+pub struct Positioner {
+    w: i32 = 0
+    h: i32 = 0
+    anchor: Rect
+    edge: u32 = 0
+    gravity: u32 = 0
+    adjust: u32 = 0
+    dx: i32 = 0
+    dy: i32 = 0
+}
+
+pub struct Popup {
+    r: Res
+    xdg: u32
+    surf: u32
+    /// Surface it belongs to: a toplevel, another popup or a layer surface.
+    parent: u32
+    /// Position of its geometry relative to the parent's geometry.
+    rect: Rect
+    pos: Positioner
+    grab: bool = false
+    mapped: bool = false
+}
+
+pub struct LayerSurf {
+    r: Res
+    surf: u32
+    out: u32
+    ns: str
+    layer: u32
+    pend: LayerState
+    cur: LayerState
+    /// Global position and size as arranged.
+    rect: Rect
+    sent_w: i32 = -1
+    sent_h: i32 = -1
+    serial: u32 = 0
+    configured: bool = false
+    mapped: bool = false
+    born: u64 = 0
+    made: u64 = 0
+}
+@derive(Copy, Eq)
+pub struct LayerState {
+    layer: u32 = 0
+    w: i32 = 0
+    h: i32 = 0
+    anchor: u32 = 0
+    zone: i32 = 0
+    edge: u32 = 0
+    top: i32 = 0
+    right: i32 = 0
+    bottom: i32 = 0
+    left: i32 = 0
+    keyboard: u32 = 0
+}
+
+@derive(Copy)
+pub struct LockSurf { r: Res, surf: u32, out: u32, sent_w: i32 = -1, sent_h: i32 = -1 }
+
+// ---- outputs ----
+
+@derive(Copy, Eq)
+pub struct Mode { w: i32 = 0, h: i32 = 0, refresh: i32 = 60000, preferred: bool = false }
+
+pub struct Output {
+    name: str
+    make: str = "Unknown"
+    model: str = "Unknown"
+    /// Global logical position.
+    x: i32 = 0
+    y: i32 = 0
+    mode: Mode
+    modes: Vec<Mode>
+    scale: f64 = 1.0
+    transform: u32 = 0
+    mm_w: i32 = 0
+    mm_h: i32 = 0
+    enabled: bool = true
+    /// Powered; off while idle.
+    on: bool = true
+    /// Logical rectangle left over by panels.
+    usable: Rect
+    global: u32 = 0
+    res: Vec<Res>
+    xdg_res: Vec<Res>
+    chain: Vec<SwapBuf>
+    front: u64 = 0
+    dirty: bool = true
+    /// A frame is on its way to the screen.
+    busy: bool = false
+    prev: Vec<Draw>
+    /// Presentation feedback for the frame on its way.
+    feedback: Vec<Res>
+    /// When the next repaint should start (0: as soon as possible).
+    due: u64 = 0
+    last_present: u64 = 0
+    frame_seq: u64 = 0
+    /// The last painted frame showed the lock screen.
+    veiled: bool = false
+    // hardware
+    crtc: u32 = 0
+    connector: u32 = 0
+    crtc_index: u32 = 0
+    drm_modes: Vec<std.bytes.Bytes>
+    needs_modeset: bool = true
+    gamma_size: u32 = 0
+    gamma: Res
+    /// Tables of the client that controls gamma, applied again after a mode change.
+    gamma_table: u64 = 0
+    /// Modifiers the screen's plane can show.
+    plane_mods: Vec<u64>
+    dpms_prop: u32 = 0
+    /// Image on its way to the screen.
+    next: u64 = 0
+    /// Headless: when the frame counts as shown.
+    flip_at: u64 = 0
+    cursor_visible: bool = false
+    /// Client buffer scanned out directly, bypassing composition.
+    direct: u32 = 0
+    direct_next: u32 = 0
+}
+
+/// One image of an output's swapchain.
+pub struct SwapBuf {
+    bo: u64
+    tex: u32
+    image: u64
+    fbo: u32
+    /// KMS framebuffer.
+    fb: u32 = 0
+    /// The host's wl_buffer when nested.
+    host: u32 = 0
+    busy: bool = false
+    /// Area that changed since this image was last painted.
+    stale: Vec<Rect>
+}
+
+/// Physical size after rotation, before scaling: the space drawing happens in.
+pub fn Output.pixels(o: Output) -> (i32, i32) {
+    if o.transform % 2 == 1 { (o.mode.h, o.mode.w) } else { (o.mode.w, o.mode.h) }
+}
+/// Global logical rectangle.
+pub fn Output.rect(o: Output) -> Rect {
+    let (w, h) = o.pixels()
+    Rect { x: o.x, y: o.y, w: round_i(w.to_f64() / o.scale), h: round_i(h.to_f64() / o.scale) }
+}
+
+// ---- drawing ----
+
+@derive(Copy, Eq)
+pub enum DrawKind { Image, Solid, Shadow, Ring, Blur }
+
+/// One quad, in physical output pixels. `id` ties it to the same thing in the previous frame.
+@derive(Copy, Eq)
+pub struct Draw {
+    kind: DrawKind = .Image
+    id: u64 = 0
+    seq: u64 = 0
+    dst: Rect
+    tex: u32 = 0
+    external: bool = false
+    opaque: bool = false
+    alpha: f32 = 1.0
+    color: Rgba
+    // texture coordinate = o + x * dx + y * dy, for x and y from 0 to 1 across `dst`
+    ou: f32 = 0.0
+    ov: f32 = 0.0
+    xu: f32 = 1.0
+    xv: f32 = 0.0
+    yu: f32 = 0.0
+    yv: f32 = 1.0
+    /// Rounded mask; radius 0 with an empty rectangle means none.
+    clip: Rect
+    radius: f32 = 0.0
+    /// Shadow: blur, spread, y offset (Ring: width in `blur1`).
+    blur1: f32 = 0.0
+    spread1: f32 = 0.0
+    off1: f32 = 0.0
+    blur2: f32 = 0.0
+    spread2: f32 = 0.0
+    color2: Rgba
+    /// Part of `dst` whose content changed with `seq`.
+    changed: Rect
+    /// Handle of the buffer shown, when it could be scanned out directly.
+    buf: u32 = 0
+}
+
+/// A blurred copy of what lies behind one translucent surface, kept until something there changes.
+@derive(Copy)
+pub struct BlurCache { id: u64, out: u32, tex: u32, w: i32, h: i32, dst: Rect, valid: bool, used: bool }
+
+// ---- input ----
+
+@derive(Copy, Eq)
+pub enum Grab { None, Move, Resize, Popup, Drag }
+
+@derive(Copy, Eq)
+pub enum CursorKind { Named, Surf, Hidden }
+
+pub struct Seat {
+    x: f64 = 0.0
+    y: f64 = 0.0
+    global: u32 = 0
+    seats: Vec<Res>
+    pointers: Vec<Res>
+    keyboards: Vec<Res>
+    touches: Vec<Res>
+    relatives: Vec<Res>
+    swipes: Vec<Res>
+    pinches: Vec<Res>
+    holds: Vec<Res>
+    /// Surface under the pointer that receives events, and the pointer inside it.
+    ptr: u32 = 0
+    ptr_x: f64 = 0.0
+    ptr_y: f64 = 0.0
+    enter_serial: u32 = 0
+    kb: u32 = 0
+    kb_serial: u32 = 0
+    buttons: Vec<u32>
+    /// Serial of the last press, which clients quote to start drags and popups.
+    press_serial: u32 = 0
+    press_surf: u32 = 0
+    keys: Vec<u32>
+    swallowed: Vec<u32>
+    grab: Grab = .None
+    grab_window: u32 = 0
+    grab_button: u32 = 0
+    grab_x: f64 = 0.0
+    grab_y: f64 = 0.0
+    grab_rect: Rect
+    snap_hint: Snap = .None
+    snap_max: bool = false
+    popups: Vec<u32>
+    cursor: CursorKind = .Named
+    cursor_surf: u32 = 0
+    hot_x: i32 = 0
+    hot_y: i32 = 0
+    cursor_name: str = "default"
+    /// Set while the compositor itself decides the cursor (resize edges, moves).
+    cursor_force: str = ""
+    gesture_surf: u32 = 0
+    gesture_ours: bool = false
+    gesture_dx: f64 = 0.0
+    gesture_dy: f64 = 0.0
+    touch_points: Vec<TouchPoint>
+    has_touch: bool = false
+    // xkb
+    xkb_ctx: u64 = 0
+    keymap: u64 = 0
+    xkb: u64 = 0
+    keymap_fd: i32 = -1
+    keymap_len: u32 = 0
+    mod_ctrl: u32 = 0
+    mod_alt: u32 = 0
+    mod_shift: u32 = 0
+    mod_logo: u32 = 0
+    mods: ModState
+    leds: u32 = 0
+    // shortcuts
+    tap: u32 = 0
+    switcher: bool = false
+    /// A held shortcut that repeats, like volume.
+    repeat_action: str = ""
+    repeat_key: u32 = 0
+    repeat_at: u64 = 0
+    /// Virtual keyboard whose keymap clients hold now; 0 is ours.
+    map_from: u32 = 0
+    /// Wheel movement not yet worth a whole step, for clients that count steps.
+    step_h: i32 = 0
+    step_v: i32 = 0
+    /// Touch point standing in for the pointer on titlebars.
+    touch_pointer: i32 = -1
+    gesture_fingers: u32 = 0
+    // pointer constraints
+    constraints: Vec<Constraint>
+    // data
+    selection: DataSel
+    primary: DataSel
+    devices: Vec<DataDev>
+    drag: u32 = 0
+    drag_origin: u32 = 0
+    drag_icon: u32 = 0
+    drag_focus: u32 = 0
+    drag_offer: Res
+}
+@derive(Copy, Eq)
+pub struct ModState { dep: u32 = 0, lat: u32 = 0, lock: u32 = 0, group: u32 = 0 }
+@derive(Copy)
+pub struct TouchPoint { id: i32, surf: u32, ox: f64, oy: f64 }
+pub struct Constraint { r: Res, surf: u32, lock: bool, once: bool, active: bool = false, zone: Vec<RegionOp>, all: bool = true, hint_x: f64 = -1.0, hint_y: f64 = -1.0 }
+
+/// Which protocol a clipboard object speaks; the four differ only in opcodes.
+@derive(Copy, Eq)
+pub enum DataKind { Core, Primary, WlrControl, ExtControl }
+pub struct DataSource { r: Res, kind: DataKind, mimes: Vec<str>, actions: u32 = 0, action: u32 = 0, accepted: bool = false, dropped: bool = false }
+@derive(Copy)
+pub struct DataDev { r: Res, kind: DataKind }
+@derive(Copy)
+pub struct DataSel { source: u32 = 0 }
+
+/// A keyboard made by a program, with the keymap it brought.
+/// A client typing: the keymap it brought, and the key of a shortcut it is holding.
+@derive(Copy)
+pub struct VKey { r: Res, fd: i32 = -1, len: u32 = 0, map: u64 = 0, mods: u32 = 0, eaten: Option<u32> = .None, switching: bool = false }
+
+// ---- text input ----
+
+pub struct TextInput { r: Res, surf: u32 = 0, enabled: bool = false, serial: u32 = 0, pend: TextState, cur: TextState }
+pub struct TextState { enable: i32 = -1, text: str = "", cursor: i32 = 0, anchor: i32 = 0, has_text: bool = false, cause: u32 = 0, hint: u32 = 0, purpose: u32 = 0, has_type: bool = false, rect: Rect, has_rect: bool = false }
+pub fn TextState.new() -> TextState { TextState { rect: Rect {} } }
+pub struct InputMethod { r: Res, active: bool = false, serial: u32 = 0, grab: Res, commit: str = "", has_commit: bool = false, preedit: str = "", pre_begin: i32 = 0, pre_end: i32 = 0, has_preedit: bool = false, del_before: u32 = 0, del_after: u32 = 0, popup: u32 = 0 }
+
+// ---- capture ----
+
+@derive(Copy, Eq)
+pub enum CapKind { Screencopy, Hypr, Ext }
+/// One picture a client asked for, of an output or of a window.
+@derive(Copy)
+pub struct Capture {
+    r: Res
+    kind: CapKind
+    out: u32 = 0
+    window: u32 = 0
+    /// Part of the output, in physical pixels.
+    part: Rect
+    cursor: bool = false
+    buf: u32 = 0
+    armed: bool = false
+    /// Wait for new content before answering.
+    wait: bool = false
+    seen: u64 = 0
+    done: bool = false
+    session: u32 = 0
+}
+@derive(Copy)
+pub struct CapSession { r: Res, out: u32 = 0, window: u32 = 0, w: i32 = 0, h: i32 = 0, cursor: bool = false, seen: u64 = 0, frame: bool = false }
+
+// ---- idle ----
+
+@derive(Copy)
+pub struct IdleWatch { r: Res, timeout: u64, since: u64 = 0, idle: bool = false, ignore_inhibit: bool = false }
+
+// ---- the rest ----
+
+@derive(Copy, Eq)
+pub enum BackendKind { Nested, Headless, Drm }
+
+pub struct Token { text: str, app_id: str = "", valid: bool = false, at: u64 = 0 }
+
+pub struct Comp {
+    ep: i32 = -1
+    listener: i32 = -1
+    running: bool = true
+    backend: BackendKind
+    socket: str = ""
+    serial: u32 = 1
+    clients: Slab<Client>
+    globals: Vec<Global>
+    registries: Vec<Res>
+    regions: Slab<Vec<RegionOp>>
+    pools: Slab<Pool>
+    buffers: Slab<Buffer>
+    params: Slab<DmaParams>
+    texs: Slab<Tex>
+    surfaces: Slab<Surface>
+    xdgs: Slab<XdgSurf>
+    windows: Slab<Window>
+    positioners: Slab<Positioner>
+    popups: Slab<Popup>
+    layers: Slab<LayerSurf>
+    lock_surfs: Slab<LockSurf>
+    outputs: Slab<Output>
+    sources: Slab<DataSource>
+    text_inputs: Slab<TextInput>
+    ims: Slab<InputMethod>
+    vkeys: Slab<VKey>
+    captures: Slab<Capture>
+    sessions: Slab<CapSession>
+    idles: Slab<IdleWatch>
+    tokens: Slab<Token>
+    /// Activation tokens handed out and not used yet.
+    issued: Vec<Token>
+    /// Window order, bottom first.
+    stack: Vec<u32>
+    /// Most recently focused first.
+    mru: Vec<u32>
+    focused: u32 = 0
+    /// Layer surface with on-demand keyboard focus.
+    focus_layer: u32 = 0
+    next_window: u64 = 1
+    ghosts: Vec<Ghost>
+    hover: Option<(u32, u32)>
+    title_click: u32 = 0
+    title_click_at: u64 = 0
+    wlr_lists: Vec<Res>
+    ext_lists: Vec<Res>
+    out_managers: Vec<Res>
+    out_serial: u32 = 1
+    out_heads: Vec<Head>
+    power_objs: Vec<Res>
+    shortcut_inhibit: Vec<(Res, u32)>
+    locked: bool = false
+    lock: Res
+    /// The lock client still has to hear that every screen hides the session.
+    lock_pending: bool = false
+    /// Frame of the committing window before its new state applied.
+    old_frame: Rect
+    last_activity: u64 = 0
+    seat: Seat
+    cfg: Config
+    cfg_mtime: u64 = 0
+    binds: Vec<Bind>
+    layouts: Vec<str>
+    layout: u32 = 0
+    layout_last: u32 = 0
+    layout_by_app: Map<str, u32>
+    actions: Vec<str>
+    gl: Gl
+    blurs: Vec<BlurCache>
+    fonts: Fonts
+    glyphs: Vec<Glyph>
+    host: Host
+    drm: Drm
+    ipc: Ipc
+    procs: Procs
+    bus: Bus
+    frame_seq: u64 = 0
+    plans: Slab<OutPlan>
+    cursors: Vec<CursorPic>
+    cursor_size: i32 = 24
+    /// When an animated cursor shows its next picture; 0 for a still one.
+    cursor_next: u64 = 0
+    /// When the screens were last switched off; 0 while they are on.
+    off_at: u64 = 0
+    /// Something kept the screen on until then.
+    awake_until: u64 = 0
+    slow_at: u64 = 0
+    watch: i32 = -1
+    signals: i32 = -1
+    /// Time of this turn of the event loop.
+    clock: u64 = 0
+    /// Tells this run's window identifiers apart from earlier ones.
+    boot: str = ""
+    /// Content counter each client was last given, by client and window or output.
+    cap_seen: Map<u64, u64>
+    /// Screenshots the shell asked for: connection and file.
+    shots: Vec<(u32, str)>
+    /// Log what every frame cost.
+    trace: bool = false
+}
+/// A titlebar button picture: which, size, colour.
+@derive(Copy)
+pub struct Glyph { which: u32, side: i32, color: Rgba, tex: u32 }
+pub struct Head { r: Res, out: u32, modes: Vec<u32> }

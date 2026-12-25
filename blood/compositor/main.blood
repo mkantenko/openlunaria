@@ -1,0 +1,263 @@
+/// `lunaria-comp`: the Lunaria desktop's compositor and window manager.
+namespace lunaria
+
+const USAGE: str = r"usage: lunaria-comp [--nested | --headless] [options]
+       lunaria-comp msg [--socket PATH] JSON
+
+  --nested          run in a window of the current Wayland session
+  --headless        run without a screen
+  --size WxH        size of the window or the headless screens
+  --outputs N       number of headless screens (1)
+  --bare            don't start the shell and the X11 bridge
+  --trace           log what every frame costs
+"
+const NEVER: u64 = 0xffffffffffffffff
+const TAG_CONF: u64 = 12
+
+priv fn blank_seat() -> Seat {
+    Seat {
+        seats: [], pointers: [], keyboards: [], touches: [], relatives: [], swipes: [], pinches: [], holds: []
+        buttons: [], keys: [], swallowed: [], grab_rect: Rect {}, popups: [], touch_points: [], mods: ModState {}
+        constraints: [], selection: DataSel {}, primary: DataSel {}, devices: [], drag_offer: Res {}
+    }
+}
+priv fn blank_comp(backend: BackendKind) -> Comp {
+    Comp {
+        backend, clients: Slab.new(), globals: [], registries: [], regions: Slab.new(), pools: Slab.new(), buffers: Slab.new(), params: Slab.new()
+        texs: Slab.new(), surfaces: Slab.new(), xdgs: Slab.new(), windows: Slab.new(), positioners: Slab.new(), popups: Slab.new(), layers: Slab.new()
+        lock_surfs: Slab.new(), outputs: Slab.new(), sources: Slab.new(), text_inputs: Slab.new(), ims: Slab.new(), vkeys: Slab.new()
+        captures: Slab.new(), sessions: Slab.new(), idles: Slab.new(), tokens: Slab.new(), issued: [], stack: [], mru: [], ghosts: [], hover: .None
+        wlr_lists: [], ext_lists: [], out_managers: [], out_heads: [], power_objs: [], shortcut_inhibit: [], lock: Res {}, old_frame: Rect {}
+        seat: blank_seat(), cfg: Config.new(), binds: [], layouts: [], layout_by_app: Map.new(), actions: [], gl: Gl.new(), blurs: []
+        fonts: Fonts.new(), glyphs: [], host: Host.new(), drm: Drm.new(), ipc: Ipc.new(), procs: Procs.new(), bus: Bus.new()
+        plans: Slab.new(), cursors: [], cap_seen: Map.new(), shots: []
+    }
+}
+
+priv fn parse_size(s: str) -> (i32, i32) {
+    let p = std.text.split_once(s, "x") ?? std.text.Pair { before: "", after: "" }
+    (iclamp(std.num.parse_i32(p.before) ?? 1920, 64, 16384), iclamp(std.num.parse_i32(p.after) ?? 1080, 64, 16384))
+}
+
+/// Turns SIGCHLD, SIGINT and SIGTERM into events.
+priv fn watch_signals(mut c: Comp) needs { Sys, std.Unsafe } {
+    let set = zalloc(128)
+    // Bit n-1 stands for signal n.
+    wr64(set, (1 << 16) | (1 << 1) | (1 << 14))
+    let _ = C.sigprocmask(0, set, 0)
+    c.signals = C.signalfd(-1, set, 0x80800)
+    epoll_set(c.ep, 1, c.signals, EPOLLIN, tag_of(TAG_SIGNAL, 0))
+    C.free(set)
+}
+priv fn read_signal(mut c: Comp, fd: i32) needs { Sys, std.Unsafe } {
+    let mem = zalloc(128)
+    while C.read_raw(fd, mem, 128) == 128 { if rd32(mem) == 17 { reap(mut c) } else { c.running = false } }
+    C.free(mem)
+}
+/// Watches the folder rather than the file: editors replace it.
+priv fn watch_config(mut c: Comp) needs { Sys, std.Unsafe } {
+    c.watch = C.inotify_init1(0x80800)
+    let dir = std.text.strip_suffix(config_path(), "/compositor.toml") ?? ""
+    provide { std.mem.Arena } {
+        // IN_CLOSE_WRITE | IN_MOVED_TO
+        try { let _ = C.inotify_add_watch(c.watch, std.ffi.CStr.from_str(dir)?, 0x88) } catch { std.Malformed { .. } => no_c_text(dir) }
+    }
+    epoll_set(c.ep, 1, c.watch, EPOLLIN, tag_of(TAG_CONF, 0))
+}
+priv fn read_watch(mut c: Comp) needs { Sys, std.Unsafe } {
+    let mem = C.malloc(4096)
+    while C.read_raw(c.watch, mem, 4096) > 0 { }
+    C.free(mem)
+    let t = file_mtime(config_path())
+    if t != 0 && t != c.cfg_mtime { reload(mut c) }
+}
+
+/// Everything that depends on time; answers when to wake up next.
+priv fn tick(mut c: Comp) -> u64 needs { Sys, std.Unsafe } {
+    let now = now_ns()
+    c.clock = now
+    let next = NEVER
+    if step_animations(mut c, now) { dirty_all(mut c) }
+    repeat_shortcut(mut c, now)
+    if c.seat.repeat_key != 0 { next = c.seat.repeat_at }
+    for at in [headless_tick(mut c, now), idle_tick(mut c, now), procs_tick(mut c, now), bus_tick(mut c, now)] { if at < next { next = at } }
+    if c.cursor_next != 0 {
+        if now >= c.cursor_next { cursor_changed(mut c) } else if c.cursor_next < next { next = c.cursor_next }
+    }
+    if c.backend is .Drm { sync_cursor(mut c) }
+    if c.captures.all().len() + c.sessions.all().len() > 0 { serve_windows(mut c) }
+    for o in c.outputs.all() {
+        let i = ix(o)
+        if !c.outputs.items[i].enabled || !c.outputs.items[i].on || c.outputs.items[i].busy || c.backend is .Drm && !c.drm.active { continue }
+        if !c.outputs.items[i].dirty && !capture_wants(c, o) { continue }
+        if now >= c.outputs.items[i].due && need_chain(mut c, o) { render_output(mut c, o) }
+        // Rendering may leave more to do, such as the next step of an animation.
+        if !c.outputs.items[i].busy && c.outputs.items[i].dirty && c.outputs.items[i].due < next { next = c.outputs.items[i].due }
+    }
+    let waiting = false
+    for s in c.surfaces.all() { if c.surfaces.items[ix(s)].frames.len() > 0 { waiting = true } }
+    if waiting {
+        if c.slow_at == 0 { c.slow_at = now + 1000000000 }
+        if now >= c.slow_at {
+            slow_frames(mut c)
+            c.slow_at = 0
+        } else if c.slow_at < next { next = c.slow_at }
+    } else { c.slow_at = 0 }
+    next
+}
+
+priv fn run_loop(mut c: Comp) needs { Sys, std.Unsafe } {
+    let evs = C.malloc(64 * 12)
+    let ts = zalloc(16)
+    while c.running {
+        let next = tick(mut c)
+        flush_all(mut c)
+        flush_host(mut c)
+        let now = now_ns()
+        let wait = next.saturating_sub(now)
+        wr64(ts, wait / 1000000000)
+        wr64(ts + 8, wait % 1000000000)
+        let n = C.epoll_pwait2(c.ep, evs, 64, if next == NEVER { 0 } else { ts }, 0)
+        c.clock = now_ns()
+        for k in 0..n {
+            let e = evs + k.to_u64() * 12
+            let events = rd32(e)
+            let tag = rd64(e + 4)
+            let h = (tag & 0xffffffff).to_u32()
+            match tag >> 32 {
+                TAG_LISTEN => accept_clients(mut c)
+                TAG_CLIENT => {
+                    if events & EPOLLOUT != 0 && c.clients.ok(h) { flush_client(mut c, h) }
+                    if events & ~EPOLLOUT != 0 { read_client(mut c, h) }
+                }
+                TAG_SIGNAL => read_signal(mut c, c.signals)
+                TAG_HOST => read_host(mut c)
+                TAG_IPC_LISTEN => accept_ipc(mut c)
+                TAG_IPC => read_ipc(mut c, h, events)
+                TAG_DRM => read_drm(mut c)
+                TAG_INPUT => read_input(mut c)
+                TAG_SEAT => read_seat(mut c)
+                TAG_UDEV => read_udev(mut c)
+                TAG_BUS => read_bus(mut c)
+                TAG_CONF => read_watch(mut c)
+                _ => ()
+            }
+        }
+    }
+}
+
+priv fn compositor(backend: BackendKind, bare: bool, trace: bool, count: i32, size: (i32, i32)) -> i32 needs { Sys, std.Unsafe } {
+    let c = blank_comp(backend)
+    c.trace = trace
+    c.ep = C.epoll_create1(0x80000)
+    let dir = env(c"XDG_RUNTIME_DIR")
+    if dir.is_empty() {
+        log("XDG_RUNTIME_DIR is not set")
+        return 1
+    }
+    c.boot = random_name()
+    load_config(mut c)
+    setup_cursors(mut c)
+    if !setup_keyboard(mut c) {
+        log("the keyboard settings are not valid; using a US layout")
+        c.cfg.kb_layout = "us"
+        c.cfg.kb_options = ""
+        if !setup_keyboard(mut c) { return 1 }
+    }
+    c.last_activity = now_ns()
+    watch_signals(mut c)
+    if backend is .Drm {
+        if !start_drm(mut c) { return 1 }
+    } else {
+        if backend is .Nested && !connect_host(mut c, dir, env(c"WAYLAND_DISPLAY"), if size.0 > 0 { size } else { (1600, 900) }) {
+            log("can't connect to the current Wayland session")
+            return 1
+        }
+        let gpu: i32 = -1
+        for name in list_dir("/dev/dri") { if gpu < 0 && name.starts_with("renderD") { gpu = open_path("/dev/dri/$name", O_RDWR | O_CLOEXEC) } }
+        if gpu < 0 || !gl_init(mut c, gpu) {
+            log("no usable graphics card")
+            return 1
+        }
+        if backend is .Nested { start_nested(mut c) } else { start_headless(mut c, count, if size.0 > 0 { size.0 } else { 1920 }, if size.0 > 0 { size.1 } else { 1080 }) }
+    }
+    let r = output_rect(c, main_output(c))
+    c.seat.x = (r.x + r.w / 2).to_f64()
+    c.seat.y = (r.y + r.h / 2).to_f64()
+    add_globals(mut c)
+    if !open_socket(mut c, dir) || !open_ipc(mut c, dir) {
+        log("can't create a socket in $dir")
+        return 1
+    }
+    open_bus(mut c)
+    watch_config(mut c)
+    let _ = C.write(1, "WAYLAND_DISPLAY=${c.socket}\nLUNARIA_SOCKET=${c.ipc.path}\n")
+    start_session(mut c, bare)
+    if backend is .Drm { let _ = spawn(["lunaria-session-start"], -1, false) }
+    run_loop(mut c)
+    stop_children(c)
+    unlink(c.ipc.path)
+    unlink("$dir/${c.socket}")
+    unlink("$dir/${c.socket}.lock")
+    0
+}
+
+pub fn main() needs { std.sys.Env, std.os.Libc } {
+    let args = std.os.args()
+    let code = 0
+    provide { std.Unsafe } { provide { Sys } { code = start(args) } }
+    std.os.exit(code.to_u8())
+}
+/// `args` leaves out the program's name.
+priv fn start(args: Vec<str>) -> i32 needs { Sys, std.Unsafe } {
+    let backend: BackendKind = .Drm
+    let bare = false
+    let trace = false
+    let count = 1
+    let size = (0i32, 0i32)
+    let k: u64 = 0
+    if args.len() > 0 && args[0] == "msg" {
+        let path = env(c"LUNARIA_SOCKET")
+        k = 1
+        if args.len() > 2 && args[1] == "--socket" {
+            path = args[2].clone()
+            k = 3
+        }
+        if k >= args.len() || path.is_empty() {
+            log("msg needs a request, and LUNARIA_SOCKET or --socket")
+            return 2
+        }
+        return msg_client(path, args[k])
+    }
+    if args.len() == 4 && args[0] == "--encode-png" {
+        let w = std.num.parse_u32(args[1]) ?? 0
+        let h = std.num.parse_u32(args[2]) ?? 0
+        return if w > 0 && h > 0 && encode_png(w, h, args[3]) { 0 } else { 1 }
+    }
+    while k < args.len() {
+        match args[k] {
+            "--nested" => backend = .Nested
+            "--headless" => backend = .Headless
+            "--bare" => bare = true
+            "--trace" => trace = true
+            "--size" => {
+                k += 1
+                if k < args.len() { size = parse_size(args[k]) }
+            }
+            "--outputs" => {
+                k += 1
+                if k < args.len() { count = iclamp(std.num.parse_i32(args[k]) ?? 1, 1, 16) }
+            }
+            "--help" | "-h" => {
+                let _ = C.write(1, USAGE)
+                return 0
+            }
+            _ => {
+                let _ = C.write(2, USAGE)
+                return 2
+            }
+        }
+        k += 1
+    }
+    compositor(backend, bare, trace, count, size)
+}

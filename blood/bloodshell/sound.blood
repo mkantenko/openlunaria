@@ -1,0 +1,190 @@
+/// Volume of the default output, over the PulseAudio protocol that PipeWire's server speaks.
+namespace bloodshell
+
+pub struct Sound {
+    fd: i32 = -1
+    inbuf: Vec<u8>
+    tag: u32 = 0
+    /// The question an answer to which is still due, so bursts of changes ask once.
+    asking: u32 = 0
+    /// Another change came while asking.
+    stale: bool = false
+    ready: bool = false
+    channels: u64 = 2
+    /// 1 is 100 %.
+    volume: f64 = 0.0
+    muted: bool = false
+    /// When to connect again after losing the server; 0 for not at all.
+    retry: u64 = 0
+    tries: u64 = 0
+}
+const SINK: str = "@DEFAULT_SINK@"
+const FULL: f64 = 65536.0
+const NONE32: u32 = 0xffffffff
+
+pub fn Sound.none() -> Sound { Sound { inbuf: [] } }
+/// Connects unless it is connected. The server is started by its socket, so this normally works.
+pub fn Sound.connect(mut s: Sound) needs { Sys, std.Unsafe } {
+    s.retry = 0
+    if s.fd >= 0 { return }
+    s.fd = dial("${env("XDG_RUNTIME_DIR")}/pulse/native")
+    if s.fd < 0 {
+        s.lost()
+        return
+    }
+    s.inbuf.clear()
+    s.asking = 0
+    s.stale = false
+    // AUTH: version 13 of the protocol and an empty cookie; the server knows us by our user id.
+    let b = std.bytes.Bytes.new()
+    put_u32(mut b, 13)
+    b.push_byte('x')
+    b.push_u32_be(256)
+    for _ in 0..256 { b.push_byte(0) }
+    s.command(8, b)
+    // SET_CLIENT_NAME
+    let p = std.bytes.Bytes.new()
+    p.push_byte('P')
+    put_str(mut p, "application.name")
+    put_u32(mut p, 11)
+    p.push_byte('x')
+    p.push_u32_be(11)
+    p.push_str("bloodshell")
+    p.push_byte(0)
+    p.push_byte('N')
+    s.command(9, p)
+    // SUBSCRIBE to sinks (1) and to the server (0x80), which announces another default
+    let e = std.bytes.Bytes.new()
+    put_u32(mut e, 0x81)
+    s.command(35, e)
+    s.ask()
+}
+priv fn Sound.lost(mut s: Sound) needs { Sys } {
+    if s.fd >= 0 { let _ = C.close(s.fd) }
+    s.fd = -1
+    s.ready = false
+    // A few tries while the server restarts; after that, opening the control centre tries again.
+    s.tries += 1
+    s.retry = if s.tries <= 5 { kit.now_ns() + s.tries * SECOND } else { 0 }
+}
+
+priv fn put_u32(mut b: std.bytes.Bytes, v: u32) {
+    b.push_byte('L')
+    b.push_u32_be(v)
+}
+priv fn put_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_byte('t')
+    b.push_str(s)
+    b.push_byte(0)
+}
+priv fn Sound.command(mut s: Sound, what: u32, args: [u8]) needs { Sys } {
+    if s.fd < 0 { return }
+    s.tag += 1
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(args.len().to_u32() + 10)
+    b.push_u32_be(NONE32)
+    for _ in 0..3 { b.push_u32_be(0) }
+    put_u32(mut b, what)
+    put_u32(mut b, s.tag)
+    b.push_bytes(args)
+    let _ = C.send(s.fd, b, 0x4040)
+}
+priv fn Sound.ask(mut s: Sound) needs { Sys } {
+    if s.asking != 0 {
+        s.stale = true
+        return
+    }
+    let b = std.bytes.Bytes.new()
+    put_u32(mut b, NONE32)
+    put_str(mut b, SINK)
+    // GET_SINK_INFO
+    s.command(21, b)
+    s.asking = s.tag
+}
+pub fn Sound.set(mut s: Sound, v: f64) needs { Sys } {
+    if !s.ready { return }
+    s.volume = std.num.clamp(v, 0.0, 1.5)
+    let b = std.bytes.Bytes.new()
+    put_u32(mut b, NONE32)
+    put_str(mut b, SINK)
+    b.push_byte('v')
+    b.push_byte(s.channels.to_u8())
+    for _ in 0..s.channels { b.push_u32_be((s.volume * FULL).round().to_u32()) }
+    // SET_SINK_VOLUME
+    s.command(36, b)
+}
+pub fn Sound.toggle_mute(mut s: Sound) needs { Sys } {
+    if !s.ready { return }
+    s.muted = !s.muted
+    let b = std.bytes.Bytes.new()
+    put_u32(mut b, NONE32)
+    put_str(mut b, SINK)
+    b.push_byte(if s.muted { '1' } else { '0' })
+    // SET_SINK_MUTE
+    s.command(39, b)
+}
+
+/// Handles what arrived; true when the volume shown has to change.
+pub fn Sound.read(mut s: Sound) -> bool needs { Sys } {
+    let alive = kit.drain(s.fd, mut s.inbuf)
+    let was = "${s.ready} ${s.volume} ${s.muted}"
+    let buf = std.mem.replace(mut s.inbuf, [])
+    let at: u64 = 0
+    while buf.len() - at >= 20 {
+        let n = be32(buf, at).to_u64()
+        if n > 1048576 {
+            alive = false
+            break
+        }
+        if buf.len() - at < 20 + n { break }
+        s.packet(buf.view_of()[at + 20..at + 20 + n])
+        at += 20 + n
+    }
+    s.inbuf.push_bytes(buf.view_of()[at..buf.len()])
+    if !alive { s.lost() }
+    was != "${s.ready} ${s.volume} ${s.muted}"
+}
+priv fn be32(b: [u8], at: u64) -> u32 {
+    if at + 4 > b.len() { return 0 }
+    b[at].to_u32() << 24 | b[at + 1].to_u32() << 16 | b[at + 2].to_u32() << 8 | b[at + 3].to_u32()
+}
+priv fn Sound.packet(mut s: Sound, b: [u8]) needs { Sys } {
+    if b.len() < 10 { return }
+    let what = be32(b, 1)
+    let tag = be32(b, 6)
+    // SUBSCRIBE_EVENT
+    if what == 66 { s.ask() }
+    if tag != s.asking || what != 2 && what != 0 { return }
+    s.asking = 0
+    if what == 2 { s.sink_info(b[10..b.len()]) } else { s.ready = false }
+    if s.stale {
+        s.stale = false
+        s.ask()
+    }
+}
+/// index L, name t, description t, sample format a, channel map m, module L, volume v, mute 1|0, ..
+priv fn Sound.sink_info(mut s: Sound, b: [u8]) {
+    let at: u64 = 0
+    while at < b.len() {
+        match b[at] {
+            'L' => at += 5
+            't' => { while at < b.len() && b[at] != 0 { at += 1 }; at += 1 }
+            'N' => at += 1
+            'a' => at += 7
+            'm' => at += 2 + (if at + 1 < b.len() { b[at + 1].to_u64() } else { 0 })
+            'v' => {
+                let n = if at + 1 < b.len() { b[at + 1].to_u64() } else { 0 }
+                if n == 0 || at + 2 + n * 4 >= b.len() { return }
+                let top: u32 = 0
+                for i in 0..n { top = std.num.max(top, be32(b, at + 2 + i * 4)) }
+                s.channels = n
+                s.volume = top.to_f64() / FULL
+                s.muted = b[at + 2 + n * 4] == '1'
+                s.ready = true
+                s.tries = 0
+                return
+            }
+            _ => return
+        }
+    }
+}

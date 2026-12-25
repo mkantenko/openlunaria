@@ -1,0 +1,127 @@
+/// Music and video players (MPRIS).
+namespace bloodshell
+
+pub struct Player {
+    /// Its bus name, and the connection behind it, which signs its signals.
+    name: str, owner: str = ""
+    title: str = "", artist: str = "", art: str = "", track: str = ""
+    playing: bool = false
+    can_prev: bool = false, can_next: bool = false, can_seek: bool = false
+    /// Microseconds; the position is the one at `seen` and moves on from there while playing.
+    length: i64 = 0, position: i64 = 0
+    seen: u64 = 0
+    rate: f64 = 1.0
+}
+const MPRIS: str = "org.mpris.MediaPlayer2"
+const MPRIS_PATH: str = "/org/mpris/MediaPlayer2"
+const MPRIS_PLAYER: str = "org.mpris.MediaPlayer2.Player"
+
+priv fn player_at(name: str) -> dbus.Target { at(name, MPRIS_PATH, MPRIS_PLAYER) }
+
+pub fn Player.position_at(p: Player, now: u64) -> i64 {
+    let run = if p.playing { ((now.saturating_sub(p.seen) / 1000).to_f64() * p.rate).to_i64() } else { 0 }
+    let v = std.num.max(p.position + run, 0)
+    if p.length > 0 { std.num.min(v, p.length) } else { v }
+}
+
+/// The player to show: one that plays, else the first.
+pub fn Session.player(s: Session) -> Option<u64> {
+    for i in 0..s.players.len() { if s.players[i].playing { return .Some(i) } }
+    if s.players.is_empty() { .None } else { .Some(0) }
+}
+fn Session.start_media(mut s: Session) needs { Sys, std.Unsafe } {
+    s.bus.listen("sender='${dbus.BUS}',member='NameOwnerChanged',arg0namespace='$MPRIS'")
+    s.bus.listen("interface='${dbus.PROPS}',member='PropertiesChanged',path='$MPRIS_PATH',arg0='$MPRIS_PLAYER'")
+    s.bus.listen("interface='$MPRIS_PLAYER',member='Seeked'")
+    let n = s.bus.call(dbus.Target { dest: dbus.BUS, path: dbus.BUS_PATH, iface: dbus.BUS }, "ListNames", [])
+    s.want(n, .Names)
+}
+fn Session.add_player(mut s: Session, name: str, owner: str) needs { Sys, std.Unsafe } {
+    // playerctld only repeats the others.
+    if !name.starts_with("$MPRIS.") || name == "$MPRIS.playerctld" { return }
+    for p in mut s.players {
+        if p.name == name {
+            p.owner = owner.clone()
+            return
+        }
+    }
+    s.players.push(Player { name: name.clone(), owner: owner.clone() })
+    if owner.is_empty() {
+        let n = s.bus.call(dbus.Target { dest: dbus.BUS, path: dbus.BUS_PATH, iface: dbus.BUS }, "GetNameOwner", [.Str(name.clone())])
+        s.want(n, .Owner(name.clone()))
+    }
+    let n = s.bus.get_all(player_at(name))
+    s.want(n, .Player(name.clone()))
+}
+fn Session.player_props(mut s: Session, i: u64, v: dbus.Value) needs { Sys, std.Unsafe } {
+    let now = kit.now_ns()
+    let moved = false
+    v.each { k, x => match k {
+        "PlaybackStatus" => {
+            s.players[i].position = s.players[i].position_at(now)
+            s.players[i].seen = now
+            s.players[i].playing = x.text() == "Playing"
+            moved = true
+        }
+        "Rate" => {
+            s.players[i].position = s.players[i].position_at(now)
+            s.players[i].seen = now
+            s.players[i].rate = x.num()
+        }
+        "Position" => {
+            s.players[i].position = x.int()
+            s.players[i].seen = now
+        }
+        "CanGoPrevious" => s.players[i].can_prev = x.truth()
+        "CanGoNext" => s.players[i].can_next = x.truth()
+        "CanSeek" => s.players[i].can_seek = x.truth()
+        "Metadata" => {
+            let old = s.players[i].track.clone()
+            let p = Player { name: "" }
+            x.each { key, y => match key {
+                "xesam:title" => p.title = y.text()
+                "xesam:artist" => p.artist = std.text.join(y.texts(), ", ")
+                "mpris:artUrl" => p.art = y.text()
+                "mpris:trackid" => p.track = y.text()
+                "mpris:length" => p.length = y.int()
+                _ => ()
+            } }
+            s.players[i].title = p.title.clone()
+            s.players[i].artist = p.artist.clone()
+            s.players[i].art = p.art.clone()
+            s.players[i].length = p.length
+            s.players[i].track = p.track.clone()
+            if old != p.track { moved = true }
+        }
+        _ => ()
+    } }
+    // Players announce a new track or a pause, but not where it leaves the position.
+    if moved { s.ask_position(i) }
+}
+pub fn Session.ask_position(mut s: Session, i: u64) needs { Sys, std.Unsafe } {
+    let name = s.players[i].name.clone()
+    let n = s.bus.get(player_at(name), "Position")
+    s.want(n, .Position(name))
+}
+fn Session.media_heard(mut s: Session, msg: dbus.Msg) needs { Sys, std.Unsafe } {
+    for i in 0..s.players.len() {
+        if s.players[i].owner != msg.sender { continue }
+        if msg.member == "Seeked" {
+            s.players[i].position = msg.arg(0).int()
+            s.players[i].seen = kit.now_ns()
+        } else { s.player_props(i, msg.arg(1)) }
+        // One program can have several names, but then its signals fit them all.
+    }
+}
+/// `what`: "PlayPause", "Next" or "Previous".
+pub fn Session.media_do(mut s: Session, i: u64, what: str) needs { Sys, std.Unsafe } {
+    let _ = s.bus.call(player_at(s.players[i].name), what, [])
+}
+/// Moves to a fraction of the track.
+pub fn Session.seek(mut s: Session, i: u64, f: f64) needs { Sys, std.Unsafe } {
+    let to = (s.players[i].length.to_f64() * f).to_i64()
+    if !s.players[i].can_seek || s.players[i].length <= 0 || s.players[i].track.is_empty() { return }
+    s.players[i].position = to
+    s.players[i].seen = kit.now_ns()
+    let _ = s.bus.call(player_at(s.players[i].name), "SetPosition", [.Path(s.players[i].track.clone()), .I64(to)])
+}

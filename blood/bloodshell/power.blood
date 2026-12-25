@@ -1,0 +1,76 @@
+/// The power dialog: four choices, and a question before those that end the session.
+namespace bloodshell
+
+const ENDS: str = "Your session will end, and all running applications will close. Please ensure all unsaved progress is secured."
+/// Label, icon, its size, the question and the button that confirms it; the last one needs no question.
+const CHOICES: [(str, str, f64, str, str); 4] = [
+    ("Power Off", "power-off", 98.0, "Prepare to power off?", "Shut Down")
+    ("Restart", "iconamoon-restart", 122.0, "Prepare to restart?", "Restart")
+    ("Switch users", "users", 124.0, "Switch users?", "Switch Users")
+    ("Lock Screen", "lock-screen-color", 112.0, "", "")
+]
+
+fn Shell.choose(mut s: Shell, mut u: kit.Ui, i: u64) needs { Sys, std.Unsafe } {
+    s.goal = .None
+    match i {
+        0 => kit.launch(["systemctl", "poweroff"], "")
+        1 => kit.launch(["systemctl", "reboot"], "")
+        2 => s.comp.action("quit")
+        _ => s.start_lock(mut u)
+    }
+}
+fn Shell.draw_power(mut s: Shell, mut u: kit.Ui) needs { Sys, std.Unsafe } {
+    let enter = u.pressed(kit.KEY_ENTER, false)
+    if s.power_ask > 0 {
+        s.draw_question(mut u, enter)
+        return
+    }
+    if u.pressed(kit.KEY_ESCAPE, false) { s.goal = .None }
+    if u.pressed(kit.KEY_RIGHT, false) || u.pressed(kit.KEY_TAB, false) { s.power_at = (s.power_at + 1) % 4 }
+    if u.pressed(kit.KEY_LEFT, false) { s.power_at = (s.power_at + 3) % 4 }
+    let chosen: Option<u64> = if enter { .Some(s.power_at) } else { .None }
+    u.open(.Stack, kit.Box { w: 744.0, h: 266.0, r: 32.0, bg: kit.GLASS, line: kit.GLASS_LINE })
+    u.text("Power Options", kit.Font { size: 25.0, weight: kit.STRONG, w: kit.FILL, align: .Center, line: 78.0 })
+    u.open(.Stack, kit.Box { x: 683.0, y: 14.0, w: 49.0, h: 49.0, r: 24.5, main: .Center, cross: .Center })
+    let t = u.touch()
+    u.look(if t.down { kit.BLACK } else if t.hover { 0xff2a2a2a } else { 0xff151515 }, 0)
+    if t.clicked { s.goal = .None }
+    u.icon("cross", 24.0, 0)
+    u.shut()
+    u.open(.Row, kit.Box { x: 36.0, y: 75.0, gap: 12.0 })
+    for i in 0u64..4 {
+        u.keyed(CHOICES[i].0)
+        u.open(.Stack, kit.Box { w: 159.0, h: 159.0, r: kit.R_BUTTON })
+        let t = u.touch()
+        if t.hover && u.input.act is .Move { s.power_at = i }
+        if t.clicked { chosen = .Some(i) }
+        if s.power_at == i { u.space(kit.Box { x: -4.0, y: -4.0, w: 167.0, h: 167.0, r: 16.0, line: white(0.47), line_w: 4.0 }) }
+        if t.down { u.look(white(0.1), 0) }
+        u.open(.Col, kit.Box { w: kit.FILL, cross: .Center })
+        u.open(.Stack, kit.Box { w: 129.0, h: 134.0, main: .Center, cross: .Center })
+        u.image("${u.assets()}/icons/ui/${CHOICES[i].1}.svg", kit.Box { w: CHOICES[i].2, h: CHOICES[i].2 }, .Contain, if i < 3 { kit.WHITE } else { 0 })
+        u.shut()
+        u.text(CHOICES[i].0, kit.Font { size: 15.0, weight: kit.REGULAR })
+        u.shut()
+        u.shut()
+    }
+    u.shut()
+    u.shut()
+    if chosen is .Some(i) { if i < 3 { s.power_ask = i + 1 } else { s.choose(mut u, i) } }
+}
+fn Shell.draw_question(mut s: Shell, mut u: kit.Ui, enter: bool) needs { Sys, std.Unsafe } {
+    let i = s.power_ask - 1
+    if u.pressed(kit.KEY_ESCAPE, false) { s.power_ask = 0 }
+    u.open(.Col, kit.Box { w: 465.0, h: 397.0, r: 32.0, bg: kit.GLASS, line: kit.GLASS_LINE, pad: kit.Pad { l: 17.0, t: 19.0, r: 17.0, b: 13.0 }, cross: .Center })
+    u.image("${u.assets()}/icons/ui/warning-color.svg", kit.Box { w: 100.0, h: 100.0 }, .Contain, 0)
+    u.space(kit.Box { h: 16.0 })
+    u.text(CHOICES[i].3, kit.Font { size: kit.T_TITLE, weight: kit.STRONG })
+    u.space(kit.Box { h: 14.0 })
+    u.text(ENDS, kit.Font { w: kit.FILL, align: .Center, lines: 3, line: 24.0 })
+    u.spring()
+    let b = kit.Box { w: kit.FILL, h: 51.0, r: 10.0 }
+    if u.button_in(CHOICES[i].4, .Primary, b) || enter { s.choose(mut u, i) }
+    u.space(kit.Box { h: 12.0 })
+    if u.button_in("Cancel", .Outline, b) { s.power_ask = 0 }
+    u.shut()
+}

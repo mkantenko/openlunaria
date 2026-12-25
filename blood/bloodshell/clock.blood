@@ -1,0 +1,36 @@
+/// The displayed time: one wake-up a minute, exactly when it changes.
+namespace bloodshell
+
+pub struct Clock {
+    /// A timer that also fires when the clock is set or the machine wakes up.
+    fd: i32 = -1
+    minute: i64 = 0
+    /// "14:23", "Mon 15", "Monday, December 15"
+    time: str = "", day: str = "", date: str = ""
+}
+pub fn Clock.open() -> Clock needs { Sys, std.Unsafe } {
+    // LC_TIME
+    let _ = C.setlocale(2, c"")
+    // CLOCK_REALTIME, TFD_NONBLOCK | TFD_CLOEXEC
+    let c = Clock { fd: C.timerfd_create(0, 0x80800) }
+    c.set()
+    c
+}
+priv fn Clock.set(mut c: Clock) needs { Sys, std.Unsafe } {
+    let now = C.time(0)
+    c.minute = now / 60
+    c.time = local_time(now, "%H:%M")
+    c.day = local_time(now, "%a %-d")
+    c.date = local_time(now, "%A, %B %-d")
+    let spec: [i64; 4] = [0, 0, (now / 60 + 1) * 60, 0]
+    // TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET
+    let _ = C.timerfd_settime(c.fd, 3, spec, 0)
+}
+/// The timer fired; true when another time has to be shown.
+pub fn Clock.tick(mut c: Clock) -> bool needs { Sys, std.Unsafe } {
+    let eight: Vec<u8> = Vec.filled(8, 0)
+    let _ = C.read(c.fd, mut eight.items.slice_mut(0, 8))
+    let old = "${c.time} ${c.date}"
+    c.set()
+    old != "${c.time} ${c.date}"
+}

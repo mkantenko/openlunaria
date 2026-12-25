@@ -1,0 +1,166 @@
+/// Turns Wayland protocol XML into one Blood file of constants and signature tables.
+///
+/// Usage: `scanner [--consts NAMESPACE] FILE.xml.. > protocol.blood`. The compositor decodes
+/// messages from the signatures alone, so nothing else is generated. `--consts` leaves the
+/// tables out, for clients.
+namespace scanner
+
+struct Tag {
+    name: str
+    attrs: Map<str, str>
+    closing: bool
+    /// `<tag/>`
+    empty: bool = false
+}
+
+priv fn is_space(b: u8) -> bool { b == ' ' || b == '\n' || b == '\t' || b == '\r' }
+
+/// Reads the tag that starts at `from` (just after `<`); answers it and the offset after `>`.
+priv fn read_tag(b: [u8], from: u64) -> (Tag, u64) {
+    let at = from
+    let closing = b[at] == '/'
+    if closing { at += 1 }
+    let start = at
+    while !is_space(b[at]) && b[at] != '>' && b[at] != '/' { at += 1 }
+    let tag = Tag { name: std.text.from_utf8_lossy(b[start..at]), attrs: Map.new(), closing }
+    while b[at] != '>' {
+        if is_space(b[at]) || b[at] == '/' || b[at] == '?' {
+            tag.empty = b[at] == '/'
+            at += 1
+            continue
+        }
+        let key_from = at
+        while b[at] != '=' && b[at] != '>' { at += 1 }
+        if b[at] == '>' { break }
+        let key = std.text.from_utf8_lossy(b[key_from..at]).trim()
+        while b[at] != '"' && b[at] != '\'' { at += 1 }
+        let quote = b[at]
+        at += 1
+        let value_from = at
+        while b[at] != quote { at += 1 }
+        tag.attrs.insert(move key, std.text.from_utf8_lossy(b[value_from..at]))
+        at += 1
+    }
+    (tag, at + 1)
+}
+
+priv fn attr(t: Tag, key: str) -> str { t.attrs.lookup(key) ?? "" }
+
+priv fn upper(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 'a' && b <= 'z' { b - 32 } else if b == '.' || b == '-' { '_' } else { b })
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn starts_with_at(b: [u8], at: u64, what: str) -> bool {
+    if at + what.len() > b.len() { return false }
+    for i in 0..what.len() {
+        if b[at + i] != what.byte(i) { return false }
+    }
+    true
+}
+
+/// One letter per argument; upper case `S`, `O` allow null and `N` is an untyped new id.
+priv fn arg_letter(t: Tag) -> str {
+    let nullable = attr(t, "allow-null") == "true"
+    let kind = attr(t, "type")
+    if kind == "int" { return "i" }
+    if kind == "uint" { return "u" }
+    if kind == "fixed" { return "f" }
+    if kind == "string" { return if nullable { "S" } else { "s" } }
+    if kind == "object" { return if nullable { "O" } else { "o" } }
+    if kind == "new_id" { return if attr(t, "interface").is_empty() { "N" } else { "n" } }
+    if kind == "array" { return "a" }
+    "h"
+}
+
+struct Out {
+    consts: str = ""
+    names: str = ""
+    versions: str = ""
+    sigs: str = ""
+    bases: str = ""
+    count: u64 = 0
+    requests: u64 = 0
+}
+
+priv fn scan(text: str, mut out: Out) {
+    let b: [u8] = text
+    let at: u64 = 0
+    let iface = ""
+    let group = ""
+    let request: u64 = 0
+    let event: u64 = 0
+    let sig = ""
+    let in_request = false
+    while at < b.len() {
+        if b[at] != '<' {
+            at += 1
+            continue
+        }
+        if starts_with_at(b, at, "<!--") {
+            while !starts_with_at(b, at, "-->") { at += 1 }
+            continue
+        }
+        let (tag, next) = read_tag(b, at + 1)
+        at = next
+        if tag.closing {
+            if tag.name == "request" {
+                out.sigs.push("    \"$sig\",\n")
+                in_request = false
+            }
+            continue
+        }
+        if tag.name == "interface" {
+            iface = upper(attr(tag, "name"))
+            request = 0
+            event = 0
+            out.consts.push("\npub const I_$iface: u32 = ${out.count}\n")
+            out.names.push("    \"${attr(tag, "name")}\",\n")
+            out.versions.push("    ${attr(tag, "version")},\n")
+            out.bases.push("    ${out.requests},\n")
+            out.count += 1
+        } else if tag.name == "request" {
+            out.consts.push("pub const ${iface}_${upper(attr(tag, "name"))}: u32 = $request\n")
+            sig = if attr(tag, "type") == "destructor" { "~" } else { "" }
+            in_request = true
+            request += 1
+            out.requests += 1
+            if tag.empty {
+                out.sigs.push("    \"$sig\",\n")
+                in_request = false
+            }
+        } else if tag.name == "event" {
+            out.consts.push("pub const ${iface}_E_${upper(attr(tag, "name"))}: u32 = $event\n")
+            in_request = false
+            event += 1
+        } else if tag.name == "arg" && in_request {
+            sig.push(arg_letter(tag))
+        } else if tag.name == "enum" {
+            group = upper(attr(tag, "name"))
+        } else if tag.name == "entry" {
+            out.consts.push("pub const ${iface}_${group}_${upper(attr(tag, "name"))}: u32 = ${attr(tag, "value")}\n")
+        }
+    }
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    let out = Out {}
+    let args = std.os.args()
+    let consts = args.len() > 1 && args[0] == "--consts"
+    for i in (if consts { 2u64 } else { 0u64 })..args.len() { scan(std.sys.Fs.read_text(args[i])?, mut out) }
+    if consts {
+        std.sys.Stdio.write_out("// Generated by `make blood-protocol` from compositor/protocols/*.xml. Do not edit.\nnamespace ${args[1]}\n${out.consts}")?
+        return
+    }
+    out.bases.push("    ${out.requests},\n")
+    std.sys.Stdio.write_out("// Generated by `make blood-protocol` from protocols/*.xml. Do not edit.\nnamespace lunaria\n${out.consts}\n")?
+    std.sys.Stdio.write_out("pub const INTERFACE_COUNT: u32 = ${out.count}\n\n")?
+    std.sys.Stdio.write_out("/// Wire names, indexed by interface.\npub const INTERFACE_NAMES: [str; ${out.count}] = [\n${out.names}]\n\n")?
+    std.sys.Stdio.write_out("/// Newest version each protocol file describes.\npub const INTERFACE_VERSIONS: [u32; ${out.count}] = [\n${out.versions}]\n\n")?
+    std.sys.Stdio.write_out("/// Index of an interface's first request in `REQUEST_SIGNATURES`; the last entry is the total.\npub const REQUEST_BASE: [u64; ${out.count + 1}] = [\n${out.bases}]\n\n")?
+    std.sys.Stdio.write_out("/// One letter per argument, `~` first for destructors (letters: scanner `arg_letter`).\npub const REQUEST_SIGNATURES: [str; ${out.requests}] = [\n${out.sigs}]\n")?
+}

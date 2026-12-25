@@ -1,0 +1,245 @@
+/// D-Bus values and their wire format.
+namespace dbus
+
+/// One value. Integers narrower than 32 bits only occur when received; pass numbers as `U32` or `I32`.
+pub enum Value {
+    Byte(u8), Bool(bool), I16(i16), U16(u16), I32(i32), U32(u32), I64(i64), U64(u64), F64(f64)
+    Str(str), Path(str), Sig(str)
+    /// A file descriptor; whoever gets the message closes it.
+    Fd(i32)
+    /// `ay`, kept whole because pictures travel this way.
+    Bytes(Vec<u8>)
+    /// `of` is the signature of one item. Dictionaries are lists of `Pair`.
+    List { of: str, items: Vec<Value> }
+    Struct(Vec<Value>)
+    Pair(Vec<Value>)
+    Variant(Vec<Value>)
+}
+
+/// The value as the content of a variant.
+pub fn boxed(move v: Value) -> Value { .Variant([v]) }
+/// An `a{sv}` dictionary.
+pub fn dict(move fields: Vec<(str, Value)>) -> Value {
+    let items: Vec<Value> = []
+    for (k, v) in move fields { items.push(.Pair([.Str(k), .Variant([v])])) }
+    .List { of: "{sv}", items }
+}
+pub fn strings(list: Vec<str>) -> Value {
+    let items: Vec<Value> = []
+    for s in list { items.push(.Str(s.clone())) }
+    .List { of: "s", items }
+}
+
+// Reading: a value of another type answers the type's empty value, since peers send what they like.
+
+pub fn Value.text(v: Value) -> str {
+    match v { .Str(s) | .Path(s) | .Sig(s) => s.clone(), .Variant(b) => b[0].text(), _ => "" }
+}
+pub fn Value.int(v: Value) -> i64 {
+    match v {
+        .Byte(n) => n.to_i64(), .I16(n) => n.to_i64(), .U16(n) => n.to_i64(), .I32(n) => n.to_i64(), .U32(n) => n.to_i64()
+        .I64(n) => n, .U64(n) => n.to_i64(), .F64(n) => n.to_i64(), .Bool(b) => if b { 1 } else { 0 }, .Variant(b) => b[0].int(), _ => 0
+    }
+}
+pub fn Value.num(v: Value) -> f64 {
+    match v { .F64(n) => n, .Variant(b) => b[0].num(), _ => v.int().to_f64() }
+}
+pub fn Value.truth(v: Value) -> bool { v.int() != 0 }
+/// The strings of a list.
+pub fn Value.texts(v: Value) -> Vec<str> {
+    match v { .List { items, .. } => [i.text() for i in items], .Variant(b) => b[0].texts(), _ => [] }
+}
+/// Calls `f` with every key and value of a dictionary.
+pub fn Value.each(v: Value, f: (str, Value) -> ()) {
+    match v {
+        .List { items, .. } => for i in items { if i is .Pair(kv) { f(kv[0].text(), kv[1]) } }
+        .Variant(b) => b[0].each(f)
+        _ => ()
+    }
+}
+
+// ---- wire format ----
+
+pub fn Value.sig(v: Value) -> str {
+    match v {
+        .Byte(_) => "y", .Bool(_) => "b", .I16(_) => "n", .U16(_) => "q", .I32(_) => "i", .U32(_) => "u", .I64(_) => "x", .U64(_) => "t"
+        .F64(_) => "d", .Str(_) => "s", .Path(_) => "o", .Sig(_) => "g", .Fd(_) => "h", .Bytes(_) => "ay"
+        .List { of, .. } => "a$of"
+        .Struct(xs) => "(${sig_of(xs)})"
+        .Pair(xs) => "{${sig_of(xs)}}"
+        .Variant(_) => "v"
+    }
+}
+pub fn sig_of(vs: Vec<Value>) -> str {
+    let out = ""
+    for v in vs { out.push(v.sig()) }
+    out
+}
+
+priv fn pad(mut b: std.bytes.Bytes, n: u64) { while b.len() % n != 0 { b.push_byte(0) } }
+priv fn put_text(mut b: std.bytes.Bytes, s: str) {
+    pad(mut b, 4)
+    b.push_u32_le(s.len().to_u32())
+    b.push_str(s)
+    b.push_byte(0)
+}
+priv fn put_sig(mut b: std.bytes.Bytes, s: str) {
+    b.push_byte(s.len().to_u8())
+    b.push_str(s)
+    b.push_byte(0)
+}
+priv fn align_of(kind: u8) -> u64 {
+    match kind { 'y' | 'g' | 'v' => 1, 'n' | 'q' => 2, 'x' | 't' | 'd' | '(' | '{' => 8, _ => 4 }
+}
+priv fn patch(mut hole: [u8], n: u64) { for i in 0u64..4 { hole[i] = (n >> (i * 8)).to_u8() } }
+priv fn put(mut b: std.bytes.Bytes, v: Value) {
+    match v {
+        .Byte(n) => b.push_byte(n)
+        .I16(n) => { pad(mut b, 2); b.push_u16_le(n.to_u16()) }
+        .U16(n) => { pad(mut b, 2); b.push_u16_le(n) }
+        .Bool(t) => { pad(mut b, 4); b.push_u32_le(if t { 1 } else { 0 }) }
+        .I32(n) => { pad(mut b, 4); b.push_u32_le(n.to_u32()) }
+        .U32(n) => { pad(mut b, 4); b.push_u32_le(n) }
+        // Descriptors aren't sent: nothing here needs to.
+        .Fd(_) => { pad(mut b, 4); b.push_u32_le(0) }
+        .I64(n) => { pad(mut b, 8); b.push_u64_le(n.to_u64()) }
+        .U64(n) => { pad(mut b, 8); b.push_u64_le(n) }
+        .F64(n) => { pad(mut b, 8); b.push_u64_le(n.to_bits()) }
+        .Str(s) | .Path(s) => put_text(mut b, s)
+        .Sig(s) => put_sig(mut b, s)
+        .Bytes(d) => { pad(mut b, 4); b.push_u32_le(d.len().to_u32()); b.push_bytes(d) }
+        .Struct(xs) | .Pair(xs) => { pad(mut b, 8); for x in xs { put(mut b, x) } }
+        .Variant(x) => { put_sig(mut b, x[0].sig()); put(mut b, x[0]) }
+        .List { of, items } => {
+            pad(mut b, 4)
+            let at = b.len()
+            b.push_u32_le(0)
+            pad(mut b, align_of(of.byte(0)))
+            let from = b.len()
+            for x in items { put(mut b, x) }
+            let n = b.len() - from
+            patch(mut b.slice_mut(at, at + 4), n)
+        }
+    }
+}
+
+/// Where decoding stands. Offsets count from the start of the message, as alignment does.
+@derive(Copy)
+struct Reader { at: u64, bad: bool = false, depth: u32 = 0 }
+
+priv fn skip_pad(mut r: Reader, n: u64) { r.at = (r.at + n - 1) / n * n }
+priv fn raw(mut r: Reader, b: [u8], n: u64) -> u64 {
+    skip_pad(mut r, n)
+    if r.bad || r.at + n > b.len() {
+        r.bad = true
+        return 0
+    }
+    let v: u64 = 0
+    for i in 0..n { v |= b[r.at + i].to_u64() << (i * 8) }
+    r.at += n
+    v
+}
+priv fn text_of(mut r: Reader, b: [u8], n: u64) -> str {
+    if r.bad || n >= b.len() || r.at + n + 1 > b.len() {
+        r.bad = true
+        return ""
+    }
+    let s = std.text.from_utf8_lossy(b[r.at..r.at + n])
+    r.at += n + 1
+    s
+}
+/// End of the complete type that starts at `at`; 0 when the signature is broken.
+priv fn type_end(sig: str, at: u64) -> u64 {
+    let i = at
+    while i < sig.len() && sig.byte(i) == 'a' { i += 1 }
+    if i >= sig.len() { return 0 }
+    let k = sig.byte(i)
+    if k != '(' && k != '{' { return i + 1 }
+    let depth: i32 = 0
+    while i < sig.len() {
+        let c = sig.byte(i)
+        if c == '(' || c == '{' { depth += 1 } else if c == ')' || c == '}' { depth -= 1 }
+        i += 1
+        if depth == 0 { return i }
+    }
+    0
+}
+priv fn get(mut r: Reader, b: [u8], sig: str, fds: Vec<i32>) -> Value {
+    if r.bad || sig.is_empty() || r.depth > 32 {
+        r.bad = true
+        return .Byte(0)
+    }
+    match sig.byte(0) {
+        'y' => .Byte(raw(mut r, b, 1).to_u8())
+        'b' => .Bool(raw(mut r, b, 4) != 0)
+        'n' => .I16(raw(mut r, b, 2).to_i16())
+        'q' => .U16(raw(mut r, b, 2).to_u16())
+        'i' => .I32(raw(mut r, b, 4).to_i32())
+        'u' => .U32(raw(mut r, b, 4).to_u32())
+        'x' => .I64(raw(mut r, b, 8).to_i64())
+        't' => .U64(raw(mut r, b, 8))
+        'd' => .F64(f64.from_bits(raw(mut r, b, 8)))
+        's' => { let n = raw(mut r, b, 4); .Str(text_of(mut r, b, n)) }
+        'o' => { let n = raw(mut r, b, 4); .Path(text_of(mut r, b, n)) }
+        'g' => { let n = raw(mut r, b, 1); .Sig(text_of(mut r, b, n)) }
+        'h' => { let n = raw(mut r, b, 4); .Fd(fds.get_cloned(n) ?? -1) }
+        'v' => {
+            let n = raw(mut r, b, 1)
+            let inner = text_of(mut r, b, n)
+            r.depth += 1
+            let v = get(mut r, b, inner, fds)
+            r.depth -= 1
+            .Variant([v])
+        }
+        'a' => {
+            let of = sig[1..sig.len()].clone()
+            let n = raw(mut r, b, 4)
+            if of.is_empty() || r.bad || n > b.len() {
+                r.bad = true
+                return .Byte(0)
+            }
+            skip_pad(mut r, align_of(of.byte(0)))
+            let end = r.at + n
+            if end > b.len() {
+                r.bad = true
+                return .Byte(0)
+            }
+            if of == "y" {
+                let out = std.bytes.Bytes.new()
+                out.push_bytes(b[r.at..end])
+                r.at = end
+                return .Bytes(std.bytes.Bytes.into_vec(move out))
+            }
+            let items: Vec<Value> = []
+            r.depth += 1
+            while r.at < end && !r.bad { items.push(get(mut r, b, of, fds)) }
+            r.depth -= 1
+            .List { of, items }
+        }
+        '(' | '{' => {
+            skip_pad(mut r, 8)
+            r.depth += 1
+            let xs = get_all(mut r, b, sig[1..sig.len() - 1], fds)
+            r.depth -= 1
+            if sig.byte(0) == '(' { .Struct(xs) } else if xs.len() == 2 { .Pair(xs) } else {
+                r.bad = true
+                .Byte(0)
+            }
+        }
+        _ => { r.bad = true; .Byte(0) }
+    }
+}
+priv fn get_all(mut r: Reader, b: [u8], sig: str, fds: Vec<i32>) -> Vec<Value> {
+    let out: Vec<Value> = []
+    let at: u64 = 0
+    while at < sig.len() && !r.bad {
+        let end = type_end(sig, at)
+        if end == 0 {
+            r.bad = true
+            break
+        }
+        out.push(get(mut r, b, sig[at..end], fds))
+        at = end
+    }
+    out
+}

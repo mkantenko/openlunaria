@@ -1,0 +1,342 @@
+/// Settings: `~/.config/lunaria/compositor.toml`.
+namespace lunaria
+
+pub struct Config {
+    kb_layout: str = "us,ua"
+    kb_options: str = "compose:rctrl"
+    repeat_rate: i32 = 25
+    repeat_delay: i32 = 400
+    natural_scroll: bool = true
+    tap: bool = true
+    click_method: str = "clickfinger"
+    pointer_speed: f64 = 0.0
+    gestures: bool = true
+    snapping: bool = true
+    animations: bool = true
+    speed: f64 = 1.0
+    blur: bool = true
+    blur_passes: i32 = 3
+    border: bool = false
+    border_width: i32 = 2
+    border_color: Rgba
+    radius: i32 = 29
+    shadow_radius: f64 = 68.0
+    shadow_spread: f64 = 2.0
+    shadow_offset: f64 = 0.0
+    shadow_color: Rgba
+    outer_radius: f64 = 45.0
+    outer_spread: f64 = 1.0
+    outer_color: Rgba
+    title_color: Rgba
+    title_text: Rgba
+    open_ms: i64 = 180
+    close_ms: i64 = 140
+    minimize_ms: i64 = 220
+    maximize_ms: i64 = 200
+    layer_fade_ms: i64 = 150
+    dpms_timeout: i64 = 600
+    layer_rules: Vec<LayerRule>
+    window_rules: Vec<WindowRule>
+    outputs: Vec<OutputRule>
+    spawn: Vec<str>
+}
+
+pub struct LayerRule {
+    ns: str
+    radius: i32 = 16
+    blur: bool = false
+    shadow: bool = false
+    shadow_radius: f64 = 32.0
+    shadow_spread: f64 = 0.0
+    shadow_offset: f64 = 8.0
+    shadow_color: Rgba
+}
+
+pub struct WindowRule { app_id: str, blur: bool = false, opacity: f64 = 1.0 }
+
+/// What `[[output]]` fixes for a monitor; absent settings keep what the monitor prefers.
+pub struct OutputRule {
+    name: str
+    enabled: bool = true
+    /// 0: chosen from the monitor's size.
+    scale: f64 = 0.0
+    transform: u32 = 0
+    w: i32 = 0
+    h: i32 = 0
+    refresh: i32 = 0
+    placed: bool = false
+    x: i32 = 0
+    y: i32 = 0
+}
+
+pub const MOD_CTRL: u32 = 1
+pub const MOD_ALT: u32 = 2
+pub const MOD_SHIFT: u32 = 4
+pub const MOD_SUPER: u32 = 8
+
+/// `sym` 0 stands for a lone tap of the modifier in `mods`.
+pub struct Bind { mods: u32, sym: u32, action: str }
+
+/// `#RRGGBB` or `#AARRGGBB`, straight alpha, as premultiplied.
+pub fn color(text: str) -> Rgba {
+    let hex = text.trim().replace("#", "")
+    let v: u32 = 0
+    for i in 0..hex.len() {
+        let b = hex.byte(i)
+        let d: u32 = if b >= '0' && b <= '9' { b.to_u32() - 48 } else if b >= 'a' && b <= 'f' { b.to_u32() - 87 } else if b >= 'A' && b <= 'F' { b.to_u32() - 55 } else { 0 }
+        v = (v << 4) | d
+    }
+    let a = if hex.len() > 6 { (v >> 24).to_f32() / 255.0 } else { 1.0 }
+    premul(((v >> 16) & 0xff).to_f32() / 255.0, ((v >> 8) & 0xff).to_f32() / 255.0, (v & 0xff).to_f32() / 255.0, a)
+}
+pub fn premul(r: f32, g: f32, b: f32, a: f32) -> Rgba { Rgba { r: r * a, g: g * a, b: b * a, a } }
+
+pub fn Config.new() -> Config {
+    let shade = color("#21000000")
+    Config {
+        border_color: color("#007FFF"), shadow_color: shade, outer_color: shade
+        title_color: color("#CCF6FBFF"), title_text: color("#1C1C1C")
+        layer_rules: [], window_rules: [], outputs: [], spawn: []
+    }
+}
+
+priv fn num(t: toml.Value, key: str, old: f64) -> f64 {
+    if t.get_float(key) is .Some(v) { return v }
+    if t.get_int(key) is .Some(v) { return v.to_f64() }
+    old
+}
+priv fn int(t: toml.Value, key: str, old: i32) -> i32 {
+    if t.get_int(key) is .Some(v) { small(v) } else { old }
+}
+priv fn shade(t: toml.Value, key: str, old: Rgba) -> Rgba { if t.get_str(key) is .Some(v) { color(v) } else { old } }
+priv fn table(t: toml.Value, key: str) -> toml.Value { t.get_table(key) ?? toml.Value.Table { entries: [] } }
+
+pub fn parse_config(text: str, mut binds: Vec<(str, str)>) -> Config fails { toml.Error } {
+    let doc = toml.parse(text)?
+    let c = Config.new()
+    let input = table(doc, "input")
+    let kb = table(input, "keyboard")
+    c.kb_layout = kb.get_str("layout") ?? c.kb_layout
+    c.kb_options = kb.get_str("options") ?? c.kb_options
+    c.repeat_rate = imax(int(kb, "repeat_rate", c.repeat_rate), 0)
+    c.repeat_delay = imax(int(kb, "repeat_delay", c.repeat_delay), 1)
+    let tp = table(input, "touchpad")
+    c.natural_scroll = tp.get_bool("natural_scroll") ?? true
+    c.tap = tp.get_bool("tap") ?? true
+    c.click_method = tp.get_str("click_method") ?? c.click_method
+    c.pointer_speed = num(table(input, "pointer"), "speed", 0.0).clamp(-1.0, 1.0)
+    c.gestures = table(doc, "gestures").get_bool("enabled") ?? true
+    c.snapping = table(doc, "snapping").get_bool("enabled") ?? true
+    let an = table(doc, "animations")
+    c.animations = an.get_bool("enabled") ?? true
+    c.speed = num(an, "speed", 1.0).clamp(0.05, 20.0)
+    let bl = table(doc, "blur")
+    c.blur = bl.get_bool("enabled") ?? true
+    c.blur_passes = iclamp(int(bl, "passes", 3), 1, 6)
+    let bo = table(doc, "border")
+    c.border = bo.get_bool("enabled") ?? false
+    c.border_width = iclamp(int(bo, "width", 2), 0, 64)
+    c.border_color = shade(bo, "color", c.border_color)
+    let d = table(doc, "decoration")
+    c.radius = iclamp(int(d, "radius", c.radius), 0, 200)
+    c.shadow_radius = num(d, "shadow_radius", c.shadow_radius).clamp(0.0, 300.0)
+    c.shadow_spread = num(d, "shadow_spread", c.shadow_spread).clamp(-100.0, 100.0)
+    c.shadow_offset = num(d, "shadow_offset_y", c.shadow_offset).clamp(-300.0, 300.0)
+    c.shadow_color = shade(d, "shadow_color", c.shadow_color)
+    c.outer_radius = num(d, "outer_shadow_radius", c.outer_radius).clamp(0.0, 300.0)
+    c.outer_spread = num(d, "outer_shadow_spread", c.outer_spread).clamp(-100.0, 100.0)
+    c.outer_color = shade(d, "outer_shadow_color", c.outer_color)
+    c.title_color = shade(d, "titlebar_color", c.title_color)
+    c.title_text = shade(d, "titlebar_text_color", c.title_text)
+    c.open_ms = d.get_int("open_ms") ?? c.open_ms
+    c.close_ms = d.get_int("close_ms") ?? c.close_ms
+    c.minimize_ms = d.get_int("minimize_ms") ?? c.minimize_ms
+    c.maximize_ms = d.get_int("maximize_ms") ?? c.maximize_ms
+    c.layer_fade_ms = d.get_int("layer_fade_ms") ?? c.layer_fade_ms
+    c.dpms_timeout = table(doc, "idle").get_int("dpms_timeout") ?? c.dpms_timeout
+    for r in doc.get_array("layer_rule") ?? [] {
+        c.layer_rules.push(LayerRule {
+            ns: r.get_str("namespace") ?? "", radius: iclamp(int(r, "radius", 16), 0, 500), blur: r.get_bool("blur") ?? false, shadow: r.get_bool("shadow") ?? false
+            shadow_radius: num(r, "shadow_radius", 32.0).clamp(0.0, 300.0), shadow_spread: num(r, "shadow_spread", 0.0).clamp(-100.0, 100.0)
+            shadow_offset: num(r, "shadow_offset_y", 8.0).clamp(-300.0, 300.0), shadow_color: shade(r, "shadow_color", color("#40000000"))
+        })
+    }
+    for r in doc.get_array("window_rule") ?? [] {
+        c.window_rules.push(WindowRule { app_id: r.get_str("app_id") ?? "", blur: r.get_bool("blur") ?? false, opacity: num(r, "opacity", 1.0).clamp(0.0, 1.0) })
+    }
+    for r in doc.get_array("output") ?? [] { c.outputs.push(output_rule(r)) }
+    for r in doc.get_array("spawn") ?? [] { if r.get_str("command") is .Some(s) { c.spawn.push(s) } }
+    for r in doc.get_array("bind") ?? [] { binds.push((r.get_str("keys") ?? "", r.get_str("action") ?? "")) }
+    c
+}
+
+/// `[[output]]`: name, enabled, scale, transform ("90", "flipped-270"..), mode ("1920x1080@60"), position [x, y].
+priv fn output_rule(r: toml.Value) -> OutputRule {
+    let o = OutputRule { name: r.get_str("name") ?? "", enabled: r.get_bool("enabled") ?? true }
+    o.scale = num(r, "scale", 0.0)
+    if o.scale != 0.0 { o.scale = snap_scale(o.scale) }
+    let names = ["normal", "90", "180", "270", "flipped", "flipped-90", "flipped-180", "flipped-270"]
+    let want = r.get_str("transform") ?? "normal"
+    for i in 0..names.len() { if names[i] == want { o.transform = i.to_u32() } }
+    let nums: Vec<f64> = []
+    for part in (r.get_str("mode") ?? "").replace("x", " ").replace("@", " ").split(" ") { nums.push(std.num.parse_f64(part) ?? 0.0) }
+    if nums.len() >= 2 {
+        o.w = nums[0].to_i32()
+        o.h = nums[1].to_i32()
+    }
+    if nums.len() >= 3 { o.refresh = round_i(nums[2] * 1000.0) }
+    let at = r.get_array("position") ?? []
+    if at.len() == 2 && at[0] is .Int(x) && at[1] is .Int(y) {
+        o.placed = true
+        o.x = small(x)
+        o.y = small(y)
+    }
+    o
+}
+/// Scales go to clients in 120ths, so only those are exact.
+pub fn snap_scale(s: f64) -> f64 { (s.clamp(0.5, 8.0) * 120.0).round() / 120.0 }
+
+test "colours are premultiplied" {
+    let c = color("#80FF0000")
+    assert c.r == c.a && c.g == 0.0 && c.a > 0.5 && c.a < 0.51
+    assert color("#1C1C1C").a == 1.0
+}
+
+// ---- loading ----
+
+pub fn read_file(path: str) -> Option<str> needs { Sys } {
+    let all = read_bytes(path)
+    if all.len() == 0 { .None } else { .Some(std.text.from_utf8_lossy(all)) }
+}
+/// Content of a file; empty when it can't be read.
+pub fn read_bytes(path: str) -> Vec<u8> needs { Sys } {
+    let fd = open_path(path, O_CLOEXEC)
+    if fd < 0 { return [] }
+    let all = std.bytes.Bytes.new()
+    let chunk: Vec<u8> = Vec.filled(65536, 0)
+    while true {
+        let n = C.read(fd, mut chunk.items.slice_mut(0, 65536))
+        if n <= 0 { break }
+        all.push_bytes(chunk.view_of()[0..n.to_u64()])
+    }
+    let _ = C.close(fd)
+    std.bytes.Bytes.into_vec(move all)
+}
+
+/// Creates or replaces a file.
+pub fn write_file(path: str, data: [u8]) -> bool needs { Sys } {
+    let ok = false
+    provide { std.mem.Arena } {
+        try {
+            // O_WRONLY | O_CREAT | O_TRUNC
+            let fd = C.open_mode(std.ffi.CStr.from_str(path)?, 0x80241, 0o644)
+            if fd >= 0 {
+                let at: u64 = 0
+                while at < data.len() {
+                    let n = C.write(fd, data[at..data.len()])
+                    if n <= 0 { break }
+                    at += n.to_u64()
+                }
+                ok = at == data.len()
+                let _ = C.close(fd)
+            }
+        } catch { std.Malformed { .. } => no_c_text(path) }
+    }
+    ok
+}
+
+pub fn env(name: std.ffi.CStr) -> str needs { Sys } { str_at(C.getenv(name)) }
+
+pub fn config_path() -> str needs { Sys } {
+    let base = env(c"XDG_CONFIG_HOME")
+    if base.is_empty() { base = "${env(c"HOME")}/.config" }
+    "$base/lunaria/compositor.toml"
+}
+
+/// Modification time, 0 when the file is missing.
+pub fn file_mtime(path: str) -> u64 needs { Sys, std.Unsafe } {
+    let fd = open_path(path, O_CLOEXEC)
+    if fd < 0 { return 0 }
+    let st = zalloc(256)
+    let _ = C.fstat(fd, st)
+    let t = rd64(st + 88) * 1000000000 + rd64(st + 96)
+    C.free(st)
+    let _ = C.close(fd)
+    t
+}
+
+/// Reads the settings, installing the default file first when there is none. A broken file keeps
+/// the desktop usable with the defaults.
+pub fn load_config(mut c: Comp) needs { Sys, std.Unsafe } {
+    let path = config_path()
+    let text = read_file(path) ?? ""
+    if text.is_empty() {
+        let dir = std.text.strip_suffix(path, "/compositor.toml") ?? ""
+        provide { std.mem.Arena } {
+            try {
+                let up = std.text.strip_suffix(dir, "/lunaria") ?? ""
+                let _ = C.mkdir(std.ffi.CStr.from_str(up)?, 0o755)
+                let _ = C.mkdir(std.ffi.CStr.from_str(dir)?, 0o755)
+                // O_WRONLY | O_CREAT | O_EXCL
+                let fd = C.open_mode(std.ffi.CStr.from_str(path)?, 0x800c1, 0o644)
+                if fd >= 0 {
+                    let _ = C.write(fd, DEFAULT_CONFIG)
+                    let _ = C.close(fd)
+                }
+            } catch { std.Malformed { .. } => no_c_text(path) }
+        }
+        text = DEFAULT_CONFIG
+    }
+    let raw: Vec<(str, str)> = []
+    try { c.cfg = parse_config(text, mut raw)? } catch {
+        toml.Error { line, msg, .. } => {
+            log("$path line $line: $msg; using the default settings")
+            raw = []
+            try { c.cfg = parse_config(DEFAULT_CONFIG, mut raw)? } catch { toml.Error { line, msg, .. } => log("the default settings, line $line: $msg") }
+        }
+    }
+    c.cfg_mtime = file_mtime(path)
+    c.binds = []
+    for (keys, action) in raw {
+        if parse_bind(keys, action) is .Some(b) { c.binds.push(b) } else { log("ignoring bind \"$keys\" = \"$action\"") }
+    }
+}
+
+const BUILTINS: [str; 24] = [
+    "close", "maximize", "minimize", "fullscreen", "layout_next", "layout_last", "quit", "reload_config"
+    "volume_up", "volume_down", "volume_mute", "brightness_up", "brightness_down", "media_play_pause", "media_next", "media_prev"
+    "snap_left", "snap_right", "snap_top_left", "snap_top_right", "snap_bottom_left", "snap_bottom_right"
+    "move_to_next_output", "screen_off"
+]
+pub fn known_action(a: str) -> bool {
+    for b in BUILTINS { if b == a { return true } }
+    a.starts_with("shell:") || a.starts_with("spawn:")
+}
+
+pub fn lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn parse_bind(keys: str, action: str) -> Option<Bind> needs { Sys } {
+    if !known_action(action) { return .None }
+    let mods: u32 = 0
+    let sym: u32 = 0
+    for raw in keys.split("+") {
+        let part = raw.trim()
+        let low = lower(part)
+        if low == "ctrl" || low == "control" { mods |= MOD_CTRL } else if low == "alt" { mods |= MOD_ALT } else if low == "shift" { mods |= MOD_SHIFT } else if low == "super" || low == "logo" || low == "meta" { mods |= MOD_SUPER } else {
+            if sym != 0 { return .None }
+            provide { std.mem.Arena } {
+                try { sym = Xkb.sym_from_name(std.ffi.CStr.from_str(part)?, 1) } catch { std.Malformed { .. } => no_c_text(part) }
+            }
+            if sym == 0 { return .None }
+        }
+    }
+    if sym == 0 && !(mods == 1 || mods == 2 || mods == 4 || mods == 8) { return .None }
+    .Some(Bind { mods, sym, action: action.clone() })
+}

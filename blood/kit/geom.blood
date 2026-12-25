@@ -1,0 +1,128 @@
+/// Rectangles, colours and damage.
+namespace kit
+
+@derive(Copy, Eq, Show)
+pub struct Rect { x: i32 = 0, y: i32 = 0, w: i32 = 0, h: i32 = 0 }
+
+/// A rectangle in window units or, inside the painter, in pixels.
+@derive(Copy, Eq, Show)
+pub struct Area { x: f64 = 0.0, y: f64 = 0.0, w: f64 = 0.0, h: f64 = 0.0 }
+
+pub fn imin(a: i32, b: i32) -> i32 { if a < b { a } else { b } }
+pub fn imax(a: i32, b: i32) -> i32 { if a > b { a } else { b } }
+pub fn iclamp(v: i32, lo: i32, hi: i32) -> i32 { imin(imax(v, lo), hi) }
+
+pub fn Rect.empty(r: Rect) -> bool { r.w <= 0 || r.h <= 0 }
+pub fn Rect.meets(a: Rect, b: Rect) -> bool {
+    !a.empty() && !b.empty() && a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
+}
+pub fn Rect.covers(a: Rect, b: Rect) -> bool {
+    b.x >= a.x && b.y >= a.y && b.x + b.w <= a.x + a.w && b.y + b.h <= a.y + a.h
+}
+pub fn Rect.clip(a: Rect, b: Rect) -> Rect {
+    let x = imax(a.x, b.x)
+    let y = imax(a.y, b.y)
+    let r = imin(a.x + a.w, b.x + b.w)
+    let d = imin(a.y + a.h, b.y + b.h)
+    if r <= x || d <= y { return Rect {} }
+    Rect { x, y, w: r - x, h: d - y }
+}
+/// Smallest rectangle around both.
+pub fn Rect.join(a: Rect, b: Rect) -> Rect {
+    if a.empty() { return b }
+    if b.empty() { return a }
+    let x = imin(a.x, b.x)
+    let y = imin(a.y, b.y)
+    Rect { x, y, w: imax(a.x + a.w, b.x + b.w) - x, h: imax(a.y + a.h, b.y + b.h) - y }
+}
+
+pub fn Area.has(r: Area, x: f64, y: f64) -> bool { x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h }
+pub fn Area.clip(a: Area, b: Area) -> Area {
+    let x = a.x.max(b.x)
+    let y = a.y.max(b.y)
+    Area { x, y, w: ((a.x + a.w).min(b.x + b.w) - x).max(0.0), h: ((a.y + a.h).min(b.y + b.h) - y).max(0.0) }
+}
+pub fn Area.scaled(a: Area, k: f64) -> Area { Area { x: a.x * k, y: a.y * k, w: a.w * k, h: a.h * k } }
+/// The nearest whole pixels, so edges stay sharp at any scale.
+pub fn Area.snapped(a: Area) -> Area {
+    let x = a.x.round()
+    let y = a.y.round()
+    Area { x, y, w: (a.x + a.w).round() - x, h: (a.y + a.h).round() - y }
+}
+/// Every pixel it touches.
+pub fn Area.outer(a: Area) -> Rect {
+    let x = a.x.floor().to_i32()
+    let y = a.y.floor().to_i32()
+    Rect { x, y, w: (a.x + a.w).ceil().to_i32() - x, h: (a.y + a.h).ceil().to_i32() - y }
+}
+pub fn Area.grow(a: Area, n: f64) -> Area { Area { x: a.x - n, y: a.y - n, w: a.w + 2.0 * n, h: a.h + 2.0 * n } }
+
+priv const MAX_DAMAGE: u64 = 16
+
+/// Adds `r`, merging whatever it touches, so no pixel is painted twice.
+pub fn add_damage(mut list: Vec<Rect>, r: Rect) {
+    if r.empty() { return }
+    let cur = r
+    let i: u64 = 0
+    while i < list.len() {
+        if list[i].covers(cur) { return }
+        if list[i].meets(cur) || list.len() >= MAX_DAMAGE {
+            cur = cur.join(list[i])
+            let _ = try list.swap_remove(i)
+            i = 0
+            continue
+        }
+        i += 1
+    }
+    list.push(cur)
+}
+
+// ---- colours: 0xAARRGGBB, straight alpha ----
+
+pub fn alpha(c: u32) -> u32 { c >> 24 }
+/// The colour with its alpha multiplied by `k` (0 to 1).
+pub fn fade(c: u32, k: f64) -> u32 {
+    if k >= 1.0 { return c }
+    (c & 0xffffff) | (((c >> 24).to_f64() * k.max(0.0)).round().to_u32() << 24)
+}
+/// Between two colours; `t` from 0 to 1.
+pub fn mix(a: u32, b: u32, t: f64) -> u32 {
+    if t <= 0.0 || a == b { return a }
+    if t >= 1.0 { return b }
+    // Mix premultiplied, so a transparent end doesn't bring its own hue.
+    let ka = (a >> 24).to_f64() * (1.0 - t)
+    let kb = (b >> 24).to_f64() * t
+    let k = ka + kb
+    if k <= 0.0 { return 0 }
+    let out = k.round().to_u32() << 24
+    for s in [16u32, 8, 0] { out |= ((((a >> s) & 255).to_f64() * ka + ((b >> s) & 255).to_f64() * kb) / k).round().to_u32() << s }
+    out
+}
+/// Multiplies the colour channels, as Qt's `darker` and `lighter` do.
+pub fn shade(c: u32, k: f64) -> u32 {
+    let out = c & 0xff000000
+    for s in [16u32, 8, 0] { out |= (((c >> s) & 255).to_f64() * k).round().min(255.0).to_u32() << s }
+    out
+}
+/// Premultiplied, as the pixels are kept.
+pub fn premul(c: u32) -> u32 {
+    let a = c >> 24
+    if a == 255 { return c }
+    let r = div255(((c >> 16) & 255) * a)
+    let g = div255(((c >> 8) & 255) * a)
+    (a << 24) | (r << 16) | (g << 8) | div255((c & 255) * a)
+}
+@inline
+pub fn div255(v: u32) -> u32 {
+    let t = v + 128
+    (t + (t >> 8)) >> 8
+}
+
+test "damage rectangles never overlap" {
+    let list: Vec<Rect> = []
+    for i in 0..60 {
+        let k = i.to_i32()
+        add_damage(mut list, Rect { x: (k * 37) % 300, y: (k * 91) % 200, w: 20, h: 15 })
+    }
+    for a in 0..list.len() { for b in 0..list.len() { assert a == b || !list[a].meets(list[b]) } }
+}

@@ -1,0 +1,36 @@
+namespace xdg
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.write_text(path, text)?
+}
+
+test "applications are found, translated, matched to windows and started" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/h"), ("XDG_DATA_DIRS", "/a/:/b"), ("PATH", "/bin"), ("LANG", "uk_UA.UTF-8")])?) } {
+        put("/a/applications/org.x.View.desktop", "[Desktop Entry]\nType=Application\nName=Viewer\nName[uk]=Перегляд\nName[de]=Bild\nKeywords=photo;\nIcon=view\nExec=view --title \"my \\\"q\\\" 100%%\" %U --name=%c\n[Desktop Action a]\nName=No\n")?
+        put("/b/applications/org.x.View.desktop", "[Desktop Entry]\nType=Application\nName=Shadowed\n")?
+        put("/b/applications/sub/two.desktop", "[Desktop Entry]\nType=Application\nName=Two\nStartupWMClass=TwoWin\nNoDisplay=true\n")?
+        put("/b/applications/gone.desktop", "[Desktop Entry]\nType=Application\nName=Gone\nTryExec=nope\n")?
+        let all = apps()
+        assert std.text.join([a.id.clone() for a in all], " ") == "sub-two org.x.View"
+        assert search(all, "PHOTO") == [1u64] && search(all, "two").is_empty()
+        assert std.text.join(all[1].command(["/f 1", "/f2"]), "|") == "view|--title|my \"q\" 100%|/f 1|/f2|--name=Перегляд"
+        let ids = ["${(app_of_window(w) ?? Entry { categories: [], keywords: [] }).id}" for w in ["twowin", "view", "org.x.view", "other"]]
+        assert std.text.join(ids, ",") == "sub-two,org.x.View,org.x.View,"
+    }
+}
+
+test "icons come from the closest size of the first theme that has them" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/h"), ("XDG_DATA_DIRS", "/a")])?) } {
+        put("/a/icons/t/index.theme", "[Icon Theme]\nInherits=p\n[apps/16]\nSize=16\nType=Fixed\n[apps/48]\nSize=48\nMinSize=48\nMaxSize=256\nType=Scalable\n[none/9]\nSize=9\n")?
+        put("/a/icons/p/index.theme", "[Icon Theme]\n[apps]\nSize=22\n")?
+        put("/a/icons/hicolor/index.theme", "[Icon Theme]\n[64x64/apps]\nSize=64\n[512x512/apps]\nSize=512\n")?
+        for f in ["t/apps/16/x.svg", "t/apps/48/x.svg", "p/apps/y.png", "hicolor/64x64/apps/z.png", "hicolor/512x512/apps/z.png", "hicolor/64x64/apps/x.png"] { put("/a/icons/$f", "")? }
+        put("/a/pixmaps/old.png", "")?
+        let t = Icons.open("t")
+        assert t.find("x", 16) == "/a/icons/t/apps/16/x.svg" && t.find("x.png", 100) == "/a/icons/t/apps/48/x.svg"
+        assert t.find("y", 48) == "/a/icons/p/apps/y.png"
+        assert t.find("z", 104) == "/a/icons/hicolor/64x64/apps/z.png" && t.find("z", 300) == "/a/icons/hicolor/512x512/apps/z.png"
+        assert t.find("old", 48) == "/a/pixmaps/old.png" && t.find("nothing", 48) == "" && t.find("/a/pixmaps/old.png", 1) == "/a/pixmaps/old.png"
+    }
+}

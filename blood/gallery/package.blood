@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+/// Every control of the toolkit in one window, light and dark. For looking at, not for installing.
+Package {
+    name: "gallery"
+    version: "0.1.0"
+    entry: "gallery.main"
+    ffi: .Some { value: Ffi {} }
+    deps: [Dep { name: "kit", allow_ffi: true }]
+}

@@ -1,0 +1,158 @@
+namespace gallery
+
+struct State {
+    page: u64 = 0
+    dark: bool = false
+    on: bool = true
+    volume: f64 = 0.6
+    tab: u64 = 0
+    choice: u64 = 1
+    dialog: bool = false
+    chosen: u64 = 2
+    name: str = ""
+    find: str = ""
+    secret: str = "hunter2"
+    note: str = "The quick brown fox jumps over the lazy dog, and then keeps on running because this line has to wrap somewhere.\n\nA second paragraph. 👩‍🚀 🎨 Ünïcödé Привіт"
+    clicks: u64 = 0
+}
+
+pub fn main() needs { std.sys.Host } { provide { std.Unsafe } { provide { kit.Sys } { run() } } }
+
+fn run() needs { kit.Sys, std.Unsafe } {
+    let u = kit.Ui.new("lunaria-gallery")
+    let s = State {}
+    let _ = u.window(kit.Window { title: "Gallery", w: 1000, h: 720 })
+    while true { match move u.next() {
+        .Draw { .. } => draw(mut s, mut u)
+        .Close { .. } | .Quit => return
+        _ => {}
+    } }
+}
+
+fn draw(mut s: State, mut u: kit.Ui) needs { kit.Sys, std.Unsafe } {
+    u.window_frame({ mut u =>
+        u.sidebar({ mut u =>
+            u.side_header("Pages")
+            let names = ["Controls", "Text", "List", "Grid", "Dark"]
+            let icons = ["pajamas-preferences", "lucide-edit-2", "material-symbols-menu-rounded", "uis-grid", "material-symbols-dark-mode"]
+            for i in 0..names.len() { if u.side_item(names[i], icons[i], 0, s.page == i) { s.page = i } }
+            u.side_header("Tags")
+            let _ = u.side_item("Red", "", kit.TAG_RED, false)
+        })
+        u.panel({ mut u =>
+            u.title_bar({ mut u =>
+                u.pill({ mut u => if u.icon_button("weui-back-filled", 22.0) { s.page = 0 } })
+                u.bar_title("Gallery", .Start)
+                u.pill({ mut u =>
+                    if u.icon_button("material-symbols-more-horiz", 22.0) {
+                        let at = u.place()
+                        u.open_menu("more", ["Open", "Rename", "-", "Delete"], at.x, at.y + at.h + 4.0)
+                    }
+                    if u.picked("more") == 3 { s.dialog = true }
+                })
+            })
+            u.keyed("page${s.page}")
+            u.col(kit.Box { w: kit.FILL, h: kit.FILL }, { mut u => match s.page {
+                0 => controls(mut s, mut u)
+                1 => writing(mut s, mut u)
+                2 => list(mut s, mut u)
+                3 => grid(mut s, mut u)
+                _ => glass(mut s, mut u)
+            } })
+        })
+    })
+    if s.dialog {
+        let shut = u.dialog("Delete “Holiday”?", "The folder and the 214 files in it go to the trash.", 460.0, { mut u =>
+            u.row(kit.Box { gap: 12.0, w: kit.FILL, main: .End }, { mut u =>
+                if u.button("Cancel", .Neutral) { s.dialog = false }
+                if u.button("Delete", .Danger) { s.dialog = false }
+            })
+        })
+        if shut { s.dialog = false }
+    }
+}
+
+fn controls(mut s: State, mut u: kit.Ui) {
+    u.scroll("controls", kit.Box { w: kit.FILL, pad: kit.pad(18.0), gap: 18.0 }, { mut u =>
+        u.row(kit.Box { gap: 12.0 }, { mut u =>
+            if u.button("Clicked ${s.clicks}", .Primary) { s.clicks += 1 }
+            if u.button("Cancel", .Neutral) { s.clicks = 0 }
+            if u.button("Delete…", .Danger) { s.dialog = true }
+            let _ = u.button("Outline", .Outline)
+        })
+        u.row(kit.Box { gap: 18.0, cross: .Center }, { mut u =>
+            let _ = u.toggle("switch", mut s.on)
+            let _ = u.slider("volume", mut s.volume, 260.0)
+            u.text("${(s.volume * 100.0).round().to_u64()} %", kit.Font { color: kit.TEXT_MUTED })
+            let _ = u.choice("choice", ["Small", "Medium", "Large"], mut s.choice, 180.0)
+        })
+        let _ = u.tabs("tabs", ["Day", "Week", "Month"], mut s.tab)
+        let _ = u.progress("song", mut s.volume, 400.0, kit.ACCENT)
+        u.card(kit.Box { w: kit.FILL, pad: kit.pad(18.0), gap: 8.0 }, { mut u =>
+            u.text("A card", kit.Font { size: kit.T_TITLE, weight: kit.STRONG })
+            u.text("Cards hold things that belong together. This text is long enough to break into several lines when the window is narrow.", kit.Font { w: kit.FILL, lines: 0, color: kit.TEXT_MUTED })
+        })
+        u.row(kit.Box { gap: 14.0, cross: .Center }, { mut u =>
+            for name in ["material-symbols-wifi-rounded", "solar-bluetooth-bold", "lucide-volume-2", "ant-design-setting-filled"] { let _ = u.icon_button(name, 27.0) }
+            u.stack_of(kit.Box { w: 60.0, h: 60.0 }, { mut u =>
+                u.draw_arc(30.0, 30.0, 24.0, 6.0, 0.0, 6.2831, kit.NEUTRAL, kit.NEUTRAL)
+                u.draw_arc(30.0, 30.0, 24.0, 6.0, 0.0, 6.2831 * s.volume, kit.ACCENT_TOP, kit.ACCENT_BOTTOM)
+                u.draw_line(30.0, 30.0, 30.0, 14.0, 3.0, kit.TEXT)
+            })
+        })
+        for i in 0..6 { let _ = u.item("Row $i", "With a second line", "solar-user-bold", s.chosen == i, { mut u => u.text("$i", kit.Font { color: kit.TEXT_MUTED }) }) }
+    })
+}
+
+fn writing(mut s: State, mut u: kit.Ui) needs { kit.Sys, std.Unsafe } {
+    u.col(kit.Box { w: kit.FILL, h: kit.FILL, pad: kit.pad(18.0), gap: 14.0 }, { mut u =>
+        let _ = u.field("name", mut s.name, kit.Field { hint: "Name", focus: true })
+        let _ = u.field("find", mut s.find, kit.Field { hint: "Search", kind: .Search })
+        let _ = u.field("secret", mut s.secret, kit.Field { hint: "Password", kind: .Password })
+        for size in [12.0f64, 14.0, 18.0, 21.0, 32.0] { u.text("Hamburgefonstiv 0123 $size", kit.Font { size }) }
+        u.text("let mono = \"JetBrains Mono\" // != -> =>", kit.Font { family: .Mono, size: 15.0 })
+        let _ = u.editor("note", mut s.note, "Write something", kit.Font {}, kit.Box { w: kit.FILL, h: kit.FILL, bg: kit.SURFACE, r: kit.R_CARD, pad: kit.pad(14.0) })
+    })
+}
+
+fn list(mut s: State, mut u: kit.Ui) {
+    u.rows("list", kit.Box { w: kit.FILL, pad: kit.pad(12.0), gap: 6.0 }, 10000, 56.0, 1, { mut u, i =>
+        if u.item("File number $i", "", "majesticons-file", s.chosen == i, { mut _u => {} }) { s.chosen = i }
+    })
+}
+
+fn grid(mut s: State, mut u: kit.Ui) {
+    let apps = ["calculator", "clock", "files", "music", "notes", "settings", "terminal", "weather"]
+    let base = "${u.assets()}/icons/apps"
+    u.rows("grid", kit.Box { w: kit.FILL, pad: kit.pad(12.0), gap: 8.0 }, 200, 120.0, 5, { mut u, i =>
+        u.col(kit.Box { w: kit.FILL, h: kit.FILL, cross: .Center, main: .Center, gap: 8.0, r: 12.0, bg: if s.chosen == i { kit.NEUTRAL } else { 0 } }, { mut u =>
+            if u.touch().clicked { s.chosen = i }
+            u.image("$base/${apps[i % 8]}.png", kit.Box { w: 64.0, h: 64.0 }, .Contain, 0)
+            u.text(apps[i % 8], kit.Font { size: 14.0 })
+        })
+    })
+}
+
+fn glass(mut s: State, mut u: kit.Ui) needs { kit.Sys, std.Unsafe } {
+    u.stack_of(kit.Box { w: kit.FILL, h: kit.FILL }, { mut u =>
+        u.image("${u.assets()}/wallpapers/default.png", kit.Box { w: kit.FILL, h: kit.FILL }, .Cover, 0)
+        u.dark = true
+        u.ink = kit.ON_DARK
+        u.col(kit.Box { w: 420.0, x: 24.0, y: 24.0, r: 27.0, bg: kit.GLASS, line: kit.GLASS_LINE, pad: kit.pad(18.0), gap: 16.0 }, { mut u =>
+            u.text("9:41", kit.Font { size: 96.0, weight: kit.STRONG })
+            u.row(kit.Box { w: kit.FILL, gap: 12.0, cross: .Center }, { mut u =>
+                if u.icon_button_in("material-symbols-wifi-rounded", 24.0, s.on) { s.on = !s.on }
+                let _ = u.toggle("switch", mut s.on)
+                let _ = u.slider("volume", mut s.volume, kit.FILL)
+            })
+            let _ = u.field("secret", mut s.secret, kit.Field { hint: "Password", kind: .Password })
+            u.row(kit.Box { gap: 12.0 }, { mut u =>
+                let _ = u.button("Restart", .Primary)
+                let _ = u.button("Cancel", .Neutral)
+            })
+            let _ = u.item("Wi-Fi", "Connected", "material-symbols-wifi-rounded", false, { mut _u => {} })
+        })
+        u.dark = false
+        u.ink = kit.TEXT
+    })
+}

@@ -4,11 +4,34 @@
 [input.keyboard]
 layout = "us,ua"
 options = "compose:rctrl"
+repeat_rate = 25 # keys per second; 0 turns repeating off
+repeat_delay = 400 # milliseconds
+
+[input.pointer]
+speed = 0.0 # -1 to 1
 
 [input.touchpad]
 natural_scroll = true
 tap = true
 click_method = "clickfinger" # clickfinger | button_areas
+
+# Touchpad: three fingers up maximizes, down restores or minimizes, left and right snap to a
+# half. Four fingers up opens the launcher, down the control centre.
+[gestures]
+enabled = true
+
+# Dragging a window to a screen edge or corner fills that half or quarter; the top maximizes.
+[snapping]
+enabled = true
+
+# One block per screen; anything left out is chosen automatically. Names: `wlr-randr`.
+# [[output]]
+# name = "eDP-1"
+# scale = 1.25
+# mode = "1920x1080@60"
+# position = [0, 0]
+# transform = "normal" # normal | 90 | 180 | 270 | flipped | flipped-90 ...
+# enabled = true
 
 [animations]
 enabled = true
@@ -58,43 +81,43 @@ shadow_color = "#40000000" # #000000 @ 25%
 # lunaria-notifications (a stack of separate cards) has no rule.
 [[layer_rule]]
 namespace = "lunaria-controlcenter"
-radius = 24 # ControlCenterContent
+radius = 24
 blur = true
 shadow = true
 
 [[layer_rule]]
 namespace = "lunaria-launcher"
-radius = 22 # LauncherContent (19 collapsed, 22 open)
+radius = 22 # 19 collapsed, 22 open
 blur = true
 shadow = true
 
 [[layer_rule]]
 namespace = "lunaria-osd"
-radius = 26 # VolumeOsdContent
+radius = 26
 blur = true
 shadow = true
 
 [[layer_rule]]
 namespace = "lunaria-power"
-radius = 32 # PowerContent (27 while pending, 32 otherwise)
+radius = 32 # 27 while it asks to confirm, 32 otherwise
 blur = true
 shadow = true
 
 [[layer_rule]]
 namespace = "lunaria-preview"
-radius = 20 # WindowPreviewContent
+radius = 20
 blur = true
 shadow = true
 
 [[layer_rule]]
 namespace = "lunaria-miniplayer"
-radius = 33 # MiniPlayerContent
+radius = 33
 blur = true
 shadow = true
 
 [[layer_rule]]
 namespace = "lunaria-notification-center"
-radius = 32 # notifications/CenterContent
+radius = 32
 blur = true
 shadow = true
 
@@ -132,6 +155,18 @@ action = "maximize"
 [[bind]]
 keys = "Super+Down"
 action = "minimize"
+
+[[bind]]
+keys = "Super+Left"
+action = "snap_left"
+
+[[bind]]
+keys = "Super+Right"
+action = "snap_right"
+
+[[bind]]
+keys = "Super+Shift+Right"
+action = "move_to_next_output"
 
 [[bind]]
 keys = "Alt+F4"
@@ -197,7 +232,7 @@ action = "media_next"
 keys = "XF86AudioPrev"
 action = "media_prev"
 
-# Autostart (only in the real session, never with --nested).
+# Autostart (only in the real session, never with --nested or --headless).
 [[spawn]]
 command = "/usr/libexec/kf6/polkit-kde-authentication-agent-1"
 

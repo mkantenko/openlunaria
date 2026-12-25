@@ -1,0 +1,288 @@
+/// The parts of a titlebar the GPU can't draw by itself: text and the three button glyphs.
+namespace lunaria
+
+/// 8-bit coverage.
+pub struct Coverage { w: i32, h: i32, px: Vec<u8> }
+
+@derive(Copy)
+struct Seg { x0: f64, y0: f64, x1: f64, y1: f64 }
+
+/// One filled shape of an icon, in the icon's 21.92-unit box.
+struct Shape { d: str, x: f64, y: f64, opacity: f64 }
+
+const ICON_BOX: f64 = 21.92
+
+/// Outlines exported from Figma: assets/icons/ui/window-{minimize,maximize,close}.svg.
+priv fn icon_shapes(which: u32) -> Vec<Shape> {
+    if which == 0 {
+        return [Shape { d: "M0 -1.591 C-0.879 -1.591 -1.591 -0.879 -1.591 0 C-1.591 0.879 -0.879 1.591 0 1.591 L0 0 L0 -1.591 Z M12.727 1.591 C13.606 1.591 14.318 0.879 14.318 0 C14.318 -0.879 13.606 -1.591 12.727 -1.591 L12.727 0 L12.727 1.591 Z M0 0 L0 1.591 L12.727 1.591 L12.727 0 L12.727 -1.591 L0 -1.591 L0 0 Z", x: 4.5961, y: 10.9597, opacity: 1.0 }]
+    }
+    if which == 1 {
+        return [
+            Shape { d: "M10.164 9.961 L13.151 9.961 C13.6 9.961 13.964 10.326 13.964 10.775 C13.964 12.532 12.539 13.957 10.782 13.957 L3.182 13.957 C1.425 13.957 0 12.532 0 10.775 L0 3.182 C0 1.425 1.425 0 3.182 0 C3.634 0 4.001 0.367 4.001 0.819 L4.001 3.797 C4.001 7.201 6.76 9.961 10.164 9.961 Z", x: 0.3427, y: 7.6683, opacity: 0.2 }
+            Shape { d: "M0 3.653 C0 1.636 1.636 0 3.653 0 L10.96 0 C12.977 0 14.613 1.636 14.613 3.653 L14.613 10.96 C14.613 12.977 12.977 14.613 10.96 14.613 L3.653 14.613 C1.636 14.613 0 12.977 0 10.96 L0 3.653 Z", x: 6.9642, y: 0.2948, opacity: 1.0 }
+        ]
+    }
+    [Shape { d: "M1.125 -1.125 C0.504 -1.746 -0.504 -1.746 -1.125 -1.125 C-1.746 -0.504 -1.746 0.504 -1.125 1.125 L0 0 L1.125 -1.125 Z M14.784 17.034 C15.405 17.655 16.413 17.655 17.034 17.034 C17.655 16.413 17.655 15.405 17.034 14.784 L15.909 15.909 L14.784 17.034 Z M17.034 1.125 C17.655 0.504 17.655 -0.504 17.034 -1.125 C16.413 -1.746 15.405 -1.746 14.784 -1.125 L15.909 0 L17.034 1.125 Z M-1.125 14.784 C-1.746 15.405 -1.746 16.413 -1.125 17.034 C-0.504 17.655 0.504 17.655 1.125 17.034 L0 15.909 L-1.125 14.784 Z M-1.125 1.125 L14.784 17.034 L17.034 14.784 L1.125 -1.125 Z M17.034 1.125 L1.125 17.034 L-1.125 14.784 L14.784 -1.125 Z", x: 3.0052, y: 3.0052, opacity: 1.0 }]
+}
+
+/// Flattens an `M L C Z` path, scaled by `k` after moving by (`x`, `y`).
+priv fn flatten(d: str, x: f64, y: f64, k: f64) -> Vec<Seg> {
+    let nums: Vec<f64> = []
+    let cmds: Vec<(u8, u64)> = []
+    for word in d.replace(",", " ").split(" ") {
+        if word.is_empty() { continue }
+        let b = word.byte(0)
+        let letter = b >= 'A' && b <= 'Z'
+        if letter { cmds.push((b, nums.len())) }
+        let rest = if letter { word[1..word.len()] } else { word }
+        if !rest.is_empty() { nums.push(std.num.parse_f64(rest) ?? 0.0) }
+    }
+    let out: Vec<Seg> = []
+    let from: u64 = 0
+    let sx = 0.0
+    let sy = 0.0
+    let px = 0.0
+    let py = 0.0
+    for (cmd, at) in cmds {
+        if cmd == 'Z' {
+            out.push(Seg { x0: px, y0: py, x1: sx, y1: sy })
+            px = sx
+            py = sy
+            // Turn every outline the same way, or crossing strokes would cancel out.
+            let area = 0.0
+            for i in from..out.len() { area += out[i].x0 * out[i].y1 - out[i].x1 * out[i].y0 }
+            if area < 0.0 { for i in from..out.len() { out[i] = Seg { x0: out[i].x1, y0: out[i].y1, x1: out[i].x0, y1: out[i].y0 } } }
+            from = out.len()
+            continue
+        }
+        let nx = (nums[at] + x) * k
+        let ny = (nums[at + 1] + y) * k
+        if cmd == 'M' {
+            sx = nx
+            sy = ny
+        } else if cmd == 'L' {
+            out.push(Seg { x0: px, y0: py, x1: nx, y1: ny })
+        } else {
+            let bx = (nums[at + 2] + x) * k
+            let by = (nums[at + 3] + y) * k
+            let ex = (nums[at + 4] + x) * k
+            let ey = (nums[at + 5] + y) * k
+            let lx = px
+            let ly = py
+            for i in 1..=12 {
+                let t = i.to_f64() / 12.0
+                let u = 1.0 - t
+                let qx = u * u * u * px + 3.0 * u * u * t * nx + 3.0 * u * t * t * bx + t * t * t * ex
+                let qy = u * u * u * py + 3.0 * u * u * t * ny + 3.0 * u * t * t * by + t * t * t * ey
+                out.push(Seg { x0: lx, y0: ly, x1: qx, y1: qy })
+                lx = qx
+                ly = qy
+            }
+            nx = ex
+            ny = ey
+        }
+        px = nx
+        py = ny
+    }
+    out
+}
+
+const SUB: i32 = 8
+
+/// Nonzero fill, eight sub-lines per row with exact horizontal coverage.
+priv fn fill(segs: Vec<Seg>, side: i32, opacity: f64, mut sum: Vec<f64>) {
+    let row: Vec<f64> = Vec.filled(side.to_u64(), 0.0)
+    for y in 0..side {
+        for v in mut row { v = 0.0 }
+        for s in 0..SUB {
+            let at = y.to_f64() + (s.to_f64() + 0.5) / SUB.to_f64()
+            let cuts: Vec<(f64, i32)> = []
+            for g in segs {
+                if (g.y0 <= at) == (g.y1 <= at) { continue }
+                let cx = g.x0 + (at - g.y0) / (g.y1 - g.y0) * (g.x1 - g.x0)
+                let put = cuts.len()
+                cuts.push((cx, if g.y1 > g.y0 { 1 } else { -1 }))
+                while put > 0 && cuts[put - 1].0 > cx {
+                    cuts[put] = cuts[put - 1]
+                    put -= 1
+                }
+                cuts[put] = (cx, if g.y1 > g.y0 { 1 } else { -1 })
+            }
+            let wind = 0
+            for i in 0..cuts.len() {
+                wind += cuts[i].1
+                if wind == 0 || i + 1 >= cuts.len() { continue }
+                let l = cuts[i].0.max(0.0)
+                let r = cuts[i + 1].0.min(side.to_f64())
+                if r <= l { continue }
+                for x in l.floor().to_i32()..imin(r.ceil().to_i32(), side) {
+                    let part = r.min(x.to_f64() + 1.0) - l.max(x.to_f64())
+                    row[x.to_u64()] += part / SUB.to_f64()
+                }
+            }
+        }
+        for x in 0..side.to_u64() {
+            let i = y.to_u64() * side.to_u64() + x
+            let a = row[x].min(1.0) * opacity
+            sum[i] = a + sum[i] * (1.0 - a)
+        }
+    }
+}
+
+/// Button glyph 0 minimize, 1 maximize, 2 close, `side` pixels square.
+pub fn icon_coverage(which: u32, side: i32) -> Coverage {
+    let n = (side * side).to_u64()
+    let sum: Vec<f64> = Vec.filled(n, 0.0)
+    for s in icon_shapes(which) { fill(flatten(s.d, s.x, s.y, side.to_f64() / ICON_BOX), side, s.opacity, mut sum) }
+    let px: Vec<u8> = Vec.with_capacity(n)
+    for v in sum { px.push((v * 255.0).round().to_u8()) }
+    Coverage { w: side, h: side, px: move px }
+}
+
+test "the close glyph is solid where its strokes cross" {
+    let g = icon_coverage(2, 22)
+    assert g.px[253] > 250
+    assert g.px[244] == 0
+}
+
+// ---- text ----
+
+pub struct Fonts { lib: u64 = 0, faces: Vec<u64>, paths: Vec<str> }
+pub fn Fonts.new() -> Fonts { Fonts { faces: [], paths: [] } }
+
+priv fn open_face(mut f: Fonts, path: str) -> u64 needs { Sys, std.Unsafe } {
+    for i in 0..f.paths.len() { if f.paths[i] == path { return f.faces[i] } }
+    if f.lib == 0 {
+        let out = zalloc(8)
+        let _ = Ft.init(out)
+        f.lib = rd64(out)
+        C.free(out)
+    }
+    let out = zalloc(8)
+    let file = path.clone()
+    provide { std.mem.Arena } {
+        try { let _ = Ft.new_face(f.lib, std.ffi.CStr.from_str(file)?, 0, out) } catch { std.Malformed { .. } => no_c_text(file) }
+    }
+    let face = rd64(out)
+    C.free(out)
+    f.paths.push(file)
+    f.faces.push(face)
+    face
+}
+
+/// The title font, then whichever installed font has `ch`.
+priv fn face_for(mut f: Fonts, main: str, ch: u32) -> u64 needs { Sys, std.Unsafe } {
+    let face = if main.is_empty() { 0u64 } else { open_face(mut f, main) }
+    if face != 0 && Ft.char_index(face, ch.to_u64()) != 0 { return face }
+    for x in f.faces { if x != 0 && Ft.char_index(x, ch.to_u64()) != 0 { return x } }
+    let name = std.bytes.Bytes.new()
+    name.push_str("sans:semibold:charset=")
+    name.push_hex(ch.to_u64(), 1, .Lower)
+    name.push_byte(0)
+    let pat = Fc.name_parse(name)
+    if pat == 0 { return face }
+    let _ = Fc.substitute(0, pat, 0)
+    Fc.default_substitute(pat)
+    let out = zalloc(16)
+    let hit = Fc.font_match(0, pat, out)
+    let other: u64 = 0
+    if hit != 0 && Fc.get_string(hit, c"file", 0, out + 8) == 0 { other = open_face(mut f, str_at(rd64(out + 8))) }
+    if hit != 0 { Fc.pattern_destroy(hit) }
+    Fc.pattern_destroy(pat)
+    C.free(out)
+    if other != 0 && Ft.char_index(other, ch.to_u64()) != 0 { other } else { face }
+}
+
+/// `text` in one line `h` pixels high, letters `size` pixels, cut with an ellipsis at `max_w`.
+pub fn text_coverage(mut f: Fonts, main: str, text: str, size: f64, h: i32, max_w: i32) -> Coverage needs { Sys, std.Unsafe } {
+    let px = round_i(size).to_u32()
+    let chars: Vec<u32> = []
+    for ch in text.chars() { chars.push(if ch < 32 { 32 } else { ch }) }
+    let faces: Vec<u64> = []
+    let widths: Vec<i32> = []
+    let total = 0
+    chars.push(0x2026)
+    for ch in chars {
+        let face = face_for(mut f, main, ch)
+        faces.push(face)
+        let w = 0
+        if face != 0 {
+            // SemiBold at this optical size, for variable fonts; others refuse and stay as they are.
+            let axes = C.malloc(16)
+            wr64(axes, size.clamp(9.0, 40.0).to_u64() << 16)
+            wr64(axes + 8, 600 << 16)
+            let _ = Ft.set_design(face, 2, axes)
+            C.free(axes)
+            let _ = Ft.set_pixel_sizes(face, 0, px)
+            if Ft.load_char(face, ch.to_u64(), 0) == 0 { w = (rd64(rd64(face + 152) + 128).to_i64() >> 6).to_i32() }
+        }
+        widths.push(w)
+        total += w
+    }
+    let dots = widths[widths.len() - 1]
+    total -= dots
+    let shown = chars.len() - 1
+    let cut = total > max_w
+    if cut {
+        let pen = 0
+        shown = 0
+        while shown + 1 < chars.len() && pen + widths[shown] + dots <= max_w {
+            pen += widths[shown]
+            shown += 1
+        }
+        total = pen + dots
+    }
+    let w = imax(total + 2, 1)
+    let out: Vec<u8> = Vec.filled((w * h).to_u64(), 0)
+    let base = h / 2 + round_i(size * 0.35)
+    let pen = 0
+    for n in 0..chars.len() {
+        if n >= shown && !(cut && n == chars.len() - 1) { continue }
+        let face = faces[n]
+        // FT_LOAD_RENDER
+        if face == 0 || Ft.load_char(face, chars[n].to_u64(), 4) != 0 {
+            pen += widths[n]
+            continue
+        }
+        let g = rd64(face + 152)
+        let rows = rd32(g + 152).to_i32()
+        let cols = rd32(g + 156).to_i32()
+        let pitch = rd32(g + 160).to_i32()
+        let bits = rd64(g + 168)
+        let left = pen + rd32(g + 192).to_i32()
+        let top = base - rd32(g + 196).to_i32()
+        for y in 0..rows {
+            for x in 0..cols {
+                let ox = left + x
+                let oy = top + y
+                if ox < 0 || oy < 0 || ox >= w || oy >= h { continue }
+                let v = rd8(bits + (y * pitch + x).to_u64())
+                let at = (oy * w + ox).to_u64()
+                if v > out[at] { out[at] = v }
+            }
+        }
+        pen += widths[n]
+    }
+    Coverage { w, h, px: move out }
+}
+
+/// Uploads coverage as a premultiplied picture in `color`.
+pub fn tint_texture(mut c: Comp, v: Coverage, color: Rgba) -> u32 needs { Sys, std.Unsafe } {
+    let px = std.bytes.Bytes.with_capacity(v.px.len() * 4)
+    for a in v.px {
+        let k = a.to_f32() * color.a
+        px.push_byte((color.r * k).to_u8())
+        px.push_byte((color.g * k).to_u8())
+        px.push_byte((color.b * k).to_u8())
+        px.push_byte(k.to_u8())
+    }
+    let mem = c_dup(px)
+    let ids: [u32; 1] = [0]
+    Gles.gen_textures(1, mut ids)
+    Gles.bind_texture(TEX_2D, ids[0])
+    tex_params(TEX_2D)
+    Gles.tex_image(TEX_2D, 0, 0x8058, v.w, v.h, 0, 0x1908, 0x1401, mem)
+    C.free(mem)
+    c.texs.add(Tex { gl: ids[0], w: v.w, h: v.h, refs: 1 })
+}

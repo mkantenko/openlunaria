@@ -1,0 +1,760 @@
+/// Surfaces: double-buffered state, subsurfaces, buffers and how they become textures.
+namespace lunaria
+
+const FMT_ARGB: u32 = 0x34325241
+const FMT_XRGB: u32 = 0x34325258
+const FMT_ABGR: u32 = 0x34324241
+const FMT_XBGR: u32 = 0x34324258
+const FMT_ABGR10: u32 = 0x30334241
+const FMT_XBGR10: u32 = 0x30334258
+const FMT_ARGB10: u32 = 0x30335241
+const FMT_XRGB10: u32 = 0x30335258
+
+pub fn has_alpha(fmt: u32) -> bool {
+    !(fmt == FMT_XRGB || fmt == FMT_XBGR || fmt == FMT_XBGR10 || fmt == FMT_XRGB10)
+}
+
+pub fn Surface.blank(r: Res) -> Surface {
+    Surface {
+        r, role: .None, pend: SState.new(), cached: SState.new(), solid: .None, src: RectF { w: -1.0 }
+        opaque: [], input: [], blur: BlurWish.new(), frames: [], feedback: [], kids: [0], pend_kids: [0], damage: Rect {}, outputs: []
+    }
+}
+
+// ---- requests ----
+
+pub fn on_compositor(mut c: Comp, r: Res, op: u32, a: Args) needs { Sys, std.Unsafe } {
+    if op == WL_COMPOSITOR_CREATE_SURFACE {
+        let s = c.surfaces.add(Surface.blank(Res {}))
+        let o = new_obj(mut c, r, a.u[0], I_WL_SURFACE, s)
+        c.surfaces.items[ix(s)].r = o
+    } else if op == WL_COMPOSITOR_CREATE_REGION {
+        let h = c.regions.add([])
+        let _ = new_obj(mut c, r, a.u[0], I_WL_REGION, h)
+    }
+}
+
+pub fn on_region(mut c: Comp, o: Obj, op: u32, a: Args) {
+    if op == WL_REGION_DESTROY { return }
+    let r = Rect { x: a.i(0), y: a.i(1), w: a.i(2), h: a.i(3) }
+    c.regions.items[ix(o.h)].push(RegionOp { add: op == WL_REGION_ADD, r })
+}
+
+pub fn region_arg(c: Comp, r: Res, id: u32) -> Vec<RegionOp> {
+    let h = c.arg(r, id, I_WL_REGION)
+    if h == 0 { [] } else { c.regions.items[ix(h)].clone() }
+}
+
+pub fn on_surface(mut c: Comp, r: Res, o: Obj, op: u32, a: Args) needs { Sys, std.Unsafe } {
+    let i = ix(o.h)
+    if op == WL_SURFACE_ATTACH {
+        let b = c.arg(r, a.u[0], I_WL_BUFFER)
+        c.surfaces.items[i].pend.buf = b
+        c.surfaces.items[i].pend.set |= SET_BUFFER
+        c.surfaces.items[i].pend.dx = a.i(1)
+        c.surfaces.items[i].pend.dy = a.i(2)
+    } else if op == WL_SURFACE_DAMAGE {
+        let d = Rect { x: a.i(0), y: a.i(1), w: imin(a.i(2), 65536), h: imin(a.i(3), 65536) }
+        c.surfaces.items[i].pend.dmg = c.surfaces.items[i].pend.dmg.join(safe_rect(d))
+    } else if op == WL_SURFACE_DAMAGE_BUFFER {
+        let d = Rect { x: a.i(0), y: a.i(1), w: imin(a.i(2), 65536), h: imin(a.i(3), 65536) }
+        c.surfaces.items[i].pend.dmg_buf = c.surfaces.items[i].pend.dmg_buf.join(safe_rect(d))
+    } else if op == WL_SURFACE_FRAME {
+        let cb = new_obj(mut c, r, a.u[0], I_WL_CALLBACK, 0)
+        c.surfaces.items[i].pend.frames.push(cb.id)
+    } else if op == WL_SURFACE_SET_OPAQUE_REGION {
+        c.surfaces.items[i].pend.opaque = region_arg(c, r, a.u[0])
+        c.surfaces.items[i].pend.set |= SET_OPAQUE
+    } else if op == WL_SURFACE_SET_INPUT_REGION {
+        c.surfaces.items[i].pend.input = region_arg(c, r, a.u[0])
+        c.surfaces.items[i].pend.input_all = a.u[0] == 0
+        c.surfaces.items[i].pend.set |= SET_INPUT
+    } else if op == WL_SURFACE_SET_BUFFER_TRANSFORM {
+        if a.u[0] > 7 {
+            protocol_error(mut c, r, WL_SURFACE_ERROR_INVALID_TRANSFORM, "bad transform")
+            return
+        }
+        c.surfaces.items[i].pend.transform = a.u[0]
+        c.surfaces.items[i].pend.set |= SET_TRANSFORM
+    } else if op == WL_SURFACE_SET_BUFFER_SCALE {
+        if a.i(0) < 1 {
+            protocol_error(mut c, r, WL_SURFACE_ERROR_INVALID_SCALE, "bad scale")
+            return
+        }
+        c.surfaces.items[i].pend.scale = a.i(0)
+        c.surfaces.items[i].pend.set |= SET_SCALE
+    } else if op == WL_SURFACE_OFFSET {
+        c.surfaces.items[i].pend.dx = a.i(0)
+        c.surfaces.items[i].pend.dy = a.i(1)
+    } else if op == WL_SURFACE_COMMIT {
+        commit(mut c, o.h)
+    }
+}
+
+/// Limits a client rectangle so later sums cannot overflow.
+priv fn safe_rect(r: Rect) -> Rect { r.clip(Rect { x: -65536, y: -65536, w: 262144, h: 262144 }) }
+
+pub fn on_subcompositor(mut c: Comp, r: Res, op: u32, a: Args) needs { Sys, std.Unsafe } {
+    if op != WL_SUBCOMPOSITOR_GET_SUBSURFACE { return }
+    let s = c.arg(r, a.u[1], I_WL_SURFACE)
+    let p = c.arg(r, a.u[2], I_WL_SURFACE)
+    if s == 0 || p == 0 || s == p || !(c.surfaces.items[ix(s)].role is .None | .Sub) || c.surfaces.items[ix(s)].parent != 0 {
+        protocol_error(mut c, r, WL_SUBCOMPOSITOR_ERROR_BAD_SURFACE, "surface can't become a subsurface")
+        return
+    }
+    // A cycle would hang every walk up the tree.
+    let up = p
+    while up != 0 {
+        if up == s {
+            protocol_error(mut c, r, WL_SUBCOMPOSITOR_ERROR_BAD_PARENT, "subsurface cycle")
+            return
+        }
+        up = c.surfaces.items[ix(up)].parent
+    }
+    let _ = new_obj(mut c, r, a.u[0], I_WL_SUBSURFACE, s)
+    c.surfaces.items[ix(s)].role = .Sub
+    c.surfaces.items[ix(s)].parent = p
+    c.surfaces.items[ix(s)].sync = true
+    c.surfaces.items[ix(p)].pend_kids.push(s)
+}
+
+pub fn on_subsurface(mut c: Comp, r: Res, o: Obj, op: u32, a: Args) needs { Sys, std.Unsafe } {
+    if !c.surfaces.ok(o.h) { return }
+    let i = ix(o.h)
+    if op == WL_SUBSURFACE_SET_POSITION {
+        c.surfaces.items[i].pend_sx = a.i(0)
+        c.surfaces.items[i].pend_sy = a.i(1)
+    } else if op == WL_SUBSURFACE_PLACE_ABOVE || op == WL_SUBSURFACE_PLACE_BELOW {
+        let p = c.surfaces.items[i].parent
+        if p == 0 { return }
+        let other = c.arg(r, a.u[0], I_WL_SURFACE)
+        let key = if other == p { 0u32 } else { other }
+        drop_value(mut c.surfaces.items[ix(p)].pend_kids, o.h)
+        let next: Vec<u32> = []
+        let done = false
+        for k in c.surfaces.items[ix(p)].pend_kids {
+            if k == key && op == WL_SUBSURFACE_PLACE_BELOW { next.push(o.h) }
+            next.push(k)
+            if k == key && op == WL_SUBSURFACE_PLACE_ABOVE { next.push(o.h) }
+            if k == key { done = true }
+        }
+        if !done {
+            protocol_error(mut c, r, WL_SUBSURFACE_ERROR_BAD_SURFACE, "not a sibling")
+            return
+        }
+        c.surfaces.items[ix(p)].pend_kids = move next
+    } else if op == WL_SUBSURFACE_SET_SYNC {
+        c.surfaces.items[i].sync = true
+    } else if op == WL_SUBSURFACE_SET_DESYNC {
+        c.surfaces.items[i].sync = false
+        if !is_synced(c, o.h) && has_state(c.surfaces.items[i].cached) {
+            let st = std.mem.replace(mut c.surfaces.items[i].cached, SState.new())
+            apply(mut c, o.h, move st)
+        }
+    }
+}
+
+// ---- commit ----
+
+priv fn is_synced(c: Comp, s: u32) -> bool {
+    let at = s
+    while at != 0 && c.surfaces.items[ix(at)].role is .Sub {
+        if c.surfaces.items[ix(at)].sync { return true }
+        at = c.surfaces.items[ix(at)].parent
+    }
+    false
+}
+priv fn has_state(st: SState) -> bool { st.set != 0 || st.frames.len() > 0 || st.feedback.len() > 0 || !st.dmg.empty() || !st.dmg_buf.empty() }
+
+/// Lays `from` over `to`.
+priv fn merge(mut c: Comp, cl: u32, mut to: SState, move from: SState) needs { Sys, std.Unsafe } {
+    if from.set & SET_BUFFER != 0 {
+        if to.set & SET_BUFFER != 0 && to.buf != from.buf { release_unused(mut c, to.buf) }
+        to.buf = from.buf
+        to.dx = from.dx
+        to.dy = from.dy
+    }
+    if from.set & SET_SCALE != 0 { to.scale = from.scale }
+    if from.set & SET_TRANSFORM != 0 { to.transform = from.transform }
+    if from.set & SET_OPAQUE != 0 { to.opaque = from.opaque.clone() }
+    if from.set & SET_INPUT != 0 {
+        to.input = from.input.clone()
+        to.input_all = from.input_all
+    }
+    if from.set & SET_SRC != 0 { to.src = from.src }
+    if from.set & SET_DST != 0 {
+        to.dst_w = from.dst_w
+        to.dst_h = from.dst_h
+    }
+    if from.set & SET_ALPHA != 0 { to.alpha = from.alpha }
+    if from.set & SET_BLUR != 0 { to.blur = from.blur.clone() }
+    to.dmg = to.dmg.join(from.dmg)
+    to.dmg_buf = to.dmg_buf.join(from.dmg_buf)
+    for f in from.frames { to.frames.push(f) }
+    if from.set & SET_BUFFER != 0 {
+        for f in to.feedback.clone() { discard_feedback(mut c, Res { cl, id: f }) }
+        to.feedback = []
+    }
+    for f in from.feedback { to.feedback.push(f) }
+    to.set |= from.set
+}
+
+pub fn discard_feedback(mut c: Comp, r: Res) needs { Sys, std.Unsafe } {
+    ev(mut c, r, WP_PRESENTATION_FEEDBACK_E_DISCARDED, [])
+    if c.clients.ok(r.cl) { end_obj(mut c, r) }
+}
+
+pub fn commit(mut c: Comp, s: u32) needs { Sys, std.Unsafe } {
+    let i = ix(s)
+    let st = std.mem.replace(mut c.surfaces.items[i].pend, SState.new())
+    if c.surfaces.items[i].role is .Sub && is_synced(c, s) {
+        let cl = c.surfaces.items[i].r.cl
+        let cached = std.mem.replace(mut c.surfaces.items[i].cached, SState.new())
+        merge(mut c, cl, mut cached, move st)
+        c.surfaces.items[i].cached = move cached
+        return
+    }
+    if !role_accepts(mut c, s, st) { return }
+    apply(mut c, s, move st)
+    role_commit(mut c, s)
+}
+
+/// Makes `st` current, with everything synchronized children were holding back.
+priv fn apply(mut c: Comp, s: u32, move st: SState) needs { Sys, std.Unsafe } {
+    let i = ix(s)
+    let old_w = c.surfaces.items[i].w
+    let old_h = c.surfaces.items[i].h
+    if st.set & SET_SCALE != 0 { c.surfaces.items[i].scale = st.scale }
+    if st.set & SET_TRANSFORM != 0 { c.surfaces.items[i].transform = st.transform }
+    if st.set & SET_OPAQUE != 0 { c.surfaces.items[i].opaque = st.opaque.clone() }
+    if st.set & SET_INPUT != 0 {
+        c.surfaces.items[i].input = st.input.clone()
+        c.surfaces.items[i].input_all = st.input_all
+    }
+    if st.set & SET_SRC != 0 { c.surfaces.items[i].src = st.src }
+    if st.set & SET_DST != 0 {
+        c.surfaces.items[i].dst_w = st.dst_w
+        c.surfaces.items[i].dst_h = st.dst_h
+    }
+    if st.set & SET_ALPHA != 0 { c.surfaces.items[i].alpha = st.alpha }
+    if st.set & SET_BLUR != 0 { c.surfaces.items[i].blur = st.blur.clone() }
+    if st.set & SET_BUFFER != 0 {
+        attach(mut c, s, st)
+        for f in c.surfaces.items[i].feedback.clone() { discard_feedback(mut c, Res { cl: c.surfaces.items[i].r.cl, id: f }) }
+        c.surfaces.items[i].feedback = []
+    }
+    for f in st.frames { c.surfaces.items[i].frames.push(f) }
+    for f in st.feedback { c.surfaces.items[i].feedback.push(f) }
+
+    // Logical size: the buffer unrotated and unscaled, unless a viewport says otherwise.
+    let (w, h) = if c.surfaces.items[i].transform % 2 == 1 { (c.surfaces.items[i].buf_h, c.surfaces.items[i].buf_w) } else { (c.surfaces.items[i].buf_w, c.surfaces.items[i].buf_h) }
+    let scale = c.surfaces.items[i].scale
+    w = w / scale
+    h = h / scale
+    if c.surfaces.items[i].src.w > 0.0 {
+        w = round_i(c.surfaces.items[i].src.w)
+        h = round_i(c.surfaces.items[i].src.h)
+    }
+    if c.surfaces.items[i].dst_w > 0 {
+        w = c.surfaces.items[i].dst_w
+        h = c.surfaces.items[i].dst_h
+    }
+    if c.surfaces.items[i].buf_w == 0 {
+        w = 0
+        h = 0
+    }
+    c.surfaces.items[i].w = w
+    c.surfaces.items[i].h = h
+    let all = Rect { x: 0, y: 0, w, h }
+    if st.set & (SET_BUFFER | SET_SCALE | SET_TRANSFORM | SET_SRC | SET_DST | SET_ALPHA) != 0 || !st.dmg.empty() || !st.dmg_buf.empty() {
+        let changed = all
+        if w == old_w && h == old_h && st.set & (SET_SCALE | SET_TRANSFORM | SET_SRC | SET_DST | SET_ALPHA) == 0 {
+            changed = st.dmg.clip(all).join(buffer_to_surface(c, s, st.dmg_buf).clip(all))
+        }
+        c.surfaces.items[i].seq += 1
+        c.surfaces.items[i].damage = changed
+    }
+
+    // Children take effect together with their parent.
+    let kids = c.surfaces.items[i].pend_kids.clone()
+    c.surfaces.items[i].kids = kids.clone()
+    for k in kids {
+        if k == 0 || !c.surfaces.ok(k) { continue }
+        c.surfaces.items[ix(k)].sx = c.surfaces.items[ix(k)].pend_sx
+        c.surfaces.items[ix(k)].sy = c.surfaces.items[ix(k)].pend_sy
+        if has_state(c.surfaces.items[ix(k)].cached) && is_synced(c, k) {
+            let held = std.mem.replace(mut c.surfaces.items[ix(k)].cached, SState.new())
+            apply(mut c, k, move held)
+        }
+    }
+    touch(mut c, s)
+}
+
+priv fn buffer_to_surface(c: Comp, s: u32, d: Rect) -> Rect {
+    if d.empty() { return d }
+    let i = ix(s)
+    let all = Rect { x: 0, y: 0, w: c.surfaces.items[i].w, h: c.surfaces.items[i].h }
+    if c.surfaces.items[i].transform != 0 || c.surfaces.items[i].buf_w == 0 { return all }
+    let sc = c.surfaces.items[i].scale.to_f64()
+    let ox = 0.0
+    let oy = 0.0
+    let sw = c.surfaces.items[i].buf_w.to_f64() / sc
+    let sh = c.surfaces.items[i].buf_h.to_f64() / sc
+    if c.surfaces.items[i].src.w > 0.0 {
+        ox = c.surfaces.items[i].src.x
+        oy = c.surfaces.items[i].src.y
+        sw = c.surfaces.items[i].src.w
+        sh = c.surfaces.items[i].src.h
+    }
+    let kx = all.w.to_f64() / sw
+    let ky = all.h.to_f64() / sh
+    RectF { x: (d.x.to_f64() / sc - ox) * kx, y: (d.y.to_f64() / sc - oy) * ky, w: d.w.to_f64() / sc * kx, h: d.h.to_f64() / sc * ky }.outer().grow(if kx == 1.0 { 0 } else { 1 })
+}
+
+// ---- textures ----
+
+pub fn tex_unref(mut c: Comp, t: u32) needs { Sys } {
+    if !c.texs.ok(t) { return }
+    let i = ix(t)
+    c.texs.items[i].refs = c.texs.items[i].refs.saturating_sub(1)
+    if c.texs.items[i].refs > 0 { return }
+    let ids: [u32; 1] = [c.texs.items[i].gl]
+    Gles.delete_textures(1, ids)
+    if c.texs.items[i].image != 0 { let _ = Egl.destroy_image(c.gl.dpy, c.texs.items[i].image) }
+    c.texs.drop(t, Tex {})
+}
+
+priv fn release_unused(mut c: Comp, b: u32) {
+    if c.buffers.ok(b) && c.buffers.items[ix(b)].uses == 0 { ev(mut c, c.buffers.items[ix(b)].r, WL_BUFFER_E_RELEASE, []) }
+}
+
+/// The surface no longer shows its dmabuf; hand it back.
+pub fn let_go_buffer(mut c: Comp, s: u32) {
+    let b = c.surfaces.items[ix(s)].buf
+    c.surfaces.items[ix(s)].buf = 0
+    if !c.buffers.ok(b) { return }
+    c.buffers.items[ix(b)].uses = c.buffers.items[ix(b)].uses.saturating_sub(1)
+    if c.buffers.items[ix(b)].uses == 0 && !on_scanout(c, b) { ev(mut c, c.buffers.items[ix(b)].r, WL_BUFFER_E_RELEASE, []) }
+}
+pub fn on_scanout(c: Comp, b: u32) -> bool {
+    for o in c.outputs.all() { if c.outputs.items[ix(o)].direct == b || c.outputs.items[ix(o)].direct_next == b { return true } }
+    false
+}
+
+priv fn attach(mut c: Comp, s: u32, st: SState) needs { Sys, std.Unsafe } {
+    let i = ix(s)
+    let b = st.buf
+    if !c.buffers.ok(b) {
+        let_go_buffer(mut c, s)
+        tex_unref(mut c, c.surfaces.items[i].tex)
+        c.surfaces.items[i].tex = 0
+        c.surfaces.items[i].solid = .None
+        c.surfaces.items[i].buf_w = 0
+        c.surfaces.items[i].buf_h = 0
+        return
+    }
+    let bi = ix(b)
+    let w = c.buffers.items[bi].w
+    let h = c.buffers.items[bi].h
+    let resized = w != c.surfaces.items[i].buf_w || h != c.surfaces.items[i].buf_h
+    let kind = c.buffers.items[bi].kind
+    c.surfaces.items[i].solid = .None
+    if kind is .Pixel {
+        let_go_buffer(mut c, s)
+        tex_unref(mut c, c.surfaces.items[i].tex)
+        c.surfaces.items[i].tex = 0
+        c.surfaces.items[i].solid = .Some(c.buffers.items[bi].color)
+        release_unused(mut c, b)
+    } else if kind is .Dma {
+        c.buffers.items[bi].uses += 1
+        let t = c.buffers.items[bi].tex
+        c.texs.items[ix(t)].refs += 1
+        let_go_buffer(mut c, s)
+        tex_unref(mut c, c.surfaces.items[i].tex)
+        c.surfaces.items[i].tex = t
+        c.surfaces.items[i].buf = b
+    } else {
+        let_go_buffer(mut c, s)
+        upload_shm(mut c, s, b, st, resized)
+        release_unused(mut c, b)
+    }
+    c.surfaces.items[i].buf_w = w
+    c.surfaces.items[i].buf_h = h
+}
+
+/// GL external format, type and internal format of a shared-memory pixel layout.
+priv fn gl_format(fmt: u32) -> (u32, u32, i32) {
+    if fmt == FMT_ARGB || fmt == FMT_XRGB { return (0x80E1, 0x1401, 0x80E1) }
+    if fmt == FMT_ABGR10 || fmt == FMT_XBGR10 { return (0x1908, 0x8368, 0x8059) }
+    (0x1908, 0x1401, 0x8058)
+}
+
+/// Copies the damaged rows out of the client's file straight into the texture. Reading with
+/// `pread` means a client that shrinks its pool gets garbage pixels, not our SIGBUS.
+priv fn upload_shm(mut c: Comp, s: u32, b: u32, st: SState, resized: bool) needs { Sys, std.Unsafe } {
+    let i = ix(s)
+    let bi = ix(b)
+    let p = c.buffers.items[bi].pool
+    if !c.pools.ok(p) { return }
+    let w = c.buffers.items[bi].w
+    let h = c.buffers.items[bi].h
+    let stride = c.buffers.items[bi].stride
+    let (fmt, ty, ifmt) = gl_format(c.buffers.items[bi].format)
+    let alpha = has_alpha(c.buffers.items[bi].format)
+    let t = c.surfaces.items[i].tex
+    let all = Rect { x: 0, y: 0, w, h }
+    // A texture that came from a dmabuf, or is shared with a snapshot, can't be painted over.
+    let fresh = resized || !c.texs.ok(t) || c.texs.items[ix(t)].image != 0 || c.texs.items[ix(t)].refs != 1 || c.texs.items[ix(t)].alpha != alpha
+    if fresh {
+        tex_unref(mut c, t)
+        let ids: [u32; 1] = [0]
+        Gles.gen_textures(1, mut ids)
+        Gles.bind_texture(0x0DE1, ids[0])
+        tex_params(0x0DE1)
+        Gles.tex_image(0x0DE1, 0, ifmt, w, h, 0, fmt, ty, 0)
+        t = c.texs.add(Tex { gl: ids[0], w, h, alpha, refs: 1 })
+        c.surfaces.items[i].tex = t
+    }
+    let area = all
+    if !fresh {
+        area = st.dmg_buf.clip(all)
+        if !st.dmg.empty() {
+            let plain = c.surfaces.items[i].transform == 0 && c.surfaces.items[i].src.w <= 0.0 && c.surfaces.items[i].dst_w <= 0
+            let k = c.surfaces.items[i].scale
+            area = if plain { area.join(Rect { x: st.dmg.x * k, y: st.dmg.y * k, w: st.dmg.w * k, h: st.dmg.h * k }.clip(all)) } else { all }
+        }
+    }
+    if area.empty() { return }
+    let bytes = area.h.to_u64() * stride.to_u64()
+    if c.gl.staging_len < bytes {
+        C.free(c.gl.staging)
+        c.gl.staging = C.malloc(bytes)
+        c.gl.staging_len = bytes
+    }
+    let from = c.buffers.items[bi].offset.to_i64() + area.y.to_i64() * stride.to_i64()
+    let done: u64 = 0
+    while done < bytes {
+        let n = C.pread(c.pools.items[ix(p)].fd, c.gl.staging + done, bytes - done, from + done.to_i64())
+        if n <= 0 { break }
+        done += n.to_u64()
+    }
+    Gles.bind_texture(0x0DE1, c.texs.items[ix(t)].gl)
+    Gles.pixel_store(0x0CF2, stride / 4)
+    Gles.tex_sub_image(0x0DE1, 0, area.x, area.y, area.w, area.h, fmt, ty, c.gl.staging + area.x.to_u64() * 4)
+    Gles.pixel_store(0x0CF2, 0)
+}
+
+// ---- shared memory ----
+
+pub fn on_shm(mut c: Comp, r: Res, op: u32, a: Args) needs { Sys, std.Unsafe } {
+    if op != WL_SHM_CREATE_POOL { return }
+    if a.i(2) <= 0 {
+        let _ = C.close(a.i(1))
+        protocol_error(mut c, r, WL_SHM_ERROR_INVALID_STRIDE, "empty pool")
+        return
+    }
+    let p = c.pools.add(Pool { fd: a.i(1), size: a.i(2), refs: 1 })
+    let _ = new_obj(mut c, r, a.u[0], I_WL_SHM_POOL, p)
+}
+pub fn on_shm_pool(mut c: Comp, r: Res, o: Obj, op: u32, a: Args) needs { Sys, std.Unsafe } {
+    let i = ix(o.h)
+    if op == WL_SHM_POOL_RESIZE {
+        if a.i(0) > c.pools.items[i].size { c.pools.items[i].size = a.i(0) }
+    } else if op == WL_SHM_POOL_CREATE_BUFFER {
+        let off = a.i(1)
+        let w = a.i(2)
+        let h = a.i(3)
+        let stride = a.i(4)
+        let fmt = if a.u[5] == 0 { FMT_ARGB } else if a.u[5] == 1 { FMT_XRGB } else { a.u[5] }
+        if off < 0 || w <= 0 || h <= 0 || stride < 0 || stride / 4 < w || w > 32767 || h > 32767 || off.to_i64() + stride.to_i64() * h.to_i64() > c.pools.items[i].size.to_i64() {
+            protocol_error(mut c, r, WL_SHM_ERROR_INVALID_STRIDE, "buffer doesn't fit its pool")
+            return
+        }
+        c.pools.items[i].refs += 1
+        let b = c.buffers.add(Buffer { r: Res {}, kind: .Shm, pool: o.h, offset: off, w, h, stride, format: fmt, color: Rgba {}, planes: [] })
+        c.buffers.items[ix(b)].r = new_obj(mut c, r, a.u[0], I_WL_BUFFER, b)
+    }
+}
+pub fn pool_unref(mut c: Comp, p: u32) needs { Sys } {
+    if !c.pools.ok(p) { return }
+    c.pools.items[ix(p)].refs -= 1
+    if c.pools.items[ix(p)].refs > 0 { return }
+    let _ = C.close(c.pools.items[ix(p)].fd)
+    c.pools.drop(p, Pool {})
+}
+
+pub fn buffer_gone(mut c: Comp, b: u32) needs { Sys, std.Unsafe } {
+    let i = ix(b)
+    pool_unref(mut c, c.buffers.items[i].pool)
+    tex_unref(mut c, c.buffers.items[i].tex)
+    for p in c.buffers.items[i].planes { let _ = C.close(p.fd) }
+    drop_scanout_fb(mut c, b)
+    c.buffers.drop(b, Buffer { r: Res {}, kind: .Shm, color: Rgba {}, planes: [] })
+}
+
+// ---- dmabuf ----
+
+pub fn on_dmabuf(mut c: Comp, r: Res, op: u32, a: Args) needs { Sys, std.Unsafe } {
+    if op == ZWP_LINUX_DMABUF_V1_CREATE_PARAMS {
+        let h = c.params.add(DmaParams { planes: [], seen: [] })
+        let _ = new_obj(mut c, r, a.u[0], I_ZWP_LINUX_BUFFER_PARAMS_V1, h)
+    } else if op == ZWP_LINUX_DMABUF_V1_GET_DEFAULT_FEEDBACK || op == ZWP_LINUX_DMABUF_V1_GET_SURFACE_FEEDBACK {
+        let f = new_obj(mut c, r, a.u[0], I_ZWP_LINUX_DMABUF_FEEDBACK_V1, 0)
+        send_feedback(mut c, f)
+    }
+}
+
+/// Tells the client which GPU to allocate on and which formats and modifiers we can sample.
+priv fn send_feedback(mut c: Comp, f: Res) needs { Sys, std.Unsafe } {
+    let table = std.bytes.Bytes.new()
+    let index = std.bytes.Bytes.new()
+    for i in 0..c.gl.formats.len() {
+        table.push_u32_le(c.gl.formats[i].format)
+        table.push_u32_le(0)
+        table.push_u64_le(c.gl.formats[i].modifier)
+        index.push_u16_le(i.to_u16())
+    }
+    give_fd(mut c, f.cl, memfd_with(table))
+    ev(mut c, f, ZWP_LINUX_DMABUF_FEEDBACK_V1_E_FORMAT_TABLE, [table.len().to_u32()])
+    let dev = std.bytes.Bytes.new()
+    dev.push_u64_le(c.gl.device)
+    let m = Msg.new()
+    m.a(dev)
+    ev_msg(mut c, f, ZWP_LINUX_DMABUF_FEEDBACK_V1_E_MAIN_DEVICE, m)
+    ev_msg(mut c, f, ZWP_LINUX_DMABUF_FEEDBACK_V1_E_TRANCHE_TARGET_DEVICE, m)
+    ev(mut c, f, ZWP_LINUX_DMABUF_FEEDBACK_V1_E_TRANCHE_FLAGS, [0])
+    let t = Msg.new()
+    t.a(index)
+    ev_msg(mut c, f, ZWP_LINUX_DMABUF_FEEDBACK_V1_E_TRANCHE_FORMATS, t)
+    ev(mut c, f, ZWP_LINUX_DMABUF_FEEDBACK_V1_E_TRANCHE_DONE, [])
+    ev(mut c, f, ZWP_LINUX_DMABUF_FEEDBACK_V1_E_DONE, [])
+}
+
+pub fn on_dmabuf_params(mut c: Comp, r: Res, o: Obj, op: u32, a: Args) needs { Sys, std.Unsafe } {
+    let i = ix(o.h)
+    if op == ZWP_LINUX_BUFFER_PARAMS_V1_ADD {
+        if a.u[1] > 3 || c.params.items[i].seen.contains(a.u[1]) {
+            let _ = C.close(a.i(0))
+            protocol_error(mut c, r, ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_PLANE_IDX, "bad plane")
+            return
+        }
+        c.params.items[i].seen.push(a.u[1])
+        c.params.items[i].planes.push(Plane { fd: a.i(0), offset: a.u[2], stride: a.u[3] })
+        c.params.items[i].modifier = (a.u[4].to_u64() << 32) | a.u[5].to_u64()
+        return
+    }
+    let now = op == ZWP_LINUX_BUFFER_PARAMS_V1_CREATE_IMMED
+    if !now && op != ZWP_LINUX_BUFFER_PARAMS_V1_CREATE { return }
+    if c.params.items[i].used {
+        protocol_error(mut c, r, ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_ALREADY_USED, "params already used")
+        return
+    }
+    c.params.items[i].used = true
+    let k: u64 = if now { 1 } else { 0 }
+    let w = a.i(k)
+    let h = a.i(k + 1)
+    let fmt = a.u[k + 2]
+    // Planes may be added in any order.
+    let planes: Vec<Plane> = []
+    for want in 0..c.params.items[i].seen.len() {
+        for at in 0..c.params.items[i].seen.len() {
+            if c.params.items[i].seen[at] == want.to_u32() { planes.push(c.params.items[i].planes[at]) }
+        }
+    }
+    c.params.items[i].planes = []
+    let modifier = c.params.items[i].modifier
+    let t = if w > 0 && h > 0 && planes.len() > 0 { import_dmabuf(mut c, w, h, fmt, modifier, planes) } else { 0 }
+    if t == 0 {
+        for p in planes { let _ = C.close(p.fd) }
+        if now { protocol_error(mut c, r, ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_INVALID_WL_BUFFER, "can't import that buffer") } else { ev(mut c, r, ZWP_LINUX_BUFFER_PARAMS_V1_E_FAILED, []) }
+        return
+    }
+    let b = c.buffers.add(Buffer { r: Res {}, kind: .Dma, w, h, format: fmt, tex: t, color: Rgba {}, planes: move planes, modifier })
+    let br = if now { new_obj(mut c, r, a.u[0], I_WL_BUFFER, b) } else { server_obj(mut c, r, I_WL_BUFFER, b) }
+    c.buffers.items[ix(b)].r = br
+    if !now { ev(mut c, r, ZWP_LINUX_BUFFER_PARAMS_V1_E_CREATED, [br.id]) }
+}
+
+pub fn on_pixel_manager(mut c: Comp, r: Res, op: u32, a: Args) needs { Sys, std.Unsafe } {
+    if op != WP_SINGLE_PIXEL_BUFFER_MANAGER_V1_CREATE_U32_RGBA_BUFFER { return }
+    let color = Rgba { r: unit(a.u[1]), g: unit(a.u[2]), b: unit(a.u[3]), a: unit(a.u[4]) }
+    let b = c.buffers.add(Buffer { r: Res {}, kind: .Pixel, w: 1, h: 1, color, planes: [] })
+    c.buffers.items[ix(b)].r = new_obj(mut c, r, a.u[0], I_WL_BUFFER, b)
+}
+priv fn unit(v: u32) -> f32 { (v.to_f64() / 4294967295.0).to_f32() }
+
+// ---- viewport, fractional scale, alpha, blur ----
+
+pub fn on_viewporter(mut c: Comp, r: Res, op: u32, a: Args) needs { Sys, std.Unsafe } {
+    if op != WP_VIEWPORTER_GET_VIEWPORT { return }
+    let s = c.arg(r, a.u[1], I_WL_SURFACE)
+    if s == 0 || c.surfaces.items[ix(s)].viewport != 0 {
+        protocol_error(mut c, r, WP_VIEWPORTER_ERROR_VIEWPORT_EXISTS, "viewport exists")
+        return
+    }
+    let _ = new_obj(mut c, r, a.u[0], I_WP_VIEWPORT, s)
+    c.surfaces.items[ix(s)].viewport = a.u[0]
+}
+pub fn on_viewport(mut c: Comp, r: Res, o: Obj, op: u32, a: Args) needs { Sys, std.Unsafe } {
+    if op == WP_VIEWPORT_DESTROY || !c.surfaces.ok(o.h) { return }
+    let i = ix(o.h)
+    if op == WP_VIEWPORT_SET_SOURCE {
+        let src = RectF { x: a.f(0), y: a.f(1), w: a.f(2), h: a.f(3) }
+        if src.w != -1.0 && (src.x < 0.0 || src.y < 0.0 || src.w <= 0.0 || src.h <= 0.0) {
+            protocol_error(mut c, r, WP_VIEWPORT_ERROR_BAD_VALUE, "bad source")
+            return
+        }
+        c.surfaces.items[i].pend.src = src
+        c.surfaces.items[i].pend.set |= SET_SRC
+    } else {
+        if a.i(0) != -1 && (a.i(0) <= 0 || a.i(1) <= 0) {
+            protocol_error(mut c, r, WP_VIEWPORT_ERROR_BAD_VALUE, "bad destination")
+            return
+        }
+        c.surfaces.items[i].pend.dst_w = a.i(0)
+        c.surfaces.items[i].pend.dst_h = a.i(1)
+        c.surfaces.items[i].pend.set |= SET_DST
+    }
+}
+
+pub fn on_fractional(mut c: Comp, r: Res, op: u32, a: Args) needs { Sys, std.Unsafe } {
+    if op != WP_FRACTIONAL_SCALE_MANAGER_V1_GET_FRACTIONAL_SCALE { return }
+    let s = c.arg(r, a.u[1], I_WL_SURFACE)
+    let f = new_obj(mut c, r, a.u[0], I_WP_FRACTIONAL_SCALE_V1, s)
+    if s == 0 { return }
+    c.surfaces.items[ix(s)].fractional = f.id
+    c.surfaces.items[ix(s)].sent_scale = 0.0
+    tell_scale(mut c, s, surface_scale(c, s))
+}
+
+/// Scale of the output a surface is on, or of the main one before it is shown.
+pub fn surface_scale(c: Comp, s: u32) -> f64 {
+    let best: f64 = 0.0
+    for o in c.surfaces.items[ix(s)].outputs { if c.outputs.ok(o) { best = best.max(c.outputs.items[ix(o)].scale) } }
+    if best > 0.0 { return best }
+    let o = main_output(c)
+    if o == 0 { 1.0 } else { c.outputs.items[ix(o)].scale }
+}
+pub fn tell_scale(mut c: Comp, s: u32, scale: f64) {
+    let i = ix(s)
+    if c.surfaces.items[i].sent_scale == scale { return }
+    c.surfaces.items[i].sent_scale = scale
+    let r = c.surfaces.items[i].r
+    if c.surfaces.items[i].fractional != 0 {
+        ev(mut c, Res { cl: r.cl, id: c.surfaces.items[i].fractional }, WP_FRACTIONAL_SCALE_V1_E_PREFERRED_SCALE, [round_i(scale * 120.0).to_u32()])
+    }
+    if r.ver >= 6 { ev(mut c, r, WL_SURFACE_E_PREFERRED_BUFFER_SCALE, [scale.ceil().to_u32()]) }
+}
+
+pub fn on_alpha_manager(mut c: Comp, r: Res, op: u32, a: Args) needs { Sys, std.Unsafe } {
+    if op != WP_ALPHA_MODIFIER_V1_GET_SURFACE { return }
+    let s = c.arg(r, a.u[1], I_WL_SURFACE)
+    if s == 0 || c.surfaces.items[ix(s)].alpha_obj != 0 {
+        protocol_error(mut c, r, WP_ALPHA_MODIFIER_V1_ERROR_ALREADY_CONSTRUCTED, "alpha modifier exists")
+        return
+    }
+    c.surfaces.items[ix(s)].alpha_obj = a.u[0]
+    let _ = new_obj(mut c, r, a.u[0], I_WP_ALPHA_MODIFIER_SURFACE_V1, s)
+}
+pub fn on_alpha(mut c: Comp, o: Obj, op: u32, a: Args) {
+    if !c.surfaces.ok(o.h) { return }
+    c.surfaces.items[ix(o.h)].pend.alpha = if op == WP_ALPHA_MODIFIER_SURFACE_V1_SET_MULTIPLIER { unit(a.u[0]) } else { 1.0 }
+    c.surfaces.items[ix(o.h)].pend.set |= SET_ALPHA
+}
+
+/// Blur requests, in the standard protocol and the one KDE applications use.
+pub fn on_background_manager(mut c: Comp, r: Res, op: u32, a: Args) needs { Sys, std.Unsafe } {
+    if op != EXT_BACKGROUND_EFFECT_MANAGER_V1_GET_BACKGROUND_EFFECT { return }
+    let _ = new_obj(mut c, r, a.u[0], I_EXT_BACKGROUND_EFFECT_SURFACE_V1, c.arg(r, a.u[1], I_WL_SURFACE))
+}
+pub fn on_background(mut c: Comp, r: Res, o: Obj, op: u32, a: Args) {
+    if !c.surfaces.ok(o.h) { return }
+    let on = op == EXT_BACKGROUND_EFFECT_SURFACE_V1_SET_BLUR_REGION && a.u[0] != 0
+    c.surfaces.items[ix(o.h)].pend.blur = BlurWish { on, zone: if on { region_arg(c, r, a.u[0]) } else { [] } }
+    c.surfaces.items[ix(o.h)].pend.set |= SET_BLUR
+}
+pub fn on_kde_blur_manager(mut c: Comp, r: Res, op: u32, a: Args) needs { Sys, std.Unsafe } {
+    if op == ORG_KDE_KWIN_BLUR_MANAGER_CREATE {
+        let s = c.arg(r, a.u[1], I_WL_SURFACE)
+        let b = new_obj(mut c, r, a.u[0], I_ORG_KDE_KWIN_BLUR, s)
+        set_obj(mut c, b, s, 0)
+    } else {
+        let s = c.arg(r, a.u[0], I_WL_SURFACE)
+        if s == 0 { return }
+        c.surfaces.items[ix(s)].pend.blur = BlurWish.new()
+        c.surfaces.items[ix(s)].pend.set |= SET_BLUR
+    }
+}
+pub fn on_kde_blur(mut c: Comp, r: Res, o: Obj, op: u32, a: Args) {
+    if !c.surfaces.ok(o.h) || op == ORG_KDE_KWIN_BLUR_RELEASE { return }
+    let i = ix(o.h)
+    if op == ORG_KDE_KWIN_BLUR_SET_REGION {
+        // Held until the blur object's own commit.
+        c.surfaces.items[i].pend.blur = BlurWish { on: true, all: a.u[0] == 0, zone: region_arg(c, r, a.u[0]) }
+    } else {
+        if !c.surfaces.items[i].pend.blur.on { c.surfaces.items[i].pend.blur = BlurWish { on: true, all: true, zone: [] } }
+        c.surfaces.items[i].pend.set |= SET_BLUR
+    }
+}
+
+// ---- the tree ----
+
+/// Topmost surface of a subsurface tree.
+pub fn root_of(c: Comp, s: u32) -> u32 {
+    let at = s
+    while c.surfaces.ok(at) && c.surfaces.items[ix(at)].parent != 0 { at = c.surfaces.items[ix(at)].parent }
+    at
+}
+
+/// Every surface of a tree, bottom first, with its offset from the root.
+pub fn tree(c: Comp, s: u32) -> Vec<(u32, i32, i32)> {
+    let out: Vec<(u32, i32, i32)> = []
+    walk(c, s, 0, 0, mut out)
+    out
+}
+priv fn walk(c: Comp, s: u32, x: i32, y: i32, mut out: Vec<(u32, i32, i32)>) {
+    if !c.surfaces.ok(s) || c.surfaces.items[ix(s)].w == 0 { return }
+    for k in c.surfaces.items[ix(s)].kids {
+        if k == 0 {
+            out.push((s, x, y))
+        } else if c.surfaces.ok(k) {
+            walk(c, k, x + c.surfaces.items[ix(k)].sx, y + c.surfaces.items[ix(k)].sy, mut out)
+        }
+    }
+}
+
+/// The surface of a tree that takes input at a point, with the point inside it.
+pub fn tree_hit(c: Comp, s: u32, x: f64, y: f64) -> Option<(u32, f64, f64)> {
+    let list = tree(c, s)
+    let n = list.len()
+    while n > 0 {
+        n -= 1
+        let (k, kx, ky) = list[n]
+        let i = ix(k)
+        let px = x - kx.to_f64()
+        let py = y - ky.to_f64()
+        let all = Rect { x: 0, y: 0, w: c.surfaces.items[i].w, h: c.surfaces.items[i].h }
+        if !all.has(px, py) { continue }
+        if c.surfaces.items[i].input_all || region_has(c.surfaces.items[i].input, px, py) { return .Some((k, px, py)) }
+    }
+    .None
+}
+
+pub fn surface_gone(mut c: Comp, s: u32) needs { Sys, std.Unsafe } {
+    let i = ix(s)
+    role_gone(mut c, s)
+    seat_forget(mut c, s)
+    let r = c.surfaces.items[i].r
+    for f in c.surfaces.items[i].feedback.clone() { discard_feedback(mut c, Res { cl: r.cl, id: f }) }
+    let p = c.surfaces.items[i].parent
+    if c.surfaces.ok(p) {
+        drop_value(mut c.surfaces.items[ix(p)].kids, s)
+        drop_value(mut c.surfaces.items[ix(p)].pend_kids, s)
+        touch(mut c, p)
+    }
+    for k in c.surfaces.items[i].pend_kids.clone() { if c.surfaces.ok(k) { c.surfaces.items[ix(k)].parent = 0 } }
+    let_go_buffer(mut c, s)
+    tex_unref(mut c, c.surfaces.items[i].tex)
+    c.surfaces.drop(s, Surface.blank(Res {}))
+    dirty_all(mut c)
+}

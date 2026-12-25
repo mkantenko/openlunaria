@@ -1,0 +1,138 @@
+/// Pointer pictures from XCursor themes, for screens where no host draws the cursor.
+namespace lunaria
+
+pub struct CursorPic { name: str, size: i32, frames: Vec<CursorFrame>, total: u64 = 0 }
+@derive(Copy)
+pub struct CursorFrame { tex: u32, hx: i32, hy: i32, ms: u64 }
+
+/// Older themes only know the X11 names.
+priv fn aliases(name: str) -> Vec<str> {
+    let pairs: [(str, str); 30] = [
+        ("default", "left_ptr"), ("text", "xterm"), ("pointer", "hand2"), ("pointer", "pointing_hand"), ("pointer", "hand1")
+        ("wait", "watch"), ("progress", "left_ptr_watch"), ("progress", "half-busy"), ("crosshair", "cross"), ("move", "fleur")
+        ("all-scroll", "fleur"), ("grab", "openhand"), ("grab", "hand1"), ("grabbing", "closedhand"), ("grabbing", "fleur")
+        ("not-allowed", "crossed_circle"), ("no-drop", "not-allowed"), ("help", "question_arrow")
+        ("ew-resize", "sb_h_double_arrow"), ("ns-resize", "sb_v_double_arrow"), ("col-resize", "sb_h_double_arrow"), ("row-resize", "sb_v_double_arrow")
+        ("nwse-resize", "size_fdiag"), ("nesw-resize", "size_bdiag"), ("e-resize", "right_side"), ("w-resize", "left_side")
+        ("n-resize", "top_side"), ("s-resize", "bottom_side"), ("nw-resize", "top_left_corner"), ("se-resize", "bottom_right_corner")
+    ]
+    let out: Vec<str> = [name.clone()]
+    for (a, b) in pairs { if a == name { out.push(b.clone()) } }
+    if name == "ne-resize" { out.push("top_right_corner") }
+    if name == "sw-resize" { out.push("bottom_left_corner") }
+    out
+}
+
+priv fn theme_dirs() -> Vec<str> needs { Sys } {
+    let home = env(c"HOME")
+    ["$home/.local/share/icons", "$home/.icons", "/usr/share/icons", "/usr/share/pixmaps"]
+}
+priv fn inherits(theme: str) -> Vec<str> needs { Sys } {
+    for d in theme_dirs() {
+        for line in (read_file("$d/$theme/index.theme") ?? "").split("\n") {
+            let rest = std.text.strip_prefix(line.trim(), "Inherits") ?? ""
+            if !rest.is_empty() {
+                let out: Vec<str> = []
+                for t in rest.trim().replace("=", " ").replace(",", " ").replace(";", " ").split(" ") { if !t.is_empty() { out.push(t.clone()) } }
+                return out
+            }
+        }
+    }
+    []
+}
+priv fn find_file(name: str) -> Vec<u8> needs { Sys } {
+    let first = env(c"XCURSOR_THEME")
+    let queue: Vec<str> = [if first.is_empty() { "default" } else { first }, "Adwaita", "breeze_cursors"]
+    let seen: Vec<str> = []
+    let at: u64 = 0
+    let names = aliases(name)
+    while at < queue.len() && at < 32 {
+        let theme = queue[at].clone()
+        at += 1
+        if seen.contains(theme) { continue }
+        seen.push(theme.clone())
+        for n in names {
+            for d in theme_dirs() {
+                let raw = read_bytes("$d/$theme/cursors/$n")
+                if raw.len() > 16 { return raw }
+            }
+        }
+        for t in inherits(theme) { queue.push(t.clone()) }
+    }
+    []
+}
+
+priv fn load(mut c: Comp, name: str, size: i32) -> CursorPic needs { Sys, std.Unsafe } {
+    let p = CursorPic { name: name.clone(), size, frames: [] }
+    let raw = find_file(name)
+    let word: fn([u8], u64) -> u32 = { b, at => if at + 4 <= b.len() { b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24) } else { 0 } }
+    if word(raw, 0) != 0x72756358 { return p }
+    let n = word(raw, 12).to_u64()
+    let best: i32 = 0
+    for k in 0..n {
+        let e = 16 + k * 12
+        if word(raw, e) != 0xfffd0002 { continue }
+        let s = word(raw, e + 4).to_i32()
+        if best == 0 || (s - size).abs() < (best - size).abs() || (s - size).abs() == (best - size).abs() && s > best { best = s }
+    }
+    for k in 0..n {
+        let e = 16 + k * 12
+        if word(raw, e) != 0xfffd0002 || word(raw, e + 4).to_i32() != best { continue }
+        let at = word(raw, e + 8).to_u64()
+        let w = word(raw, at + 16)
+        let h = word(raw, at + 20)
+        let bytes = w.to_u64() * h.to_u64() * 4
+        if w == 0 || h == 0 || w > 512 || h > 512 || at + 36 + bytes > raw.len() { continue }
+        let ms = word(raw, at + 32).to_u64()
+        let tex = pixels_texture(mut c, w.to_i32(), h.to_i32(), raw.view_of()[at + 36..at + 36 + bytes])
+        p.frames.push(CursorFrame { tex, hx: word(raw, at + 24).to_i32(), hy: word(raw, at + 28).to_i32(), ms })
+        p.total += ms
+    }
+    p
+}
+/// Uploads premultiplied BGRA pixels.
+priv fn pixels_texture(mut c: Comp, w: i32, h: i32, px: [u8]) -> u32 needs { Sys, std.Unsafe } {
+    let ids: [u32; 1] = [0]
+    Gles.gen_textures(1, mut ids)
+    Gles.bind_texture(TEX_2D, ids[0])
+    tex_params(TEX_2D)
+    let mem = C.malloc(px.len())
+    let _ = C.memcpy_in(mem, px, px.len())
+    Gles.pixel_store(0x0CF2, 0)
+    Gles.tex_image(TEX_2D, 0, 0x80E1, w, h, 0, 0x80E1, 0x1401, mem)
+    C.free(mem)
+    c.texs.add(Tex { gl: ids[0], w, h, refs: 1 })
+}
+
+/// The compositor's current cursor at scale `k`: texture and hotspot, in physical pixels.
+pub fn named_cursor(mut c: Comp, k: f64) -> (u32, i32, i32) needs { Sys, std.Unsafe } {
+    let name = if c.seat.cursor_force.is_empty() { c.seat.cursor_name.clone() } else { c.seat.cursor_force.clone() }
+    let size = round_i(c.cursor_size.to_f64() * k)
+    let at: Option<u64> = .None
+    for i in 0..c.cursors.len() { if c.cursors[i].size == size && c.cursors[i].name == name { at = .Some(i) } }
+    if at is .None {
+        let p = load(mut c, name, size)
+        if p.frames.len() == 0 && name != "default" { p = load(mut c, "default", size) }
+        p.name = name
+        c.cursors.push(move p)
+        at = .Some(c.cursors.len() - 1)
+    }
+    let .Some(i) = at else { return (0, 0, 0) }
+    if c.cursors[i].frames.len() == 0 { return (0, 0, 0) }
+    let f = c.cursors[i].frames[0]
+    c.cursor_next = 0
+    if c.cursors[i].total > 0 && c.cursors[i].frames.len() > 1 {
+        let now = now_ns()
+        let t = now / 1000000 % c.cursors[i].total
+        for x in c.cursors[i].frames {
+            f = x
+            if t < x.ms { break }
+            t -= x.ms
+        }
+        c.cursor_next = now + (f.ms.saturating_sub(t) + 1) * 1000000
+    }
+    (f.tex, f.hx, f.hy)
+}
+pub fn setup_cursors(mut c: Comp) needs { Sys } {
+    c.cursor_size = iclamp(std.num.parse_i32(env(c"XCURSOR_SIZE")) ?? c.cursor_size, 8, 256)
+}

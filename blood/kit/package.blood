@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+/// The Lunaria toolkit: windows, drawing and widgets for the shell and the apps.
+Package {
+    name: "kit"
+    version: "0.1.0"
+    deps: [Dep { name: "svg", source: .Blood }, Dep { name: "image", source: .Blood }]
+    ffi: .Some { value: Ffi {
+        symbols: [
+            "clock_gettime", "close", "connect", "fcntl", "free", "ftruncate", "getenv", "malloc", "memcpy", "memfd_create", "memset"
+            "mmap", "munmap", "open", "pipe2", "poll", "pread", "read", "recvmsg", "sendmsg", "socket", "strlen", "write"
+            "dlsym", "kill", "posix_spawn*", "waitpid"
+            "xkb_*", "FT_*", "Fc*", "hb_*"
+        ]
+        linux: Link { libs: ["xkbcommon", "freetype", "fontconfig", "harfbuzz", "harfbuzz-raster"] }
+    } }
+}
