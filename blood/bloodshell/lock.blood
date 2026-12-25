@@ -41,13 +41,13 @@ fn Shell.checked(mut s: Shell, mut u: kit.Ui) needs { Sys, std.Unsafe } {
 fn Shell.draw_lock(mut s: Shell, mut u: kit.Ui, win: u32) needs { Sys, std.Unsafe } {
     u.dark = true
     u.ink = kit.ON_DARK
-    u.image(wallpaper(u), kit.Box { w: kit.FILL, h: kit.FILL }, .Cover, 0)
+    u.wallpaper(u.style.wallpaper.clone(), kit.Box { w: kit.FILL, h: kit.FILL })
     u.open(.Col, kit.Box { w: kit.FILL, h: kit.FILL })
     u.spring()
     u.space(kit.Box { w: kit.FILL, h: 208.0, bg: 0x00000000, bg2: 0x26000000 })
     u.shut()
 
-    let ink = if u.style.pale { kit.WHITE } else { kit.NAVY }
+    let ink = u.style.wallpaper_ink()
     let area = u.place()
     // Room is left for the password at the bottom.
     u.open(.Stack, kit.Box { x: 56.0, y: 53.0 })

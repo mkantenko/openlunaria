@@ -136,7 +136,7 @@ fn grid(mut s: State, mut u: kit.Ui) {
 
 fn glass(mut s: State, mut u: kit.Ui) needs { kit.Sys, std.Unsafe } {
     u.stack_of(kit.Box { w: kit.FILL, h: kit.FILL }, { mut u =>
-        u.image("${u.assets()}/wallpapers/default.png", kit.Box { w: kit.FILL, h: kit.FILL }, .Cover, 0)
+        u.wallpaper("", kit.Box { w: kit.FILL, h: kit.FILL })
         u.dark = true
         u.ink = kit.ON_DARK
         u.col(kit.Box { w: 420.0, x: 24.0, y: 24.0, r: 27.0, bg: kit.GLASS, line: kit.GLASS_LINE, pad: kit.pad(18.0), gap: 16.0 }, { mut u =>

@@ -466,7 +466,7 @@ fn Shell.draw(mut s: Shell, mut u: kit.Ui, win: u32) needs { Sys, std.Unsafe } {
     u.dark = true
     u.ink = kit.ON_DARK
     match o.part {
-        .Wallpaper => u.image(wallpaper(u), kit.Box { w: kit.FILL, h: kit.FILL }, .Cover, 0)
+        .Wallpaper => u.wallpaper(u.style.wallpaper.clone(), kit.Box { w: kit.FILL, h: kit.FILL })
         .Bar => s.draw_bar(mut u, o.screen)
         .Catcher | .Dim => {
             u.open(.Stack, kit.Box { w: kit.FILL, h: kit.FILL, bg: if o.part == .Dim { kit.GLASS } else { 0 } })
@@ -489,8 +489,4 @@ fn Shell.draw(mut s: Shell, mut u: kit.Ui, win: u32) needs { Sys, std.Unsafe } {
         .Preview => s.draw_preview(mut u)
         .Switcher => s.draw_switcher(mut u)
     }
-}
-fn wallpaper(u: kit.Ui) -> str needs { Sys } {
-    let own = u.style.wallpaper.clone()
-    if !own.is_empty() && exists(own) { own } else { "${u.assets()}/wallpapers/default.png" }
 }

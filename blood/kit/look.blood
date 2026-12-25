@@ -7,7 +7,7 @@ pub struct Style {
     dark: bool = false
     /// 0 is Lunaria's own blue.
     accent: u32 = 0
-    /// A picture; "" is the one that comes with Lunaria.
+    /// A picture; "" is a plain gradient.
     wallpaper: str = ""
     /// The wallpaper is dark, so the lock screen writes on it in white.
     pale: bool = false
@@ -27,6 +27,14 @@ pub struct Style {
 }
 /// The usual colour of what is written on the wallpaper.
 pub const NAVY: u32 = 0xff0c243b
+/// What is behind everything when no picture is chosen; navy reads well on it.
+const SKY: (u32, u32) = (0xffe3effc, 0xff8dbcf3)
+/// The user's wallpaper, or the plain gradient when there is none or its file is gone.
+pub fn Ui.wallpaper(mut u: Ui, path: str, b: Box) needs { Sys } {
+    if exists(path) { u.image(path, b, .Cover, 0) } else { u.space(Box { x: b.x, y: b.y, w: b.w, h: b.h, r: b.r, bg: SKY.0, bg2: SKY.1, own: true }) }
+}
+/// The colour of what is written on it.
+pub fn Style.wallpaper_ink(s: Style) -> u32 needs { Sys } { if s.pale && exists(s.wallpaper) { WHITE } else { NAVY } }
 /// Tag of the descriptor that tells about changes; programs never see it.
 const W_STYLE: u32 = 0xfffffff0
 
@@ -149,8 +157,9 @@ pub fn clock_text(h: u64, m: u64, twelve: bool) -> str {
 }
 /// The clock in the look `st`, placed in a room of `w` by `h`; everything is `k` times its real size.
 /// The box stays open for the caller, who may want to have it dragged.
-pub fn Ui.open_big_clock(mut u: Ui, st: Style, w: f64, h: f64, k: f64, hour: u64, min: u64, date: str) {
-    let ink = if st.pale { WHITE } else { NAVY }
+pub fn Ui.open_big_clock(mut u: Ui, st: Style, w: f64, h: f64, k: f64, hour: u64, min: u64, date: str) needs { Sys } {
+    let ink = st.wallpaper_ink()
+    let pale = ink == WHITE
     let family: Family = if st.clock_font == "mono" { .Mono } else if st.clock_font == "display" { .Display } else { .Sans }
     let time = clock_text(hour, min, st.twelve)
     let at = u.mem_of(u.id("big-clock")).at
@@ -158,8 +167,8 @@ pub fn Ui.open_big_clock(mut u: Ui, st: Style, w: f64, h: f64, k: f64, hour: u64
     u.keyed("big-clock")
     u.open(.Col, Box { x: (w - at.w).max(0.0) * st.clock_x, y: (h - at.h).max(0.0) * st.clock_y, cross: mid })
     let _ = u.place()
-    let small = Font { size: 33.0 * k, weight: STRONG, color: fade(ink, if st.pale { 0.8 } else { 0.4 }), line: 41.0 * k }
-    let big = Font { size: T_CLOCK * k, weight: STRONG, family, color: fade(ink, if st.pale { 0.95 } else { 0.8 }), line: 135.0 * k, spacing: -2.6 * k }
+    let small = Font { size: 33.0 * k, weight: STRONG, color: fade(ink, if pale { 0.8 } else { 0.4 }), line: 41.0 * k }
+    let big = Font { size: T_CLOCK * k, weight: STRONG, family, color: fade(ink, if pale { 0.95 } else { 0.8 }), line: 135.0 * k, spacing: -2.6 * k }
     match st.clock {
         "stacked" => {
             big.line = 118.0 * k

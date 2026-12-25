@@ -59,7 +59,7 @@ pub fn settings(args: Vec<str>) needs { app.Sys, dbus.C, std.Unsafe } {
     // The toolkit follows the look in this folder, so it has to be there.
     if (try std.sys.Fs.make_dir_all(app.own_dir("CONFIG"))).ok().is_none() { kit.log("settings can't be saved") }
     let u = kit.Ui.new("lunaria-settings")
-    let s = Setup { errands: [], system: dbus.Conn.system(), asks: Map.new(), net: Net.new(), blue: Blue.new(), power: PowerState { profiles: [] }, audio: Audio { outs: [], ins: [] }, screens: Screens { list: [], inbuf: [], old: "" }, look: LookPage { groups: [] }, more: More.new() }
+    let s = Setup { errands: [], system: dbus.Conn.system(), asks: Map.new(), net: Net.new(), blue: Blue.new(), power: PowerState { profiles: [] }, audio: Audio { outs: [], ins: [] }, screens: Screens { list: [], inbuf: [], old: "" }, look: LookPage {}, more: More.new() }
     // `lunaria-settings displays` opens that page.
     if args.len() > 0 { for (name, _, _) in all_pages() { if std.text.ascii_lower_str(name).starts_with(std.text.ascii_lower_str(args[0])) { s.page = name.clone() } } }
     s.conf = app.read_text(conf_path())
