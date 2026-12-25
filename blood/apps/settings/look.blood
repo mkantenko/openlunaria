@@ -2,7 +2,6 @@
 namespace settings
 
 pub struct LookPage {
-    groups: Vec<(str, Vec<str>)>
     /// Where the lock screen's clock is while it is dragged, and where it was grabbed.
     drag: bool = false
     x: f64 = 0.0
@@ -14,19 +13,6 @@ pub struct LookPage {
 /// Saves a changed look; it comes back through the toolkit, like in every other program.
 priv fn Setup.wear(mut s: Setup, st: kit.Style) needs { app.Sys } { if !kit.save_style(st) { s.trouble = "The setting could not be saved." } }
 
-priv fn picture_groups(assets: str) -> Vec<(str, Vec<str>)> needs { app.Sys } {
-    let dir = "$assets/wallpapers"
-    let names = [f.name.clone() for f in (try std.sys.Fs.list(dir)).ok() ?? []]
-    names.sort()
-    let out: Vec<(str, Vec<str>)> = []
-    for (title, begin) in [("Ultra Glass", "ultraglass"), ("Abstraction", "abstraction"), ("Ethereal", "ethereal"), ("Weather", "clouds"), ("Text", "codename-text")] {
-        // "" is the picture that comes with Lunaria.
-        let own: Vec<str> = if title == "Ultra Glass" { [""] } else { [] }
-        for n in names { if n.starts_with(begin) { own.push("$dir/$n") } }
-        if !own.is_empty() { out.push((title.clone(), own)) }
-    }
-    out
-}
 /// Whether white reads better than navy on the part of a picture where the clock usually is.
 priv fn is_dark(path: str) -> bool needs { app.Sys } {
     let .Some(im) = kit.picture_file(path, 256) else { return false }
@@ -97,9 +83,8 @@ fn Setup.draw_look(mut s: Setup, mut u: kit.Ui) needs { app.Sys, std.Unsafe } {
         u.text("Background", kit.Font { w: kit.FILL })
         if u.button_in("Add Picture", .Neutral, kit.Box { h: 38.0, pad: kit.pad2(18.0, 0.0), r: kit.R_CONTROL }) && !s.running(.Wallpaper) { s.run(mut u, .Wallpaper, [app.program("files"), "--pick=picture", app.own_folder("PICTURES")]) }
     })
-    if s.look.groups.is_empty() { s.look.groups = picture_groups(u.assets()) }
-    let groups = s.look.groups.clone()
-    if !st.wallpaper.is_empty() && !groups.any({ g => g.1.contains(st.wallpaper) }) { groups.push(("Yours", [st.wallpaper.clone()])) }
+    let groups: Vec<(str, Vec<str>)> = [("Plain", [""])]
+    if app.exists(st.wallpaper) { groups.push(("Yours", [st.wallpaper.clone()])) }
     u.card(kit.Box { w: kit.FILL, pad: kit.pad(16.0), gap: 9.0 }, { mut u =>
         // As many beside each other as there is room for.
         let wide = u.place().w - 32.0
@@ -114,7 +99,7 @@ fn Setup.draw_look(mut s: Setup, mut u: kit.Ui) needs { app.Sys, std.Unsafe } {
                         u.keyed("picture$p")
                         u.open(.Stack, kit.Box { w: 184.0, h: 111.0, r: 10.0, clip: true, bg: kit.SOFT })
                         let t = u.touch_as(true, false)
-                        u.image(if p.is_empty() { "${u.assets()}/wallpapers/default.png" } else { p }, kit.Box { w: kit.FILL, h: kit.FILL }, .Cover, 0)
+                        u.wallpaper(p, kit.Box { w: kit.FILL, h: kit.FILL })
                         let on = st.wallpaper == p
                         u.space(kit.Box { w: kit.FILL, h: kit.FILL, r: 10.0, line: if on || t.focus && u.ring { kit.ACCENT } else { 0x1f000000 }, line_w: if on { 4.0 } else { 1.0 } })
                         u.shut()
@@ -164,7 +149,7 @@ fn Setup.draw_lock_page(mut s: Setup, mut u: kit.Ui) needs { app.Sys, std.Unsafe
     }
     u.row(kit.Box { w: kit.FILL, main: .Center }, { mut u =>
         u.open(.Stack, kit.Box { w, h, r: 16.0, clip: true, own: true })
-        u.image(if st.wallpaper.is_empty() { "${u.assets()}/wallpapers/default.png" } else { st.wallpaper }, kit.Box { w, h }, .Cover, 0)
+        u.wallpaper(st.wallpaper, kit.Box { w, h })
         u.row(kit.Box { x: w / 2.0 - 208.0 * k, y: h - 76.0 * k, w: 416.0 * k, h: 56.0 * k, r: 28.0 * k, bg: 0x850c243b, line: 0x5cffffff }, { _u => () })
         let (rw, rh) = ((sw - 112.0) * k, (sh - 223.0) * k)
         u.open(.Stack, kit.Box { x: 56.0 * k, y: 53.0 * k, w: rw, h: rh })
