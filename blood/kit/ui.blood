@@ -522,7 +522,12 @@ fn Ui.take(mut u: Ui, id: u32, op: u32, move r: Reader) needs { Sys, std.Unsafe 
         }
         return
     }
-    let .Some(o) = u.objs.lookup(id) else { return }
+    let .Some(o) = u.objs.lookup(id) else {
+        // An object the desktop has just made: its first events come along with the one that names it,
+        // before the program can adopt it.
+        if id >= 0xff000000 { u.events.push(Event.Wire { obj: id, op, args: std.mem.replace(mut r.b, []) }) }
+        return
+    }
     match o.role {
         .Mine => u.events.push(Event.Wire { obj: id, op, args: std.mem.replace(mut r.b, []) })
         .Registry => {
