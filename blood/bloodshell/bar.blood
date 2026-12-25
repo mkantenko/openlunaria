@@ -58,7 +58,10 @@ fn Shell.draw_bar(mut s: Shell, mut u: kit.Ui, screen: u32) needs { Sys, std.Uns
     let t = u.touch()
     u.look(white(if t.down { 0.12 } else { u.ease("lit", if t.hover { 0.07 } else { 0.0 }, kit.FAST) }), 0)
     if t.clicked { s.toggle(.Controls, screen) }
-    if t.hover && u.input.act is .Scroll && s.sound.ready { s.sound.set((s.sound.volume - u.input.dy / 96.0 * 0.05).clamp(0.0, 1.0)) }
+    if t.hover && u.input.act is .Scroll && s.sound.ready {
+        s.sound.set((s.sound.volume - u.input.dy / 96.0 * 0.05).clamp(0.0, 1.0))
+        u.redraw_all()
+    }
     if s.machine.airplane.on { u.icon("plane", 21.0, 0) } else { u.icon("material-symbols-wifi-rounded", 21.0, if s.machine.network.online { 0 } else { white(0.5) }) }
     u.icon(if s.sound.volume >= 0.5 && !s.sound.muted { "gravity-ui-volume-fill" } else { "gravity-ui-volume-low-fill" }, 24.0, if s.sound.muted { white(0.5) } else { 0 })
     if s.machine.battery.present { draw_battery(mut u, s.machine.battery, 18.0) }
