@@ -1,4 +1,4 @@
 Workspace {
-    members: ["compositor", "gallery", "kit", "scanner"]
+    members: ["apps", "compositor", "gallery", "kit", "scanner"]
     toolchain: "0.0.22"
 }

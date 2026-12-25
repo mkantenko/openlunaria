@@ -1,0 +1,284 @@
+/// Notes: every note is a text file in `~/.local/share/lunaria/notes`, its title on the first line.
+namespace apps
+
+priv struct Note {
+    /// The file's name without the ending.
+    id: str
+    title: str
+    body: str
+    pinned: bool = false
+    icon: str = ""
+    /// Seconds since 1970.
+    changed: i64
+    /// Differs from the file.
+    dirty: bool = false
+}
+@derive(std.Json)
+priv struct Mark { id: str, pinned: bool, icon: str }
+
+priv struct Notes {
+    dir: str
+    all: Vec<Note>
+    /// The note being edited; empty when it was just made.
+    now: str
+    seek: bool = false
+    find: str = ""
+    asks: bool = false
+    icons: bool = false
+    /// Return in the title goes on to the text.
+    enter_body: bool = false
+}
+
+priv const SAVE: u32 = 1
+priv const INK: u32 = 0xff6c7783
+priv const FACES: [str; 40] = [
+    "😀", "😍", "🤔", "😎", "🥳", "😴", "👋", "👍", "❤️", "🔥", "⭐", "✨", "🎉", "🎁", "🎵", "🎨", "📌", "📎", "📷", "📚"
+    "📝", "📅", "💡", "🔒", "🛒", "💰", "💼", "🏠", "🚗", "✈️", "🍕", "☕", "🍎", "🌍", "🌱", "🐱", "🐶", "⚽", "🎮", "💻"
+]
+
+pub fn notes() needs { Sys, std.Unsafe } {
+    let n = load_notes()
+    let u = kit.Ui.new("lunaria-notes")
+    let _ = u.window(kit.Window { title: "Notes", w: 898, h: 581, min_w: 700, min_h: 400 })
+    while true { match move u.next() {
+        .Draw { .. } => n.draw(mut u)
+        .Timer { .. } => n.save()
+        .Close { .. } | .Quit => {
+            n.save()
+            return
+        }
+        _ => {}
+    } }
+}
+
+priv fn load_notes() -> Notes needs { Sys } {
+    let dir = "${own_dir("DATA")}/notes"
+    let n = Notes { dir: dir.clone(), all: [], now: "" }
+    let marks: Vec<Mark> = try { std.json.decode<Vec<Mark>>(read_text("$dir/marks.json"))? } catch { std.json.Bad { .. } => [] }
+    let files: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => [] }
+    for f in files {
+        if !f.name.ends_with(".md") { continue }
+        let id = f.name[0..f.name.len() - 3].clone()
+        let at = std.text.split_once(read_text("$dir/${f.name}"), "\n") ?? std.text.Pair { before: "", after: "" }
+        let changed: i64 = try { std.sys.Fs.stat("$dir/${f.name}")?.modified.ns / 1000000000 } catch { std.sys.IoError { .. } => 0 }
+        let note = Note { id, title: strip_mark(at.before), body: at.after.clone(), changed }
+        if note.body.starts_with("\n") { note.body = note.body[1..note.body.len()].clone() }
+        for m in marks { if m.id == note.id {
+            note.pinned = m.pinned
+            note.icon = m.icon.clone()
+        } }
+        n.all.push(move note)
+    }
+    n.sort()
+    if !n.all.is_empty() { n.now = n.all[0].id.clone() } else { n.fresh() }
+    n
+}
+priv fn strip_mark(line: str) -> str { if line.starts_with("# ") { line[2..line.len()].clone() } else { line.clone() } }
+priv fn Notes.sort(mut n: Notes) { n.all.sort_by_key({ x => 0 - x.changed }) }
+priv fn Notes.at(n: Notes) -> u64 { n.all.find_index({ x => x.id == n.now }) ?? 0 }
+
+/// Writes what changed. A note without any text is not kept.
+priv fn Notes.save(mut n: Notes) needs { Sys } {
+    let some = false
+    for x in mut n.all {
+        if !x.dirty || x.title.is_empty() && x.body.is_empty() { continue }
+        x.dirty = !save_text("${n.dir}/${x.id}.md", "# ${x.title}\n\n${x.body}")
+        some = true
+    }
+    if !some { return }
+    let marks = [Mark { id: x.id.clone(), pinned: x.pinned, icon: x.icon.clone() } for x in n.all if x.pinned || !x.icon.is_empty()]
+    let _ = save_text("${n.dir}/marks.json", std.json.encode(marks))
+    n.sort()
+}
+/// Starts an empty note, or goes back to the one that is still empty.
+priv fn Notes.fresh(mut n: Notes) needs { Sys } {
+    n.save()
+    n.find = ""
+    n.seek = false
+    for x in n.all { if x.title.is_empty() && x.body.is_empty() {
+        n.now = x.id.clone()
+        return
+    } }
+    let ms = wall_ms()
+    n.now = "$ms"
+    n.all.push(Note { id: "$ms", title: "", body: "", changed: ms / 1000 })
+    n.sort()
+}
+priv fn Notes.touched(mut n: Notes, mut u: kit.Ui) needs { Sys } {
+    let i = n.at()
+    n.all[i].dirty = true
+    n.all[i].changed = wall_ms() / 1000
+    u.timer(SAVE, u.now + 800 * MS)
+}
+priv fn Notes.remove(mut n: Notes) needs { Sys, std.Unsafe } {
+    let i = n.at()
+    let file = "${n.dir}/${n.all[i].id}.md"
+    if exists(file) && !trash([file]) { return }
+    let _ = try n.all.remove(i)
+    if n.all.is_empty() { n.fresh() } else { n.now = n.all[std.num.min(i, n.all.len() - 1)].id.clone() }
+}
+
+priv fn Notes.draw(mut n: Notes, mut u: kit.Ui) needs { Sys, std.Unsafe } {
+    if !n.asks && !n.icons {
+        if u.pressed('n', true) { n.fresh() }
+        if u.pressed('f', true) { n.seek = true }
+    }
+    u.window_frame({ mut u =>
+        u.sidebar_of(304.0, { mut u => n.list(mut u) })
+        u.panel({ mut u => n.page(mut u) })
+    })
+    if n.asks {
+        let i = n.at()
+        let done = false
+        let title = "Delete “${if n.all[i].title.is_empty() { "Untitled" } else { n.all[i].title.clone() }}”?"
+        let shut = u.dialog(title, "The note goes to the trash.", 460.0, { mut u => u.row(kit.Box { w: kit.FILL, gap: 12.0, main: .End }, { mut u =>
+            if u.button("Cancel", .Neutral) { done = true }
+            if u.button("Delete", .Danger) || u.pressed(kit.KEY_ENTER, false) {
+                n.remove()
+                done = true
+            }
+        }) })
+        if done || shut { n.asks = false }
+    }
+    if n.icons {
+        let done = false
+        let shut = u.dialog("Icon", "", 420.0, { mut u =>
+            for line in 0..5u64 { u.row(kit.Box { w: kit.FILL, main: .Between }, { mut u => for k in 0..8u64 {
+                let face = FACES[line * 8 + k].clone()
+                u.keyed(face)
+                u.open(.Row, kit.Box { w: 42.0, h: 42.0, r: kit.R_CONTROL, main: .Center, cross: .Center })
+                let t = u.touch_as(true, false)
+                u.look(kit.fade(kit.TEXT, if t.hover { 0.1 } else { 0.0 }), 0)
+                u.text(face, kit.Font { size: 26.0 })
+                u.shut()
+                if t.clicked {
+                    let i = n.at()
+                    n.all[i].icon = face
+                    n.touched(mut u)
+                    done = true
+                }
+            } }) }
+            if u.button_in("No Icon", .Neutral, kit.Box { w: kit.FILL, h: 46.0 }) {
+                let i = n.at()
+                n.all[i].icon = ""
+                n.touched(mut u)
+                done = true
+            }
+        })
+        if done || shut { n.icons = false }
+    }
+}
+
+priv fn Notes.list(mut n: Notes, mut u: kit.Ui) needs { Sys, std.Unsafe } {
+    u.row(kit.Box { w: kit.FILL, h: kit.TITLE_BAR, pad: kit.Pad { l: 9.0 }, cross: .Center }, { mut u =>
+        u.text("Notes", kit.Font { size: kit.T_TITLE, weight: kit.STRONG, w: kit.FILL })
+        if u.icon_button_in("iconamoon-search-bold", 22.0, n.seek) {
+            n.seek = !n.seek
+            n.find = ""
+        }
+        if u.icon_button("material-symbols-add-rounded", 26.0) { n.fresh() }
+    })
+    if n.seek { u.col(kit.Box { w: kit.FILL, pad: kit.Pad { b: 8.0 } }, { mut u =>
+        let _ = u.field("find", mut n.find, kit.Field { hint: "Search", kind: .Search, focus: true })
+        if u.pressed(kit.KEY_ESCAPE, false) {
+            n.seek = false
+            n.find = ""
+        }
+    }) }
+    let want = std.text.lower(n.find)
+    let hits = [i for i in 0..n.all.len() if want.is_empty() || std.text.lower(n.all[i].title).contains(want) || std.text.lower(n.all[i].body).contains(want)]
+    let pins = [i for i in hits if n.all[i].pinned]
+    let rest = [i for i in hits if !n.all[i].pinned]
+    let go = ""
+    u.scroll("notes", kit.Box { w: kit.FILL, pad: kit.Pad { l: 3.0, t: 4.0, r: 3.0, b: 6.0 }, gap: 9.0 }, { mut u =>
+        for line in 0..(pins.len() + 2) / 3 { u.row(kit.Box { w: kit.FILL, gap: 7.0 }, { mut u =>
+            for k in line * 3..line * 3 + 3 {
+                if k >= pins.len() {
+                    u.space(kit.Box { w: kit.FILL })
+                    continue
+                }
+                let x = pins[k]
+                let on = n.all[x].id == n.now
+                let ink = if on { kit.WHITE } else { kit.TEXT }
+                u.keyed("pin${n.all[x].id}")
+                u.open_card(kit.Box { w: kit.FILL, h: 110.0, r: 14.0, pad: kit.pad(12.0), bg: if on { kit.ACCENT } else { 0 } })
+                if u.touch_as(true, false).clicked { go = n.all[x].id.clone() }
+                if n.all[x].icon.is_empty() { u.icon("lucide-pin", 18.0, ink) } else { u.text(n.all[x].icon, kit.Font { size: 17.0, line: 18.0 }) }
+                u.space(kit.Box { h: 6.0 })
+                u.text(name_note(n.all[x]), kit.Font { size: 14.0, weight: kit.BOLD, color: ink, w: kit.FILL })
+                u.text(preview(n.all[x].body), kit.Font { size: 12.0, line: 15.0, lines: 3, color: ink, w: kit.FILL })
+                u.shut()
+            }
+        }) }
+        for x in rest {
+            let on = n.all[x].id == n.now
+            let ink = if on { kit.WHITE } else { kit.TEXT }
+            u.keyed("row${n.all[x].id}")
+            u.open_card(kit.Box { w: kit.FILL, h: 59.0, r: 14.0, pad: kit.pad2(14.0, 0.0), bg: if on { kit.ACCENT } else { 0 } })
+            if u.touch_as(true, false).clicked { go = n.all[x].id.clone() }
+            u.row(kit.Box { w: kit.FILL, h: kit.FILL, gap: 11.0, cross: .Center }, { mut u =>
+                if !n.all[x].icon.is_empty() { u.text(n.all[x].icon, kit.Font { size: 20.0 }) }
+                u.col(kit.Box { w: kit.FILL }, { mut u =>
+                    u.text(name_note(n.all[x]), kit.Font { size: 15.0, weight: kit.STRONG, color: ink, w: kit.FILL })
+                    let line = preview(n.all[x].body)
+                    u.text(if line.is_empty() { "No text" } else { line }, kit.Font { size: 13.0, color: kit.fade(ink, 0.6), w: kit.FILL })
+                })
+            })
+            u.shut()
+        }
+        if hits.is_empty() { u.row(kit.Box { w: kit.FILL, h: 80.0, main: .Center, cross: .Center }, { mut u => u.text("No notes found", kit.Font { size: 15.0, color: kit.TEXT_MUTED }) }) }
+    })
+    if !go.is_empty() && go != n.now {
+        n.save()
+        n.now = go
+        u.drop_focus()
+    }
+}
+priv fn name_note(x: Note) -> str { if x.title.is_empty() { "New Note" } else { x.title.clone() } }
+/// The first line with something on it.
+priv fn preview(body: str) -> str {
+    for line in body.split("\n") { if !line.trim().is_empty() { return line.trim().clone() } }
+    ""
+}
+
+priv fn Notes.page(mut n: Notes, mut u: kit.Ui) needs { Sys, std.Unsafe } {
+    let i = n.at()
+    u.title_bar({ mut u =>
+        u.pill({ mut u =>
+            if u.icon_button_in("lucide-pin", 21.0, n.all[i].pinned) {
+                n.all[i].pinned = !n.all[i].pinned
+                n.touched(mut u)
+            }
+            if u.icon_button("lucide-trash-2", 21.0) { n.asks = true }
+        })
+        u.spring()
+    })
+    // Its own cursor and scroll position for every note.
+    u.keyed("note${n.all[i].id}")
+    u.open(.Col, kit.Box { w: kit.FILL, h: kit.FILL, pad: kit.Pad { l: 27.0, t: 6.0 } })
+    u.row(kit.Box { w: kit.FILL, h: 44.0, gap: 15.0, cross: .Center, pad: kit.Pad { r: 20.0 } }, { mut u =>
+        u.keyed("face")
+        u.open(.Stack, kit.Box { w: 40.0, h: 40.0, r: 20.0, main: .Center, cross: .Center })
+        let t = u.touch_as(true, false)
+        if t.clicked { n.icons = true }
+        if !n.all[i].icon.is_empty() { u.text(n.all[i].icon, kit.Font { size: 32.0 }) } else {
+            let ink = if t.hover { kit.shade(INK, 0.8) } else { INK }
+            u.outline(ink, 3.4)
+            u.draw_rect(kit.Area { x: 10.0, y: 14.0, w: 6.0, h: 11.0 }, 3.0, ink, ink)
+            u.draw_rect(kit.Area { x: 24.0, y: 14.0, w: 6.0, h: 11.0 }, 3.0, ink, ink)
+        }
+        u.shut()
+        let blank = n.all[i].title.is_empty() && n.all[i].body.is_empty()
+        let e = u.field("title", mut n.all[i].title, kit.Field { hint: "Enter a Title", bare: true, size: 31.0, weight: kit.BOLD, focus: blank })
+        if e.changed { n.touched(mut u) }
+        if e.entered { n.enter_body = true }
+    })
+    u.space(kit.Box { h: 14.0 })
+    if n.enter_body {
+        n.enter_body = false
+        u.focus_editor("body")
+    }
+    let e = u.editor("body", mut n.all[i].body, "Start writing", kit.Font { size: 17.0 }, kit.Box { w: kit.FILL, h: kit.FILL, pad: kit.Pad { r: 17.0, b: 17.0 } })
+    if e.changed { n.touched(mut u) }
+    u.shut()
+}

@@ -67,6 +67,7 @@ pub fn Ui.window(mut u: Ui, w: Window) -> u32 {
     u.send(u.surfs[i].top, XDG_TOPLEVEL_SET_APP_ID, a)
     u.title(id, w.title)
     if w.min_w > 0 { u.q(u.surfs[i].top, XDG_TOPLEVEL_SET_MIN_SIZE, [w.min_w.to_u32(), w.min_h.to_u32()]) }
+    u.surfs[i].fixed = w.max_w > 0 && w.max_w == w.min_w && w.max_h == w.min_h
     if w.max_w > 0 { u.q(u.surfs[i].top, XDG_TOPLEVEL_SET_MAX_SIZE, [w.max_w.to_u32(), w.max_h.to_u32()]) }
     u.q(u.surfs[i].wl, WL_SURFACE_COMMIT, [])
     id

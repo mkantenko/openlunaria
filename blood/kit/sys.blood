@@ -28,6 +28,18 @@ pub extern service C {
     fn recvmsg(fd: i32, msg: u64, flags: i32) -> i64 = "recvmsg";
     fn poll(fds: u64, n: u64, timeout: i32) -> i32 = "poll";
     fn clock_gettime(clock: i32, @ptr mut ts: [i64]) -> i32 = "clock_gettime";
+    fn waitpid(pid: i32, status: u64, flags: i32) -> i32 = "waitpid";
+    fn kill(pid: i32, sig: i32) -> i32 = "kill";
+    fn dlsym(handle: u64, name: std.ffi.CStr) -> u64 = "dlsym";
+    fn spawnp(pid: u64, file: u64, actions: u64, attr: u64, argv: u64, envp: u64) -> i32 = "posix_spawnp";
+    fn spawn_actions_init(p: u64) -> i32 = "posix_spawn_file_actions_init";
+    fn spawn_actions_destroy(p: u64) -> i32 = "posix_spawn_file_actions_destroy";
+    fn spawn_actions_dup(p: u64, from: i32, to: i32) -> i32 = "posix_spawn_file_actions_adddup2";
+    fn spawn_attr_init(p: u64) -> i32 = "posix_spawnattr_init";
+    fn spawn_attr_destroy(p: u64) -> i32 = "posix_spawnattr_destroy";
+    fn spawn_attr_flags(p: u64, flags: i16) -> i32 = "posix_spawnattr_setflags";
+    fn spawn_attr_pgroup(p: u64, group: i32) -> i32 = "posix_spawnattr_setpgroup";
+    fn spawn_attr_sigmask(p: u64, mask: u64) -> i32 = "posix_spawnattr_setsigmask";
 }
 
 pub extern service Xkb {
@@ -128,6 +140,13 @@ pub fn bytes_at(p: u64, n: u64) -> Vec<u8> needs { Sys } {
     let out: Vec<u8> = Vec.filled(n, 0)
     if n > 0 { let _ = C.memcpy_out(mut out.items.slice_mut(0, n), p, n) }
     out
+}
+/// A NUL-terminated copy in C memory; release it with `C.free`.
+pub fn c_dup(b: [u8]) -> u64 needs { Sys, std.Unsafe } {
+    let p = C.malloc(b.len() + 1)
+    if b.len() > 0 { let _ = C.memcpy_in(p, b, b.len()) }
+    wr8(p + b.len(), 0)
+    p
 }
 /// Text of the C string at `p`; empty for null.
 pub fn str_at(p: u64) -> str needs { Sys } {

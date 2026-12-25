@@ -5,7 +5,14 @@ namespace kit
 pub enum FieldKind { Text, Search, Password }
 
 /// Settings of a text field.
-pub struct Field { hint: str = "", kind: FieldKind = .Text, w: f64 = -1.0, h: f64 = 0.0, size: f64 = 18.0, focus: bool = false }
+pub struct Field {
+    hint: str = "", kind: FieldKind = .Text, w: f64 = -1.0, h: f64 = 0.0, size: f64 = 18.0
+    /// Starts with the keyboard.
+    focus: bool = false
+    /// Just the text, without a box around it. `weight` 0 is the usual one.
+    bare: bool = false
+    weight: i32 = 0
+}
 
 @derive(Copy)
 pub struct Edited {
@@ -104,14 +111,14 @@ pub fn Ui.field(mut u: Ui, key: str, mut text: str, f: Field) -> Edited needs { 
     let secret = f.kind is .Password
     let tall = if f.h > 0.0 { f.h } else if u.dark { 41.0 } else { 44.0 }
     u.keyed(key)
-    u.open(.Row, Box { w: f.w, h: tall, r: if u.dark { R_CONTROL } else { R_BUTTON }, bg: if u.dark { 0x26ffffff } else { SOFT }, line: if u.dark { 0x5cffffff } else { 0 }, pad: pad2(12.0, 0.0), gap: 8.0, cross: .Center })
+    u.open(.Row, if f.bare { Box { w: f.w, h: tall, cross: .Center } } else { Box { w: f.w, h: tall, r: if u.dark { R_CONTROL } else { R_BUTTON }, bg: if u.dark { 0x26ffffff } else { SOFT }, line: if u.dark { 0x5cffffff } else { 0 }, pad: pad2(12.0, 0.0), gap: 8.0, cross: .Center } })
     let t = u.touch_as(true, true)
     u.point(BEAM)
     let id = u.nodes[u.top().to_u64()].id
     let fresh = u.mem_of(id).seen == 0
     if f.focus && fresh { u.take_focus() }
     let on = t.focus || f.focus && fresh
-    if on && !u.dark { u.outline(FOCUS, 2.0) }
+    if on && !u.dark && !f.bare { u.outline(FOCUS, 2.0) }
     let ink = u.ink
     let soft = fade(ink, 0.7)
     if f.kind is .Search { u.icon("lucide-search", ICON_S, soft) }
@@ -123,7 +130,7 @@ pub fn Ui.field(mut u: Ui, key: str, mut text: str, f: Field) -> Edited needs { 
     let changed = on && u.edit(mut text, mut m, false, secret)
     let show = m.open
     let shown = if secret && !show { bullets(text) } else { text.clone() }
-    let font = Font { size: f.size, weight: if u.dark { REGULAR } else { MEDIUM }, color: ink }
+    let font = Font { size: f.size, weight: if f.weight > 0 { f.weight } else if u.dark { REGULAR } else { MEDIUM }, color: ink }
     let k = u.surfs[u.si].scale
     let kind = type_of(font, k)
     let run = u.fonts.shape(shown, kind)
@@ -203,6 +210,11 @@ pub fn Ui.wipe(mut u: Ui, mut text: str) {
 @derive(Copy)
 struct Line { from: u64, to: u64 }
 
+/// Gives the keyboard to the editor `key` inside the box being built.
+pub fn Ui.focus_editor(mut u: Ui, key: str) {
+    u.surfs[u.si].focus = std.hash.xxh64("page", u.id(key))
+    u.again = true
+}
 /// A page of text to write in, scrolling inside `b`.
 pub fn Ui.editor(mut u: Ui, key: str, mut text: str, hint: str, font: Font, b: Box) -> Edited needs { Sys, std.Unsafe } {
     let k = u.surfs[u.si].scale
@@ -278,7 +290,7 @@ pub fn Ui.editor(mut u: Ui, key: str, mut text: str, hint: str, font: Font, b: B
             u.draw_rect(Area { x: x0, w: x1 - x0, h: tall }, 0.0, fade(ACCENT, 0.3), fade(ACCENT, 0.3))
         }
         if t.focus && i == row && u.seat.keys == u.cur { u.draw_rect(Area { x: u.fonts.x_of(run, m.cur - l.from) / k, y: 1.0, w: 1.6, h: tall - 2.0 }, 0.0, ACCENT, ACCENT) }
-        if !line.is_empty() { u.text(line, Font { size: f.size, weight: f.weight, color: f.color, mono: f.mono, line: tall }) }
+        if !line.is_empty() { u.text(line, Font { size: f.size, weight: f.weight, color: f.color, family: f.family, line: tall }) }
         u.shut()
     }
     if end < lines.len() { u.space(Box { h: (lines.len() - end).to_f64() * tall }) }

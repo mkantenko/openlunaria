@@ -1,0 +1,86 @@
+/// Running other programs, with their output on a descriptor for `Ui.watch`.
+namespace kit
+
+/// A running program. `out` reads what it prints and never blocks; `pid` is 0 when it couldn't start.
+@derive(Copy)
+pub struct Child { pid: i32 = 0, out: i32 = -1 }
+
+/// Starts a program with `input` on its standard input (at most 64 KB). Its errors go where ours go.
+pub fn start(argv: Vec<str>, input: [u8]) -> Child needs { Sys, std.Unsafe } {
+    if argv.is_empty() { return Child {} }
+    let ends = zalloc(16)
+    // O_CLOEXEC
+    if C.pipe2(ends, 0x80000) < 0 || C.pipe2(ends + 8, 0x80000) < 0 {
+        C.free(ends)
+        return Child {}
+    }
+    let (give, theirs) = (rd32(ends + 4).to_i32(), rd32(ends).to_i32())
+    let (out, back) = (rd32(ends + 8).to_i32(), rd32(ends + 12).to_i32())
+    let acts = zalloc(256)
+    let _ = C.spawn_actions_init(acts)
+    let _ = C.spawn_actions_dup(acts, theirs, 0)
+    let _ = C.spawn_actions_dup(acts, back, 1)
+    // POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGMASK
+    let pid = spawn(argv, acts, 10)
+    let _ = C.spawn_actions_destroy(acts)
+    C.free(acts)
+    C.free(ends)
+    let _ = C.close(theirs)
+    let _ = C.close(back)
+    if pid > 0 && input.len() > 0 { let _ = C.write(give, input) }
+    let _ = C.close(give)
+    if pid <= 0 {
+        let _ = C.close(out)
+        log("could not start ${argv[0]}")
+        return Child {}
+    }
+    // F_SETFL, O_NONBLOCK
+    let _ = C.fcntl(out, 4, 0x800)
+    Child { pid, out }
+}
+/// `posix_spawnp` with prepared file actions; answers the process id, 0 when it fails.
+pub fn spawn(argv: Vec<str>, actions: u64, flags: i16) -> i32 needs { Sys, std.Unsafe } {
+    let attr = zalloc(512)
+    let mask = zalloc(128)
+    let pid = zalloc(8)
+    let list = zalloc((argv.len() + 1) * 8)
+    let _ = C.spawn_attr_init(attr)
+    let _ = C.spawn_attr_flags(attr, flags)
+    let _ = C.spawn_attr_pgroup(attr, 0)
+    let _ = C.spawn_attr_sigmask(attr, mask)
+    for i in 0..argv.len() { wr64(list + i * 8, c_dup(argv[i])) }
+    let ok = C.spawnp(pid, rd64(list), actions, attr, list, rd64(C.dlsym(0, c"environ"))) == 0
+    let got = if ok { rd32(pid).to_i32() } else { 0 }
+    for i in 0..argv.len() { C.free(rd64(list + i * 8)) }
+    let _ = C.spawn_attr_destroy(attr)
+    for p in [attr, mask, pid, list] { C.free(p) }
+    got
+}
+/// Appends what a non-blocking descriptor has to `into`; false at its end.
+pub fn drain(fd: i32, mut into: Vec<u8>) -> bool needs { Sys } {
+    let chunk: Vec<u8> = Vec.filled(65536, 0)
+    while true {
+        let n = C.read(fd, mut chunk.items.slice_mut(0, 65536))
+        if n == 0 { return false }
+        if n < 0 { return true }
+        into.push_bytes(chunk.view_of()[0..n.to_u64()])
+    }
+    true
+}
+/// Waits for a program that has closed its output and answers its exit code; 255 when it was killed.
+pub fn finish(c: Child) -> i32 needs { Sys, std.Unsafe } {
+    if c.out >= 0 { let _ = C.close(c.out) }
+    if c.pid <= 0 { return 255 }
+    let st = zalloc(8)
+    let got = C.waitpid(c.pid, st, 0)
+    let status = rd32(st)
+    C.free(st)
+    if got != c.pid || status & 127 != 0 { 255 } else { (status >> 8 & 255).to_i32() }
+}
+/// Starts a program that lives on by itself, in the folder `dir` (home when empty).
+pub fn launch(argv: Vec<str>, dir: str) needs { Sys, std.Unsafe } {
+    if argv.is_empty() { return }
+    let full: Vec<str> = ["sh", "-c", "cd \"$$1\" 2>/dev/null || cd; shift; setsid \"$$@\" </dev/null >/dev/null 2>&1 &", "sh", dir.clone()]
+    for a in argv { full.push(a.clone()) }
+    let _ = finish(start(full, []))
+}

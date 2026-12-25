@@ -409,11 +409,12 @@ pub fn Ui.window_frame(mut u: Ui, body: (mut Ui) -> ()) {
     u.drag_area(win)
     body(mut u)
     u.shut()
-    if !big { u.resize_edges(win) }
+    if !big && !u.surfs[u.si].fixed { u.resize_edges(win) }
 }
-pub fn Ui.sidebar(mut u: Ui, body: (mut Ui) -> ()) {
+pub fn Ui.sidebar(mut u: Ui, body: (mut Ui) -> ()) { u.sidebar_of(SIDEBAR, body) }
+pub fn Ui.sidebar_of(mut u: Ui, w: f64, body: (mut Ui) -> ()) {
     u.keyed("side")
-    u.open(.Col, Box { w: SIDEBAR, h: FILL, r: R_PANEL, bg: PANEL, pad: pad(SIDEBAR_PAD - 9.0) })
+    u.open(.Col, Box { w, h: FILL, r: R_PANEL, bg: PANEL, pad: pad(SIDEBAR_PAD - 9.0) })
     u.drag_area(u.cur)
     body(mut u)
     u.shut()
@@ -444,15 +445,15 @@ pub fn Ui.pill(mut u: Ui, body: (mut Ui) -> ()) {
 /// Moves the window when the box being built is dragged; a double click maximizes.
 pub fn Ui.drag_area(mut u: Ui, win: u32) {
     let t = u.touch()
-    if t.pressed == 2 {
+    if t.pressed == 2 && !u.surfs[u.si].fixed {
         u.toggle_maximized(win)
         u.active = 0
-    } else if t.pressed == 1 { u.drag_window(win) }
+    } else if t.pressed > 0 { u.drag_window(win) }
 }
 pub fn Ui.window_buttons(mut u: Ui, win: u32) {
     u.open(.Row, Box { h: TITLE_BAR, r: R_PILL, bg: SURFACE, pad: pad2(4.0, 0.0), gap: 15.0, cross: .Center })
     if u.window_button("window-minimize", false) { u.minimize(win) }
-    if u.window_button("window-maximize", false) { u.toggle_maximized(win) }
+    if !u.surfs[u.si].fixed && u.window_button("window-maximize", false) { u.toggle_maximized(win) }
     if u.window_button("window-close", true) { u.events.push(Event.Close { win }) }
     u.shut()
 }

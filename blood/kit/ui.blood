@@ -109,6 +109,8 @@ pub struct Surf {
     next: (i32, i32)
     ready: bool = false
     maximized: bool = false
+    /// The user can't resize it.
+    fixed: bool = false
     active: bool = false
     dirty: bool = true
     commit: bool = false
