@@ -1,64 +1,11 @@
-/// `bloodshell`: the Lunaria desktop shell.
+/// `bloodshell`: the Lunaria desktop shell. One thread and one connection to the desktop; it sleeps
+/// until something it shows has changed.
 namespace bloodshell
 
 pub fn main() needs { std.sys.Env, std.os.Libc } {
     let args = std.os.args()
     let code: u8 = 0
-    provide { std.Unsafe, std.sys.SystemFs, C, Pam } { provide { dbus.C } { code = if args.len() == 1 && args[0] == "--pam" { pam_main() } else { probe(args) } } }
+    // `--pam` is the password check, a process of its own so a module that hangs or crashes can't take the lock with it.
+    provide { std.Unsafe, std.sys.SystemFs, C, Pam } { provide { dbus.C, kit.Sys } { code = if args.len() == 1 && args[0] == "--pam" { pam_main() } else { run() } } }
     std.os.exit(code)
-}
-priv fn show(m: Machine, s: Session, a: Sound, c: Clock, k: Compositor, l: Light) needs { C } {
-    let ps = std.text.join(["${p.name}|${p.title}|${p.artist}|${p.playing}|${p.position / 1000000}/${p.length / 1000000}|${p.art}" for p in s.players], " ; ")
-    let ns = std.text.join(["#${n.id} ${n.title}/${n.body}/${n.icon}/${n.actions.len()}/${n.urgent}/${n.until != 0}/${n.picture.is_some()}" for n in s.notices], " ; ")
-    log("${c.time} ${c.day} ${c.date} | ${m.shown()} | ${m.wifi_label()} / ${m.bluetooth_label()} | vol ${a.ready} ${a.volume} ${a.muted} | light ${l.fraction()} | layout ${k.short_layout()} | $ps | $ns")
-}
-priv fn probe(args: Vec<str>) -> u8 needs { Sys, std.Unsafe } {
-    let m = Machine.open()
-    let s = Session.open()
-    let a = Sound.none()
-    a.connect()
-    let c = Clock.open()
-    let k = Compositor.open()
-    let l = Light.open()
-    let p = Pins.open()
-    let mem = zalloc(128)
-    while true {
-        let fds = [m.bus.fd, s.bus.fd, a.fd, c.fd, k.fd, l.fd, p.fd]
-        for i in 0..fds.len() {
-            wr32(mem + i * 8, fds[i].to_u32())
-            wr32(mem + i * 8 + 4, 1)
-        }
-        wr32(mem + 56, 0)
-        wr32(mem + 60, 1)
-        let next = s.expire(now_ns())
-        let _ = C.poll(mem, 8, if next == 0 { -1 } else { ((next - now_ns()) / 1000000 + 1).to_i32() })
-        if rd32(mem + 60) >> 16 != 0 {
-            let buf: Vec<u8> = Vec.filled(256, 0)
-            let n = C.read(0, mut buf.items.slice_mut(0, 256))
-            if n <= 0 { return 0 }
-            for w in std.text.from_utf8_lossy(buf.view_of()[0..n.to_u64()]).lines() { match w {
-                "wifi off" => m.set_wifi(false)
-                "air on" => m.set_airplane(true)
-                "air off" => m.set_airplane(false)
-                "saver" => m.set_saver(true)
-                "light" => l.set(mut m.bus, 0.0)
-                "play" => s.media_do(0, "PlayPause")
-                "seek" => s.seek(0, 0.5)
-                "vol" => a.set(0.25)
-                "mute" => a.toggle_mute()
-                _ => { let v = verdict(check_password(w)); log("password $w: ${v == .Right} ${v == .Wrong} ${v == .Broken}") }
-            } }
-        }
-        let hit = [rd32(mem + i * 8 + 4) >> 16 != 0 for i in 0..fds.len()]
-        let changed = false
-        if hit[0] && m.read() { changed = true }
-        if hit[1] && s.read() { changed = true }
-        if hit[2] && a.read() { changed = true }
-        if hit[3] && c.tick() { changed = true }
-        if hit[4] { for w in k.read() { log("wish ${w == .Launcher}") } }
-        if hit[5] && l.read() { changed = true }
-        if hit[6] && p.read() { log("pins ${p.ids.len()}") }
-        if changed { show(m, s, a, c, k, l) }
-    }
-    0
 }

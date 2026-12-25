@@ -40,11 +40,10 @@ pub extern service C {
     fn time(out: u64) -> i64 = "time";
     fn localtime_r(@ptr t: [i64], tm: u64) -> u64 = "localtime_r";
     fn strftime(@ptr mut out: [u8], max: u64, form: u64, tm: u64) -> u64 = "strftime";
-    fn poll(fds: u64, n: u64, timeout: i32) -> i32 = "poll";
     fn setlocale(what: i32, name: std.ffi.CStr) -> u64 = "setlocale";
 }
 /// Everything a service may use.
-pub bundle Sys = { C, dbus.C, std.sys.Fs, std.sys.Env }
+pub bundle Sys = { C, dbus.C, kit.Sys, std.sys.Fs, std.sys.Env }
 
 pub fn rd8(p: u64) -> u8 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u8>(p).read() }
 pub fn rd32(p: u64) -> u32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u32>(p).read() }
@@ -197,6 +196,9 @@ pub fn launch(argv: Vec<str>, dir: str) needs { C, std.Unsafe } {
     for a in argv { full.push(a.clone()) }
     let _ = finish(start(full, []))
 }
+
+/// What follows `prefix` in `s`, if it starts with it.
+pub fn after(s: str, prefix: str) -> Option<str> { if s.starts_with(prefix) { .Some(s[prefix.len()..s.len()].clone()) } else { .None } }
 
 /// Local time written with a strftime(3) pattern.
 pub fn local_time(at: i64, form: str) -> str needs { C, std.Unsafe } {

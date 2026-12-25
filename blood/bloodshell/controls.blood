@@ -1,0 +1,124 @@
+/// The control centre, and the small level display that follows the volume and brightness keys.
+namespace bloodshell
+
+fn Shell.draw_controls(mut s: Shell, mut u: kit.Ui) needs { Sys, std.Unsafe } {
+    if u.pressed(kit.KEY_ESCAPE, false) { s.goal = .None }
+    u.open(.Col, kit.Box { w: kit.FILL, h: kit.FILL, r: kit.R_PANEL, bg: kit.GLASS, line: kit.GLASS_LINE, pad: kit.Pad { l: 16.0, t: 17.0, r: 16.0 } })
+    u.open(.Row, kit.Box { gap: 16.0 })
+    let wifi = s.machine.network.wifi
+    if tile(mut u, "Wi-Fi", s.machine.wifi_label(), "material-symbols-wifi-rounded", wifi, !s.machine.network.card.is_empty()) { s.machine.set_wifi(!wifi) }
+    let blue = s.machine.bluetooth.on
+    if tile(mut u, "Bluetooth", s.machine.bluetooth_label(), "bluetooth", blue, !s.machine.bluetooth.adapter.is_empty()) { s.machine.set_bluetooth(!blue) }
+    u.shut()
+    u.space(kit.Box { h: 15.0 })
+    u.open(.Row, kit.Box { gap: 16.0 })
+    let flying = s.machine.airplane.on
+    if tile(mut u, "Airplane Mode", "", "plane", flying, !s.machine.network.card.is_empty() || !s.machine.bluetooth.adapter.is_empty()) { s.machine.set_airplane(!flying) }
+    let saving = s.machine.profile == "power-saver"
+    if tile(mut u, "Battery Saver", "", "leaf", saving, !s.machine.profile.is_empty()) { s.machine.set_saver(!saving) }
+    u.shut()
+    u.space(kit.Box { h: 18.0 })
+    let light = s.light.fraction()
+    if level(mut u, "lucide-sun-medium", mut light, s.light.present()) == .Moved { s.light.set(mut s.machine.bus, light) }
+    u.space(kit.Box { h: 18.0 })
+    let volume = s.sound.volume.min(1.0)
+    match level(mut u, if s.sound.muted { "volume-mute" } else { "lucide-volume-2" }, mut volume, s.sound.ready) {
+        .Moved => {
+            if s.sound.muted { s.sound.toggle_mute() }
+            s.sound.set(volume)
+        }
+        .Clicked => s.sound.toggle_mute()
+        .Nothing => ()
+    }
+    u.space(kit.Box { h: 18.0 })
+    u.space(kit.Box { w: 416.0, h: 2.0, x: 6.0, bg: kit.GLASS_TILE_LINE })
+    u.open(.Row, kit.Box { w: kit.FILL, h: 40.0, y: 16.0, pad: kit.pad2(4.0, 0.0), gap: 11.0 })
+    if round_button(mut u, "fluent-screenshot-16-filled", 29.0, false) { s.take_screenshot(mut u) }
+    if round_button(mut u, "ic-round-do-disturb-on", 24.0, s.session.quiet) { s.session.quiet = !s.session.quiet }
+    u.spring()
+    u.open(.Row, kit.Box { h: 40.0, r: 20.0, line: kit.GLASS_TILE_LINE, pad: kit.pad2(5.0, 0.0), cross: .Center })
+    if u.icon_button("boxicons-terminal-filled", 24.0) { s.open_app("terminal") }
+    u.space(kit.Box { w: 1.0, h: 19.0, bg: kit.ON_DARK })
+    if u.icon_button("lsicon-setting-filled", 24.0) { s.open_app("settings") }
+    u.shut()
+    u.shut()
+    u.shut()
+}
+fn Shell.open_app(mut s: Shell, name: str) needs { Sys, std.Unsafe } {
+    s.goal = .None
+    launch(["lunaria-app", name.clone()], "")
+}
+/// Saves the screen to the pictures folder once the control centre has gone.
+fn Shell.take_screenshot(mut s: Shell, mut u: kit.Ui) needs { Sys, std.Unsafe } {
+    s.goal = .None
+    u.timer(T_SCREENSHOT, now_ns() + 400 * MS)
+}
+fn Shell.save_screenshot(mut s: Shell) needs { Sys, std.Unsafe } {
+    let dir = "${env("HOME")}/Pictures/Screenshots"
+    try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => log("can't create $dir") }
+    s.comp.screenshot("$dir/Screenshot ${local_time(C.time(0), "%Y-%m-%d %H-%M-%S")}.png")
+}
+
+/// A switch with an icon, a title and what it is about.
+priv fn tile(mut u: kit.Ui, title: str, note: str, icon: str, on: bool, can: bool) -> bool {
+    u.keyed(title)
+    u.open(.Row, kit.Box { w: 206.0, h: 66.0, r: kit.R_BUTTON, line: if on { 0 } else { kit.GLASS_TILE_LINE }, pad: kit.pad2(18.0, 0.0), gap: 16.0, cross: .Center, alpha: if can { 1.0 } else { 0.5 } })
+    let t = u.touch_as(can, false)
+    let k = u.ease("on", if on { 1.0 } else { 0.0 }, kit.FAST)
+    let lit = u.ease("lit", if t.hover && can { 1.0 } else { 0.0 }, kit.FAST)
+    let plain = white(0.30 + 0.05 * lit)
+    u.look(kit.mix(plain, kit.shade(kit.ACCENT_TOP, 1.0 + lit * 0.06), k), kit.mix(plain, kit.shade(kit.ACCENT_BOTTOM, 1.0 + lit * 0.06), k))
+    if t.focus && u.ring { u.outline(kit.WHITE, 2.0) }
+    u.icon(icon, 32.0, 0)
+    u.open(.Col, kit.Box { w: kit.FILL })
+    u.text(title, kit.Font { weight: kit.STRONG, w: kit.FILL, lines: if note.is_empty() { 2 } else { 1 }, line: if note.is_empty() { 23.0 } else { 24.0 } })
+    if !note.is_empty() { u.text(note, kit.Font { size: kit.T_SMALL, color: kit.ON_DARK_MUTED, w: kit.FILL, line: 17.0 }) }
+    u.shut()
+    u.shut()
+    t.clicked && can
+}
+@derive(Copy, Eq)
+priv enum LevelDid { Nothing, Moved, Clicked }
+/// An icon and a slider in a capsule.
+priv fn level(mut u: kit.Ui, icon: str, mut value: f64, can: bool) -> LevelDid {
+    let did: LevelDid = .Nothing
+    u.open(.Row, kit.Box { w: 421.0, h: 53.0, x: 4.0, r: 26.5, bg: kit.GLASS_TILE, line: kit.GLASS_TILE_LINE, pad: kit.Pad { l: 8.0, r: 22.0 }, gap: 6.0, cross: .Center, alpha: if can { 1.0 } else { 0.5 } })
+    u.keyed("icon")
+    u.open(.Row, kit.Box { w: 46.0, h: 46.0, r: 23.0, main: .Center, cross: .Center })
+    if u.touch().clicked && can { did = .Clicked }
+    u.icon(icon, 32.0, 0)
+    u.shut()
+    let to = value
+    if u.slider("level", mut to, kit.FILL) && can {
+        value = to
+        did = .Moved
+    }
+    u.shut()
+    did
+}
+priv fn round_button(mut u: kit.Ui, icon: str, size: f64, on: bool) -> bool {
+    u.keyed(icon)
+    u.open(.Row, kit.Box { w: 40.0, h: 40.0, r: 20.0, line: kit.GLASS_TILE_LINE, main: .Center, cross: .Center })
+    let t = u.touch_as(true, false)
+    let k = u.ease("on", if on { 1.0 } else { 0.0 }, kit.FAST)
+    let plain = white(u.ease("lit", if t.down { 0.2 } else if t.hover { 0.12 } else { 0.0 }, kit.FAST))
+    u.look(kit.mix(plain, kit.ACCENT_TOP, k), kit.mix(plain, kit.ACCENT_BOTTOM, k))
+    if t.focus && u.ring { u.outline(kit.WHITE, 2.0) }
+    u.icon(icon, size, 0)
+    u.shut()
+    t.clicked
+}
+
+/// The capsule shown for a moment when the volume or the brightness changes.
+fn Shell.draw_level(mut s: Shell, mut u: kit.Ui) {
+    let loud = s.osd == .Volume
+    let v = if !loud { s.light.fraction() } else if s.sound.muted { 0.0 } else { s.sound.volume }
+    u.open(.Row, kit.Box { w: kit.FILL, h: kit.FILL, r: 26.0, bg: kit.GLASS, line: kit.GLASS_LINE, pad: kit.Pad { l: 24.0 }, gap: 15.0, cross: .Center })
+    u.icon(if !loud { "lucide-sun-medium" } else if v <= 0.0 { "volume-mute" } else if v < 0.34 { "gravity-ui-volume-low-fill" } else { "gravity-ui-volume-fill" }, 32.0, 0)
+    u.open(.Stack, kit.Box { w: 214.0, h: 12.0, r: 6.0, bg: kit.GLASS_TRACK, clip: true })
+    let wide = u.ease("wide", v.min(1.0) * 214.0, kit.FAST)
+    if wide > 0.5 { u.draw_rect(kit.Area { w: wide, h: 12.0 }, 6.0, kit.ACCENT_TOP, kit.ACCENT_BOTTOM) }
+    u.shut()
+    u.text("${(v * 100.0).round().to_i64()}", kit.Font { size: kit.T_BODY, weight: kit.STRONG })
+    u.shut()
+}

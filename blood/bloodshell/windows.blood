@@ -1,0 +1,274 @@
+/// Open windows (wlr-foreign-toplevel), pictures of them (hyprland-toplevel-export) and the
+/// idle timer (ext-idle-notify), spoken directly over the toolkit's connection.
+namespace bloodshell
+
+pub struct Win {
+    /// The handle; it names the window everywhere in the shell.
+    id: u32
+    app: str = "", title: str = ""
+    active: bool = false
+    minimized: bool = false
+    /// Its first description is complete.
+    told: bool = false
+}
+
+/// A picture of a window on its way: the frame object, the buffer it is copied into and the size to shrink it to.
+pub struct Shot {
+    win: u32
+    tw: i32, th: i32
+    /// Taken again whenever the window changes, instead of once.
+    live: bool = false
+    frame: u32 = 0
+    buf: kit.Shm
+    w: i32 = 0, h: i32 = 0, stride: i32 = 0
+    /// When to take the next one, for live pictures.
+    again: u64 = 0
+}
+pub struct Windows {
+    manager: u32 = 0
+    exporter: u32 = 0
+    idle: u32 = 0
+    list: Vec<Win>
+    /// Most recently used first.
+    recent: Vec<u32>
+    shots: Vec<Shot>
+    /// Windows a picture was asked for and not forgotten.
+    pictured: Vec<u32>
+}
+/// What a message changed.
+@derive(Copy, Eq)
+pub enum Heard { Nothing, List, Flags, Picture, Idle }
+
+/// Live previews follow their windows at most this often.
+const SHOT_GAP: u64 = 100000000
+
+pub fn Windows.open(mut u: kit.Ui) -> Windows {
+    Windows { manager: u.bind("zwlr_foreign_toplevel_manager_v1", 3), exporter: u.bind("hyprland_toplevel_export_manager_v1", 2), list: [], recent: [], shots: [], pictured: [] }
+}
+/// Reports `Idle` after `seconds` without input, unless a program prevents it.
+pub fn Windows.watch_idle(mut w: Windows, mut u: kit.Ui, seconds: u64) {
+    let notifier = u.bind("ext_idle_notifier_v1", 1)
+    if notifier == 0 || seconds == 0 { return }
+    w.idle = u.new_id()
+    let a = kit.Args.new()
+    a.u(w.idle)
+    a.u((seconds * 1000).to_u32())
+    a.u(u.seat_id())
+    u.send(notifier, kit.EXT_IDLE_NOTIFIER_V1_GET_IDLE_NOTIFICATION, a)
+}
+pub fn Windows.find(w: Windows, id: u32) -> Option<u64> { w.list.find_index({ x => x.id == id }) }
+
+/// Handles a message from the desktop.
+pub fn Windows.heard(mut w: Windows, mut u: kit.Ui, obj: u32, op: u32, args: Vec<u8>) -> Heard needs { Sys, std.Unsafe } {
+    let r = kit.Reader.new(args.clone())
+    if obj == w.manager {
+        if op == kit.ZWLR_FOREIGN_TOPLEVEL_MANAGER_V1_E_TOPLEVEL {
+            let id = r.u()
+            u.adopt(id)
+            w.list.push(Win { id })
+        }
+        return .Nothing
+    }
+    if obj == w.idle && w.idle != 0 { return if op == kit.EXT_IDLE_NOTIFICATION_V1_E_IDLED { .Idle } else { .Nothing } }
+    if w.shots.find_index({ s => s.frame == obj }) is .Some(i) { return w.frame_event(mut u, i, op, mut r) }
+    let .Some(i) = w.find(obj) else { return .Nothing }
+    if op == kit.ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_E_TITLE {
+        w.list[i].title = r.s()
+        return .Flags
+    }
+    if op == kit.ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_E_APP_ID {
+        let app = r.s()
+        if app == w.list[i].app { return .Nothing }
+        w.list[i].app = app
+        return if w.list[i].told { .List } else { .Nothing }
+    }
+    if op == kit.ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_E_STATE {
+        let states = kit.Reader.new(r.a())
+        let was = w.list[i].active
+        w.list[i].active = false
+        w.list[i].minimized = false
+        for _ in 0..states.b.len() / 4 {
+            let s = states.u()
+            if s == kit.ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_STATE_ACTIVATED { w.list[i].active = true }
+            if s == kit.ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_STATE_MINIMIZED { w.list[i].minimized = true }
+        }
+        if w.list[i].active && !was {
+            w.recent.retain({ x => x != obj })
+            let _ = try w.recent.insert(0, obj)
+        }
+        return .Flags
+    }
+    if op == kit.ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_E_DONE && !w.list[i].told {
+        w.list[i].told = true
+        return .List
+    }
+    if op == kit.ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_E_CLOSED {
+        u.send(obj, kit.ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_DESTROY, kit.Args.new())
+        u.drop_id(obj)
+        w.list.retain({ x => x.id != obj })
+        w.recent.retain({ x => x != obj })
+        w.forget_shots(mut u, obj)
+        return .List
+    }
+    .Nothing
+}
+/// Windows that are described, most recently used first.
+pub fn Windows.by_use(w: Windows) -> Vec<u32> {
+    let out = [x for x in w.recent if w.find(x) is .Some(i) && w.list[i].told]
+    for x in w.list { if x.told && !out.contains(x.id) { out.push(x.id) } }
+    out
+}
+pub fn Windows.activate(w: Windows, mut u: kit.Ui, id: u32) {
+    if w.find(id).is_none() { return }
+    let a = kit.Args.new()
+    a.u(u.seat_id())
+    u.send(id, kit.ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_ACTIVATE, a)
+}
+pub fn Windows.minimize(w: Windows, mut u: kit.Ui, id: u32) { if w.find(id).is_some() { u.send(id, kit.ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_SET_MINIMIZED, kit.Args.new()) } }
+pub fn Windows.close(w: Windows, mut u: kit.Ui, id: u32) { if w.find(id).is_some() { u.send(id, kit.ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_CLOSE, kit.Args.new()) } }
+/// Tells the desktop where a window goes when it is minimized.
+pub fn Windows.set_place(w: Windows, mut u: kit.Ui, id: u32, surface: u32, at: kit.Area) {
+    if w.find(id).is_none() || surface == 0 { return }
+    let a = kit.Args.new()
+    a.u(surface)
+    a.i(at.x.round().to_i32())
+    a.i(at.y.round().to_i32())
+    a.i(at.w.round().to_i32())
+    a.i(at.h.round().to_i32())
+    u.send(id, kit.ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_SET_RECTANGLE, a)
+}
+
+// ---- pictures ----
+
+/// Asks for a picture of a window, at most `tw` x `th` pixels. It is kept as the image `shot_name(win)`.
+pub fn Windows.shoot(mut w: Windows, mut u: kit.Ui, win: u32, tw: i32, th: i32, live: bool) {
+    if w.exporter == 0 || w.pictured.contains(win) { return }
+    w.pictured.push(win)
+    w.shots.push(Shot { win, tw, th, live, buf: kit.Shm { id: 0, p: 0, n: 0 } })
+    w.start_shots(mut u)
+}
+/// Windows a picture is kept of.
+pub fn Windows.shots_taken(w: Windows) -> Vec<u32> { w.pictured.clone() }
+pub fn shot_name(win: u32) -> str { "window$win" }
+
+/// Starts every live picture, and the others one after another: each needs a buffer as large as its window.
+priv fn Windows.start_shots(mut w: Windows, mut u: kit.Ui) {
+    let busy = w.shots.any({ s => s.frame != 0 && !s.live })
+    for i in 0..w.shots.len() {
+        if w.shots[i].frame != 0 || w.shots[i].again != 0 || busy && !w.shots[i].live { continue }
+        if !w.shots[i].live { busy = true }
+        w.shots[i].frame = u.new_id()
+        let a = kit.Args.new()
+        a.u(w.shots[i].frame)
+        a.i(0)
+        a.u(w.shots[i].win)
+        u.send(w.exporter, kit.HYPRLAND_TOPLEVEL_EXPORT_MANAGER_V1_CAPTURE_TOPLEVEL_WITH_WLR_TOPLEVEL_HANDLE, a)
+    }
+}
+priv fn Windows.frame_event(mut w: Windows, mut u: kit.Ui, i: u64, op: u32, mut r: kit.Reader) -> Heard needs { Sys, std.Unsafe } {
+    if op == kit.HYPRLAND_TOPLEVEL_EXPORT_FRAME_V1_E_BUFFER {
+        let format = r.u()
+        let wide = r.i()
+        let tall = r.i()
+        let stride = r.i()
+        if format > 1 { return .Nothing }
+        if w.shots[i].buf.id != 0 && (w.shots[i].w != wide || w.shots[i].h != tall) { w.drop_buffer(mut u, i) }
+        if w.shots[i].buf.id == 0 { w.shots[i].buf = u.shm_buffer(wide, tall, stride, format) }
+        w.shots[i].w = wide
+        w.shots[i].h = tall
+        w.shots[i].stride = stride
+        return .Nothing
+    }
+    if op == kit.HYPRLAND_TOPLEVEL_EXPORT_FRAME_V1_E_BUFFER_DONE && w.shots[i].buf.id != 0 {
+        let a = kit.Args.new()
+        a.u(w.shots[i].buf.id)
+        // A live picture waits for the window to change, except the first time.
+        a.i(if w.shots[i].live && w.shots[i].again == 1 { 0 } else { 1 })
+        u.send(w.shots[i].frame, kit.HYPRLAND_TOPLEVEL_EXPORT_FRAME_V1_COPY, a)
+        return .Nothing
+    }
+    let ready = op == kit.HYPRLAND_TOPLEVEL_EXPORT_FRAME_V1_E_READY
+    if !ready && op != kit.HYPRLAND_TOPLEVEL_EXPORT_FRAME_V1_E_FAILED { return .Nothing }
+    if ready {
+        let (x, y) = fit_in(w.shots[i].w, w.shots[i].h, w.shots[i].tw, w.shots[i].th)
+        u.set_pixels(shot_name(w.shots[i].win), x, y, shrink_shot(w.shots[i], x, y))
+    }
+    w.end_frame(mut u, i)
+    if ready && w.shots[i].live { w.shots[i].again = now_ns() + SHOT_GAP } else {
+        w.drop_buffer(mut u, i)
+        let _ = try w.shots.remove(i)
+        w.start_shots(mut u)
+    }
+    if ready { .Picture } else { .Nothing }
+}
+/// Takes live pictures that are due again; answers when the next one is, 0 for none.
+pub fn Windows.next_shots(mut w: Windows, mut u: kit.Ui, now: u64) -> u64 {
+    let next: u64 = 0
+    for i in 0..w.shots.len() {
+        let at = w.shots[i].again
+        if at <= 1 || w.shots[i].frame != 0 { continue }
+        if now >= at {
+            w.shots[i].again = 1
+            w.shots[i].frame = u.new_id()
+            let a = kit.Args.new()
+            a.u(w.shots[i].frame)
+            a.i(0)
+            a.u(w.shots[i].win)
+            u.send(w.exporter, kit.HYPRLAND_TOPLEVEL_EXPORT_MANAGER_V1_CAPTURE_TOPLEVEL_WITH_WLR_TOPLEVEL_HANDLE, a)
+        } else if next == 0 || at < next { next = at }
+    }
+    next
+}
+priv fn Windows.end_frame(mut w: Windows, mut u: kit.Ui, i: u64) {
+    if w.shots[i].frame == 0 { return }
+    u.send(w.shots[i].frame, kit.HYPRLAND_TOPLEVEL_EXPORT_FRAME_V1_DESTROY, kit.Args.new())
+    u.drop_id(w.shots[i].frame)
+    w.shots[i].frame = 0
+}
+priv fn Windows.drop_buffer(mut w: Windows, mut u: kit.Ui, i: u64) needs { Sys } {
+    if w.shots[i].buf.id != 0 { u.free_buffer(w.shots[i].buf) }
+    w.shots[i].buf.id = 0
+}
+/// Stops taking pictures of a window and forgets the one there is.
+pub fn Windows.forget_shots(mut w: Windows, mut u: kit.Ui, win: u32) needs { Sys } {
+    while w.shots.find_index({ s => s.win == win }) is .Some(i) {
+        w.end_frame(mut u, i)
+        w.drop_buffer(mut u, i)
+        let _ = try w.shots.remove(i)
+    }
+    w.pictured.retain({ x => x != win })
+    u.drop_image(shot_name(win))
+    w.start_shots(mut u)
+}
+
+/// The largest size with the shape of `w` x `h` that fits `tw` x `th`; never larger than the picture itself.
+fn fit_in(w: i32, h: i32, tw: i32, th: i32) -> (i32, i32) {
+    let k = (tw.to_f64() / w.to_f64()).min(th.to_f64() / h.to_f64()).min(1.0)
+    (std.num.max((w.to_f64() * k).round().to_i32(), 1), std.num.max((h.to_f64() * k).round().to_i32(), 1))
+}
+/// Averages up to 4 x 4 samples for each pixel, plenty for a preview and quick for large windows.
+priv fn shrink_shot(s: Shot, w: i32, h: i32) -> Vec<u32> needs { std.Unsafe } {
+    let out: Vec<u32> = Vec.with_capacity((w * h).to_u64())
+    let nx = std.num.clamp((s.w + w - 1) / w, 1, 4)
+    let ny = std.num.clamp((s.h + h - 1) / h, 1, 4)
+    let n = (nx * ny).to_u32()
+    for y in 0..h { for x in 0..w {
+        let a: u32 = 0
+        let r: u32 = 0
+        let g: u32 = 0
+        let b: u32 = 0
+        for j in 0..ny {
+            let sy = std.num.min(((y * ny + j) * s.h) / (h * ny), s.h - 1)
+            for i in 0..nx {
+                let sx = std.num.min(((x * nx + i) * s.w) / (w * nx), s.w - 1)
+                let c = rd32(s.buf.p + (sy * s.stride + sx * 4).to_u64())
+                a += c >> 24
+                r += c >> 16 & 255
+                g += c >> 8 & 255
+                b += c & 255
+            }
+        }
+        out.push((a / n << 24) | (r / n << 16) | (g / n << 8) | (b / n))
+    } }
+    out
+}
