@@ -1,0 +1,58 @@
+/// The user's bus: music players and the notification server share one connection.
+namespace bloodshell
+
+enum SessionAsk { Names, Owner(str), Player(str), Position(str), OwnNotices }
+
+pub struct Session {
+    bus: dbus.Conn
+    asks: Map<u32, SessionAsk>
+    players: Vec<Player>
+    /// Newest first.
+    notices: Vec<Notice>
+    next_notice: u32 = 1
+    /// Do not disturb: only urgent notifications pop up.
+    quiet: bool = false
+}
+pub fn Session.open() -> Session needs { Sys, std.Unsafe } {
+    let s = Session { bus: dbus.Conn.session(), asks: Map.new(), players: [], notices: [] }
+    s.start_media()
+    let n = s.bus.own(NOTICES)
+    s.want(n, .OwnNotices)
+    s
+}
+fn Session.want(mut s: Session, serial: u32, move ask: SessionAsk) { if serial != 0 { s.asks.insert(serial, move ask) } }
+
+/// Handles what arrived; true when something on screen may have changed.
+pub fn Session.read(mut s: Session) -> bool needs { Sys, std.Unsafe } {
+    let changed = false
+    for msg in s.bus.read() {
+        if msg.answers != 0 {
+            if s.asks.remove(msg.answers) is .Some(ask) { if msg.kind == .Reply { s.answer(ask, msg.arg(0)) } }
+            changed = true
+        } else if msg.kind == .Call {
+            if s.notices_called(msg) { changed = true }
+        } else if msg.kind == .Signal {
+            if msg.member == "NameOwnerChanged" {
+                let name = msg.arg(0).text()
+                if msg.arg(2).text().is_empty() { s.players.retain({ p => p.name != name }) } else { s.add_player(name, msg.arg(2).text()) }
+            } else if msg.path == MPRIS_PATH { s.media_heard(msg) }
+            changed = true
+        }
+    }
+    changed
+}
+priv fn Session.answer(mut s: Session, ask: SessionAsk, v: dbus.Value) needs { Sys, std.Unsafe } {
+    match ask {
+        .Names => for name in v.texts() { s.add_player(name, "") }
+        .Owner(name) => for p in mut s.players { if p.name == name { p.owner = v.text() } }
+        .Player(name) => for i in 0..s.players.len() { if s.players[i].name == name { s.player_props(i, v) } }
+        .Position(name) => for p in mut s.players {
+            if p.name == name {
+                p.position = v.int()
+                p.seen = kit.now_ns()
+            }
+        }
+        // DBUS_REQUEST_NAME_REPLY_PRIMARY_OWNER
+        .OwnNotices => if v.int() != 1 { log("another program shows notifications; waiting for it to leave") }
+    }
+}

@@ -801,8 +801,9 @@ pub fn refocus(mut c: Comp) needs { Sys, std.Unsafe } {
     }
     if c.windows.ok(c.focused) { s = c.windows.items[ix(c.focused)].surf }
     if c.layers.ok(c.focus_layer) && c.layers.items[ix(c.focus_layer)].mapped && c.layers.items[ix(c.focus_layer)].cur.keyboard != 0 { s = c.layers.items[ix(c.focus_layer)].surf }
+    let layers = layers_by_age(c)
     for level in 2u32..4 {
-        for l in c.layers.all() {
+        for l in layers {
             let i = ix(l)
             if c.layers.items[i].mapped && c.layers.items[i].cur.layer == level && c.layers.items[i].cur.keyboard == 1 { s = c.layers.items[i].surf }
         }
@@ -935,6 +936,11 @@ priv fn virtual_shortcut(mut c: Comp, i: u64, code: u32, down: bool) -> bool nee
         if ours { c.vkeys.items[i].eaten = .None }
         return ours
     }
+    if c.vkeys.items[i].switching && key_means(c.vkeys.items[i].map, code, 0, 0xff1b) {
+        c.vkeys.items[i].eaten = .Some(code)
+        end_switching(mut c, i, "cancel")
+        return true
+    }
     if c.locked || inhibited(c) { return false }
     // Real modifiers have the same bits in every keymap.
     let m = c.vkeys.items[i].mods
@@ -942,10 +948,17 @@ priv fn virtual_shortcut(mut c: Comp, i: u64, code: u32, down: bool) -> bool nee
     for k in 0..c.binds.len() {
         if c.binds[k].sym == 0 || c.binds[k].mods != held || !key_means(c.vkeys.items[i].map, code, 0, c.binds[k].sym) { continue }
         c.vkeys.items[i].eaten = .Some(code)
+        if c.binds[k].action == "shell:switcher.next" || c.binds[k].action == "shell:switcher.prev" { c.vkeys.items[i].switching = true }
         run_action(mut c, c.binds[k].action.clone())
         return true
     }
     false
+}
+/// Closes the window switcher a virtual keyboard has opened.
+pub fn end_switching(mut c: Comp, i: u64, how: str) needs { Sys, std.Unsafe } {
+    if !c.vkeys.items[i].switching { return }
+    c.vkeys.items[i].switching = false
+    run_action(mut c, "shell:switcher.$how")
 }
 /// Runs a held shortcut again when it is time.
 pub fn repeat_shortcut(mut c: Comp, now: u64) needs { Sys, std.Unsafe } {
@@ -1140,7 +1153,10 @@ pub fn on_virtual_keyboard(mut c: Comp, o: Obj, op: u32, a: Args) needs { Sys, s
     }
     if c.vkeys.items[i].map == 0 { return }
     activity(mut c)
-    if op == ZWP_VIRTUAL_KEYBOARD_V1_MODIFIERS { c.vkeys.items[i].mods = a.u[0] | a.u[1] }
+    if op == ZWP_VIRTUAL_KEYBOARD_V1_MODIFIERS {
+        c.vkeys.items[i].mods = a.u[0] | a.u[1]
+        if c.vkeys.items[i].mods & 8 == 0 { end_switching(mut c, i, "commit") }
+    }
     if op == ZWP_VIRTUAL_KEYBOARD_V1_KEY && virtual_shortcut(mut c, i, a.u[1], a.u[2] != 0) { return }
     use_keymap(mut c, o.h)
     if op == ZWP_VIRTUAL_KEYBOARD_V1_KEY {

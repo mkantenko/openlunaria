@@ -1,0 +1,81 @@
+/// The C functions the shell calls itself, and small helpers around them.
+namespace bloodshell
+
+pub extern service C {
+    fn close(fd: i32) -> i32 = "close";
+    fn malloc_trim(keep: u64) -> i32 = "malloc_trim";
+    fn socket(domain: i32, ty: i32, proto: i32) -> i32 = "socket";
+    fn connect(fd: i32, @ptr addr: [u8], len: u32) -> i32 = "connect";
+    fn read(fd: i32, mut buf: [u8]) -> i64 = "read";
+    fn write(fd: i32, buf: [u8]) -> i64 = "write";
+    fn send(fd: i32, buf: [u8], flags: i32) -> i64 = "send";
+    fn fcntl(fd: i32, cmd: i32, ...arg: i32) -> i32 = "fcntl";
+    fn free(p: u64) = "free";
+    fn memset(p: u64, v: i32, n: u64) -> u64 = "memset";
+    fn strdup(p: u64) -> u64 = "strdup";
+    fn getuid() -> u32 = "getuid";
+    fn getpwuid(uid: u32) -> u64 = "getpwuid";
+    fn inotify_init1(flags: i32) -> i32 = "inotify_init1";
+    fn inotify_add_watch(fd: i32, path: u64, mask: u32) -> i32 = "inotify_add_watch";
+    fn timerfd_create(clock: i32, flags: i32) -> i32 = "timerfd_create";
+    fn timerfd_settime(fd: i32, flags: i32, @ptr spec: [i64], old: u64) -> i32 = "timerfd_settime";
+    fn time(out: u64) -> i64 = "time";
+    fn localtime_r(@ptr t: [i64], tm: u64) -> u64 = "localtime_r";
+    fn strftime(@ptr mut out: [u8], max: u64, form: u64, tm: u64) -> u64 = "strftime";
+    fn setlocale(what: i32, name: std.ffi.CStr) -> u64 = "setlocale";
+}
+/// Everything a service may use.
+pub bundle Sys = { C, dbus.C, kit.Sys, std.sys.Fs, std.sys.Env }
+
+pub fn log(text: str) needs { Sys } { let _ = C.write(2, "bloodshell: $text\n") }
+pub const SECOND: u64 = 1000000000
+
+pub fn env(name: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? "" }
+/// The text of a file; empty when it can't be read.
+pub fn read_text(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) ?? ""
+}
+pub fn exists(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false } }
+
+/// A socket connected to the program listening at `path`, or -1.
+pub fn dial(path: str) -> i32 needs { Sys } {
+    let addr = std.bytes.Bytes.new()
+    addr.push_u16_le(1)
+    addr.push_str(path)
+    addr.push_byte(0)
+    if path.is_empty() || addr.len() > 110 { return -1 }
+    // SOCK_STREAM | SOCK_CLOEXEC
+    let fd = C.socket(1, 0x80001, 0)
+    if fd < 0 { return -1 }
+    if C.connect(fd, addr, addr.len().to_u32()) < 0 {
+        let _ = C.close(fd)
+        return -1
+    }
+    // F_SETFL, O_NONBLOCK
+    let _ = C.fcntl(fd, 4, 0x800)
+    fd
+}
+/// Watches files or folders for changes; `mask` as in inotify(7). Answers the watch number, -1 when it can't.
+pub fn watch_path(fd: i32, path: str, mask: u32) -> i32 needs { Sys, std.Unsafe } {
+    let p = kit.c_dup(path)
+    let w = C.inotify_add_watch(fd, p, mask)
+    C.free(p)
+    w
+}
+pub fn new_watcher() -> i32 needs { Sys } { C.inotify_init1(0x80800) }
+
+/// What follows `prefix` in `s`, if it starts with it.
+pub fn after(s: str, prefix: str) -> Option<str> { if s.starts_with(prefix) { .Some(s[prefix.len()..s.len()].clone()) } else { .None } }
+
+/// Local time written with a strftime(3) pattern.
+pub fn local_time(at: i64, form: str) -> str needs { Sys, std.Unsafe } {
+    let tm = kit.zalloc(64)
+    let t: [i64; 1] = [at]
+    let _ = C.localtime_r(t, tm)
+    let f = kit.c_dup(form)
+    let out: Vec<u8> = Vec.filled(128, 0)
+    let n = C.strftime(mut out.items.slice_mut(0, 128), 128, f, tm)
+    C.free(f)
+    C.free(tm)
+    std.text.from_utf8_lossy(out.view_of()[0..n])
+}

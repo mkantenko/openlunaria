@@ -1,0 +1,10 @@
+Package {
+    name: "bloodshell"
+    version: "0.1.0"
+    entry: "bloodshell.main"
+    deps: [Dep { name: "dbus", allow_ffi: true }, Dep { name: "kit", allow_ffi: true }, Dep { name: "xdg", caps: [.Env, .Fs] }]
+    ffi: .Some { value: Ffi {
+        symbols: ["bloodshell_*", "close", "connect", "fcntl", "free", "getpwuid", "getuid", "inotify_*", "localtime_r", "malloc_trim", "memset", "pam_*", "read", "send", "setlocale", "socket", "strdup", "strftime", "time", "timerfd_*", "write"]
+        linux: Link { libs: ["pam"] }
+    } }
+}

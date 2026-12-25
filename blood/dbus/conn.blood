@@ -1,0 +1,381 @@
+/// A D-Bus connection for programs with their own event loop: watch `fd`, call `read` when it is
+/// readable and `flush` when it is writable. Nothing here waits, apart from the handshake.
+namespace dbus
+
+pub extern service C {
+    fn getenv(name: std.ffi.CStr) -> u64 = "getenv";
+    fn getuid() -> u32 = "getuid";
+    fn close(fd: i32) -> i32 = "close";
+    fn socket(domain: i32, ty: i32, proto: i32) -> i32 = "socket";
+    fn connect(fd: i32, @ptr addr: [u8], len: u32) -> i32 = "connect";
+    fn sendmsg(fd: i32, msg: u64, flags: i32) -> i64 = "sendmsg";
+    fn recvmsg(fd: i32, msg: u64, flags: i32) -> i64 = "recvmsg";
+    fn malloc(n: u64) -> u64 = "malloc";
+    fn free(p: u64) = "free";
+    fn memset(p: u64, v: i32, n: u64) -> u64 = "memset";
+    fn memcpy_out(@ptr mut dst: [u8], src: u64, n: u64) -> u64 = "memcpy";
+    fn memcpy_in(dst: u64, @ptr src: [u8], n: u64) -> u64 = "memcpy";
+    fn strlen(p: u64) -> u64 = "strlen";
+}
+
+pub const BUS: str = "org.freedesktop.DBus"
+pub const BUS_PATH: str = "/org/freedesktop/DBus"
+pub const PROPS: str = "org.freedesktop.DBus.Properties"
+/// The protocol's limit for one message.
+const MAX_MESSAGE: u64 = 134217728
+
+@derive(Copy, Eq) pub enum Kind { Call, Reply, Error, Signal }
+pub struct Msg {
+    pub kind: Kind = .Call
+    pub serial: u32 = 0
+    /// The call this answers.
+    pub answers: u32 = 0
+    pub path: str = "", pub iface: str = "", pub member: str = "", pub sender: str = ""
+    /// Name of the error, for `Error`.
+    pub error: str = ""
+    pub args: Vec<Value>
+}
+/// Argument `i`, or an empty string when there are fewer.
+pub fn Msg.arg(m: Msg, i: u64) -> Value { m.args.get_cloned(i) ?? .Str("") }
+
+/// Where a method or property lives.
+pub struct Target { pub dest: str, pub path: str, pub iface: str }
+
+pub struct Conn {
+    /// -1 while not connected.
+    pub fd: i32 = -1
+    /// This connection's unique name, once the bus has answered.
+    pub name: str = ""
+    priv inbuf: std.bytes.Bytes
+    priv out: std.bytes.Bytes
+    priv fds: Vec<i32>
+    priv serial: u32 = 0
+}
+
+pub fn Conn.none() -> Conn { Conn { inbuf: std.bytes.Bytes.new(), out: std.bytes.Bytes.new(), fds: [] } }
+
+priv fn env(name: std.ffi.CStr) -> str needs { C } {
+    let p = C.getenv(name)
+    if p == 0 { return "" }
+    let out: Vec<u8> = Vec.filled(C.strlen(p), 0)
+    let n = out.len()
+    if n > 0 { let _ = C.memcpy_out(mut out.items.slice_mut(0, n), p, n) }
+    std.text.from_utf8_lossy(out)
+}
+/// The socket of a bus address such as `unix:path=/run/user/1000/bus,guid=..`; abstract names start with `@`.
+priv fn socket_of(address: str) -> str {
+    for one in address.split(";") {
+        for part in (std.text.strip_prefix(one, "unix:") ?? "").split(",") {
+            if part.starts_with("path=") { return unescape(part[5..part.len()]) }
+            if part.starts_with("abstract=") { return "@${unescape(part[9..part.len()])}" }
+        }
+    }
+    ""
+}
+priv fn unescape(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '%' && i + 2 < s.len() {
+            let pair = try { std.text.from_hex(s[i + 1..i + 3])? } catch { std.Malformed { .. } => [] }
+            if pair.len() == 1 {
+                out.push_byte(pair[0])
+                i += 3
+                continue
+            }
+        }
+        out.push_byte(s.byte(i))
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// The user's bus. `fd` stays -1 when there is none.
+pub fn Conn.session() -> Conn needs { C, std.Unsafe } {
+    let at = socket_of(env(c"DBUS_SESSION_BUS_ADDRESS"))
+    Conn.at(if at.is_empty() { "${env(c"XDG_RUNTIME_DIR")}/bus" } else { at })
+}
+pub fn Conn.system() -> Conn needs { C, std.Unsafe } {
+    let at = socket_of(env(c"DBUS_SYSTEM_BUS_ADDRESS"))
+    Conn.at(if at.is_empty() { "/run/dbus/system_bus_socket" } else { at })
+}
+/// Connects to the bus at a socket path, signs in and asks for a name.
+pub fn Conn.at(path: str) -> Conn needs { C, std.Unsafe } {
+    let c = Conn.none()
+    let addr = std.bytes.Bytes.new()
+    addr.push_u16_le(1)
+    if path.starts_with("@") {
+        addr.push_byte(0)
+        addr.push_str(path[1..path.len()])
+    } else {
+        addr.push_str(path)
+        addr.push_byte(0)
+    }
+    if addr.len() > 110 { return c }
+    // SOCK_STREAM | SOCK_CLOEXEC
+    let fd = C.socket(1, 0x80001, 0)
+    if fd < 0 { return c }
+    if C.connect(fd, addr, addr.len().to_u32()) < 0 || !sign_in(fd) {
+        let _ = C.close(fd)
+        return c
+    }
+    c.fd = fd
+    let _ = c.call(Target { dest: BUS, path: BUS_PATH, iface: BUS }, "Hello", [])
+    c
+}
+priv fn sign_in(fd: i32) -> bool needs { C, std.Unsafe } {
+    let hello = std.bytes.Bytes.new()
+    hello.push_byte(0)
+    hello.push_str("AUTH EXTERNAL ")
+    let uid = "${C.getuid()}"
+    for i in 0..uid.len() { hello.push_hex(uid.byte(i).to_u64(), 2, .Lower) }
+    hello.push_str("\r\nNEGOTIATE_UNIX_FD\r\n")
+    if send(fd, hello, 0) < 0 { return false }
+    let seen = std.bytes.Bytes.new()
+    let fds: Vec<i32> = []
+    while true {
+        if receive(fd, mut seen, mut fds, 0) <= 0 { return false }
+        let text = std.text.from_utf8_lossy(seen)
+        if text.contains("REJECTED") || text.contains("ERROR") { return false }
+        if text.contains("AGREE_UNIX_FD\r\n") { break }
+    }
+    send(fd, "BEGIN\r\n", 0) > 0
+}
+
+// ---- sending ----
+
+priv fn put_field(mut b: std.bytes.Bytes, code: u8, v: Value) {
+    pad(mut b, 8)
+    b.push_byte(code)
+    put(mut b, .Variant([v.clone()]))
+}
+priv fn frame(kind: u8, serial: u32, fields: Vec<(u8, Value)>, args: Vec<Value>) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.new()
+    for a in args { put(mut body, a) }
+    let f = std.bytes.Bytes.new()
+    for (code, v) in fields { put_field(mut f, code, v) }
+    if args.len() > 0 { put_field(mut f, 8, .Sig(sig_of(args))) }
+    let b = std.bytes.Bytes.new()
+    b.push_bytes([108, kind, 0, 1])
+    b.push_u32_le(body.len().to_u32())
+    b.push_u32_le(serial)
+    b.push_u32_le(f.len().to_u32())
+    b.push_bytes(f)
+    pad(mut b, 8)
+    b.push_bytes(body)
+    b
+}
+priv fn queue(mut c: Conn, kind: u8, fields: Vec<(u8, Value)>, args: Vec<Value>) -> u32 needs { C, std.Unsafe } {
+    if c.fd < 0 { return 0 }
+    c.serial = c.serial.wrapping_add(1)
+    if c.serial == 0 { c.serial = 1 }
+    c.out.push_bytes(frame(kind, c.serial, fields, args))
+    let _ = c.flush()
+    c.serial
+}
+/// Calls a method; the answer is the message whose `answers` is the number returned (0: not connected).
+pub fn Conn.call(mut c: Conn, to: Target, member: str, args: Vec<Value>) -> u32 needs { C, std.Unsafe } {
+    queue(mut c, 1, [(1, .Path(to.path.clone())), (2, .Str(to.iface.clone())), (3, .Str(member.clone())), (6, .Str(to.dest.clone()))], args)
+}
+/// Asks for all properties of `to.iface`.
+pub fn Conn.get_all(mut c: Conn, to: Target) -> u32 needs { C, std.Unsafe } {
+    c.call(Target { dest: to.dest.clone(), path: to.path.clone(), iface: PROPS }, "GetAll", [.Str(to.iface.clone())])
+}
+pub fn Conn.get(mut c: Conn, to: Target, name: str) -> u32 needs { C, std.Unsafe } {
+    c.call(Target { dest: to.dest.clone(), path: to.path.clone(), iface: PROPS }, "Get", [.Str(to.iface.clone()), .Str(name.clone())])
+}
+pub fn Conn.set(mut c: Conn, to: Target, name: str, move v: Value) -> u32 needs { C, std.Unsafe } {
+    c.call(Target { dest: to.dest.clone(), path: to.path.clone(), iface: PROPS }, "Set", [.Str(to.iface.clone()), .Str(name.clone()), .Variant([v])])
+}
+pub fn Conn.reply(mut c: Conn, to: Msg, args: Vec<Value>) needs { C, std.Unsafe } {
+    let _ = queue(mut c, 2, [(5, .U32(to.serial)), (6, .Str(to.sender.clone()))], args)
+}
+pub fn Conn.refuse(mut c: Conn, to: Msg, error: str, why: str) needs { C, std.Unsafe } {
+    let _ = queue(mut c, 3, [(4, .Str(error.clone())), (5, .U32(to.serial)), (6, .Str(to.sender.clone()))], [.Str(why.clone())])
+}
+/// Sends a signal from an object of ours; everyone gets it unless `from.dest` names a receiver.
+pub fn Conn.emit(mut c: Conn, from: Target, member: str, args: Vec<Value>) needs { C, std.Unsafe } {
+    let fields: Vec<(u8, Value)> = [(1, .Path(from.path.clone())), (2, .Str(from.iface.clone())), (3, .Str(member.clone()))]
+    if !from.dest.is_empty() { fields.push((6, .Str(from.dest.clone()))) }
+    let _ = queue(mut c, 4, fields, args)
+}
+/// Asks for the signals a match rule describes.
+pub fn Conn.listen(mut c: Conn, rule: str) needs { C, std.Unsafe } {
+    let _ = c.call(Target { dest: BUS, path: BUS_PATH, iface: BUS }, "AddMatch", [.Str("type='signal',$rule")])
+}
+/// Asks for a well-known name, waiting in line if another program has it.
+/// The answer's first argument is 1 when the name is ours.
+pub fn Conn.own(mut c: Conn, name: str) -> u32 needs { C, std.Unsafe } {
+    c.call(Target { dest: BUS, path: BUS_PATH, iface: BUS }, "RequestName", [.Str(name.clone()), .U32(0)])
+}
+/// Writes what is waiting. True means some is left: watch `fd` for writing.
+pub fn Conn.flush(mut c: Conn) -> bool needs { C, std.Unsafe } {
+    if c.fd < 0 || c.out.is_empty() { return false }
+    let all = std.mem.replace(mut c.out, std.bytes.Bytes.new())
+    // MSG_DONTWAIT
+    let n = std.num.max(send(c.fd, all, 0x40), 0).to_u64()
+    if n < all.len() { c.out.push_bytes(all.view_of()[n..all.len()]) }
+    !c.out.is_empty()
+}
+
+// ---- receiving ----
+
+/// Everything that has arrived. When the bus is gone, `fd` turns -1; stop watching it first or
+/// let the loop notice, as the descriptor is closed here.
+pub fn Conn.read(mut c: Conn) -> Vec<Msg> needs { C, std.Unsafe } {
+    let out: Vec<Msg> = []
+    if c.fd < 0 { return out }
+    while true {
+        let n = receive(c.fd, mut c.inbuf, mut c.fds, 0x40)
+        if n < 0 { break }
+        if n == 0 {
+            c.close()
+            return out
+        }
+        if n < 65536 { break }
+    }
+    let buf = std.mem.replace(mut c.inbuf, std.bytes.Bytes.new())
+    let at: u64 = 0
+    while buf.len() - at >= 16 {
+        let b = buf.view_of()[at..buf.len()]
+        let r = Reader { at: 4 }
+        let body = raw(mut r, b, 4)
+        r.at = 12
+        let fields = raw(mut r, b, 4)
+        let head = (16 + fields + 7) & ~7u64
+        if head + body > MAX_MESSAGE {
+            c.close()
+            return out
+        }
+        if b.len() < head + body { break }
+        if parse(b[0..head + body], head, fields, mut c.fds) is .Some(m) {
+            if c.name.is_empty() && m.answers == 1 { c.name = m.arg(0).text() }
+            out.push(m)
+        }
+        at += head + body
+    }
+    if at < buf.len() { c.inbuf.push_bytes(buf.view_of()[at..buf.len()]) }
+    out
+}
+pub fn Conn.close(mut c: Conn) needs { C } {
+    if c.fd >= 0 { let _ = C.close(c.fd) }
+    for fd in c.fds { let _ = C.close(fd) }
+    c = Conn.none()
+}
+priv fn parse(b: [u8], head: u64, fields: u64, mut fds: Vec<i32>) -> Option<Msg> needs { C } {
+    let m = Msg { args: [] }
+    let r = Reader { at: 8 }
+    m.serial = raw(mut r, b, 4).to_u32()
+    m.kind = match b[1] { 1 => .Call, 2 => .Reply, 3 => .Error, _ => .Signal }
+    let sig = ""
+    let carried: u64 = 0
+    r.at = 16
+    while r.at < 16 + fields && !r.bad {
+        skip_pad(mut r, 8)
+        let code = raw(mut r, b, 1)
+        let v = get(mut r, b, "v", [])
+        match code {
+            1 => m.path = v.text()
+            2 => m.iface = v.text()
+            3 => m.member = v.text()
+            4 => m.error = v.text()
+            5 => m.answers = v.int().to_u32()
+            7 => m.sender = v.text()
+            8 => sig = v.text()
+            9 => carried = v.int().to_u64()
+            _ => ()
+        }
+    }
+    let mine: Vec<i32> = []
+    for i in 0..fds.len() { if i < carried { mine.push(fds[i]) } }
+    let left: Vec<i32> = []
+    for i in carried..std.num.max(fds.len(), carried) { left.push(fds[i]) }
+    fds = left
+    r.at = head
+    // 'B' marks big-endian senders, which this machine doesn't have.
+    if b[0] == 108 && !r.bad { m.args = get_all(mut r, b, sig, mine) }
+    if b[0] != 108 || r.bad {
+        for fd in mine { let _ = C.close(fd) }
+        return .None
+    }
+    .Some(m)
+}
+
+// ---- sockets ----
+
+priv fn wr64(p: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(p).write(v) }
+priv fn rd64(p: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(p).read() }
+priv fn rd32(p: u64) -> u32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u32>(p).read() }
+
+/// Sends without raising SIGPIPE.
+priv fn send(fd: i32, data: [u8], flags: i32) -> i64 needs { C, std.Unsafe } {
+    let mem = C.malloc(72 + data.len())
+    let _ = C.memset(mem, 0, 72)
+    let _ = C.memcpy_in(mem + 72, data, data.len())
+    wr64(mem + 56, mem + 72)
+    wr64(mem + 64, data.len())
+    wr64(mem + 16, mem + 56)
+    wr64(mem + 24, 1)
+    // MSG_NOSIGNAL
+    let n = C.sendmsg(fd, mem, 0x4000 | flags)
+    C.free(mem)
+    n
+}
+/// Appends up to 64 KiB to `buf` and any descriptors to `fds`.
+priv fn receive(fd: i32, mut buf: std.bytes.Bytes, mut fds: Vec<i32>, flags: i32) -> i64 needs { C, std.Unsafe } {
+    let room: u64 = 65536
+    let mem = C.malloc(256 + room)
+    let _ = C.memset(mem, 0, 256)
+    wr64(mem + 56, mem + 256)
+    wr64(mem + 64, room)
+    wr64(mem + 16, mem + 56)
+    wr64(mem + 24, 1)
+    wr64(mem + 32, mem + 80)
+    wr64(mem + 40, 128)
+    // MSG_CMSG_CLOEXEC
+    let n = C.recvmsg(fd, mem, 0x40000000 | flags)
+    if n > 0 {
+        let got: Vec<u8> = Vec.filled(n.to_u64(), 0)
+        let _ = C.memcpy_out(mut got.items.slice_mut(0, n.to_u64()), mem + 256, n.to_u64())
+        buf.push_bytes(got)
+        // SOL_SOCKET, SCM_RIGHTS
+        if rd64(mem + 40) >= 16 && rd32(mem + 88) == 1 && rd32(mem + 92) == 1 {
+            for i in 0..(rd64(mem + 80) - 16) / 4 { fds.push(rd32(mem + 96 + i * 4).to_i32()) }
+        }
+    }
+    C.free(mem)
+    n
+}
+
+test "a message survives the wire" {
+    provide { C } {
+        let args: Vec<Value> = [
+            .Str("héllo"), .Byte(7), .Bytes([1, 2, 3]), .Bool(true), .I32(-5), .F64(0.5)
+            dict([("a", .U32(9)), ("b", strings(["x", "yz"]))])
+            .List { of: "(ob)", items: [.Struct([.Path("/a"), .Bool(false)])] }
+            .List { of: "t", items: [] }, .I64(-6)
+        ]
+        let sig = sig_of(args)
+        assert sig == "syaybida{sv}a(ob)atx"
+        let b = frame(4, 3, [(1, .Path("/p")), (2, .Str("i.f")), (3, .Str("M"))], args)
+        let r = Reader { at: 12 }
+        let fields = raw(mut r, b, 4)
+        let none: Vec<i32> = []
+        let .Some(m) = parse(b, (16 + fields + 7) & ~7u64, fields, mut none) else {
+            assert false
+            return
+        }
+        assert m.path == "/p" && m.iface == "i.f" && m.member == "M" && m.serial == 3 && m.kind == .Signal
+        assert sig_of(m.args) == sig
+        assert m.arg(0).text() == "héllo" && m.arg(4).int() == -5 && m.arg(5).num() == 0.5 && m.arg(9).int() == -6
+        let seen = ""
+        m.arg(6).each { k, v => seen.push("$k=${v.int()}${std.text.join(v.texts(), "+")};") }
+        assert seen == "a=9;b=0x+yz;"
+        // Cut short, it is refused instead of read past its end.
+        assert parse(b.view_of()[0..b.len() - 8], (16 + fields + 7) & ~7u64, fields, mut none).is_none()
+    }
+}
+test "bus addresses" {
+    assert socket_of("unix:path=/run/user/1/bus,guid=ab") == "/run/user/1/bus"
+    assert socket_of("tcp:host=x;unix:abstract=/tmp/a%20b") == "@/tmp/a b"
+}

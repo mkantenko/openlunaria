@@ -1,0 +1,113 @@
+/// The lock screen. The compositor keeps the session locked whatever happens to this program; only a
+/// password that PAM accepts leads to `end_lock`.
+namespace bloodshell
+
+const NAVY: u32 = 0xff0c243b
+
+fn Shell.start_lock(mut s: Shell, mut u: kit.Ui) needs { Sys } {
+    if s.lock.on || !u.lock() { return }
+    s.lock = LockState { on: true }
+    s.goal = .None
+    s.switcher = Switcher { wins: [] }
+    s.osd_until = 0
+    tidy_soon(mut u)
+}
+fn Shell.end_lock(mut s: Shell, mut u: kit.Ui) needs { Sys } {
+    u.unlock(true)
+    u.wipe(mut s.lock.typed)
+    s.lock = LockState {}
+    tidy_soon(mut u)
+    s.refresh(mut u)
+}
+fn Shell.submit(mut s: Shell, mut u: kit.Ui) needs { Sys, std.Unsafe } {
+    if s.lock.typed.is_empty() || s.lock.checking.pid != 0 { return }
+    s.lock.note = ""
+    s.lock.checking = check_password(s.lock.typed)
+    u.wipe(mut s.lock.typed)
+    if s.lock.checking.pid == 0 { s.refuse("Could not check the password") }
+}
+fn Shell.refuse(mut s: Shell, why: str) {
+    s.lock.note = why.clone()
+    s.lock.fails += 1
+}
+/// The password check has ended.
+fn Shell.checked(mut s: Shell, mut u: kit.Ui) needs { Sys, std.Unsafe } {
+    let v = verdict(s.lock.checking)
+    s.lock.checking = kit.Child {}
+    match v {
+        .Right => if s.lock.ready { s.end_lock(mut u) } else { s.lock.opened = s.lock.on }
+        .Wrong => s.refuse("Incorrect password")
+        .TooMany => s.refuse("Too many attempts")
+        .Broken => s.refuse("Authentication error")
+    }
+}
+
+fn Shell.draw_lock(mut s: Shell, mut u: kit.Ui, win: u32) needs { Sys, std.Unsafe } {
+    u.dark = true
+    u.ink = kit.ON_DARK
+    u.image(wallpaper(u), kit.Box { w: kit.FILL, h: kit.FILL }, .Cover, 0)
+    u.open(.Col, kit.Box { w: kit.FILL, h: kit.FILL })
+    u.spring()
+    u.space(kit.Box { w: kit.FILL, h: 208.0, bg: 0x00000000, bg2: 0x26000000 })
+    u.shut()
+
+    u.open(.Row, kit.Box { w: kit.FILL, pad: kit.Pad { l: 56.0, t: 53.0, r: 30.0 } })
+    u.open(.Col, kit.Box { w: kit.FILL })
+    u.text(s.clock.date, kit.Font { size: 33.0, weight: kit.STRONG, color: kit.fade(NAVY, 0.4), line: 41.0 })
+    u.text(s.clock.time, kit.Font { size: kit.T_CLOCK, weight: kit.STRONG, color: kit.fade(NAVY, 0.8), line: 135.0, spacing: -2.6 })
+    u.shut()
+    u.ink = NAVY
+    u.open(.Row, kit.Box { gap: 13.0, y: -27.0, cross: .Center })
+    u.icon("material-symbols-wifi-rounded", 25.0, if s.machine.network.online { 0 } else { kit.fade(NAVY, 0.4) })
+    if s.machine.battery.present { draw_battery(mut u, s.machine.battery, 23.0) }
+    u.shut()
+    u.ink = kit.ON_DARK
+    u.shut()
+
+    u.open(.Col, kit.Box { w: kit.FILL, h: kit.FILL, main: .End, cross: .Center, pad: kit.Pad { b: 20.0 }, gap: 14.0 })
+    let user = env("USER")
+    u.open(.Row, kit.Box { h: 53.0, r: 26.5, bg: white(0.07), pad: kit.Pad { l: 7.0, r: 14.0 }, gap: 8.0, cross: .Center })
+    let face = "${env("HOME")}/.face"
+    u.open(.Stack, kit.Box { w: 39.0, h: 39.0, r: 19.5, bg: kit.SYSTEM_TOP, bg2: kit.SYSTEM_BOTTOM, clip: true, main: .Center, cross: .Center })
+    if exists(face) { u.image(face, kit.Box { w: 39.0, h: 39.0 }, .Cover, 0) } else if !user.is_empty() { u.text(user[0..std.text.next_grapheme(user, 0)].clone().upper(), kit.Font { size: 19.5, weight: kit.STRONG }) }
+    u.shut()
+    u.text(user, kit.Font { size: 27.0, weight: kit.STRONG })
+    u.shut()
+    s.draw_password(mut u)
+    u.shut()
+
+    u.open(.Row, kit.Box { w: kit.FILL, h: kit.FILL, main: .End, cross: .End, pad: kit.Pad { r: 24.0, b: 20.0 } })
+    u.keyed("power")
+    u.open(.Row, kit.Box { w: 58.0, h: 58.0, r: 29.0, line: white(0.58), main: .Center, cross: .Center })
+    let t = u.touch_as(true, false)
+    u.look(kit.fade(NAVY, if t.down { 0.30 } else if t.hover { 0.25 } else { 0.19 }), 0)
+    u.icon("lucide-power", 25.0, 0)
+    let at = u.place()
+    // Nobody can see what is open, so there is no way to end the session from here without a restart.
+    if t.clicked { u.open_menu("ways", ["Suspend", "Restart", "Power Off"], at.x + at.w - 180.0, at.y - 134.0) }
+    match u.picked("ways") {
+        0 => kit.launch(["systemctl", "suspend"], "")
+        1 => kit.launch(["systemctl", "reboot"], "")
+        2 => kit.launch(["systemctl", "poweroff"], "")
+        _ => ()
+    }
+    u.shut()
+    u.shut()
+}
+fn Shell.draw_password(mut s: Shell, mut u: kit.Ui) needs { Sys, std.Unsafe } {
+    let wrong = !s.lock.note.is_empty() && s.lock.typed.is_empty()
+    // Shaken once for every refusal.
+    let k = if s.lock.fails > 0 { u.enter("shake${s.lock.fails}", 1.0, 0.0, 500) } else { 0.0 }
+    let red = u.ease("red", if wrong { 1.0 } else { 0.0 }, kit.FAST)
+    u.open(.Row, kit.Box { w: 416.0, h: 56.0, x: (k * 22.0).sin() * 14.0 * k, r: 28.0, bg: kit.mix(kit.fade(NAVY, 0.52), 0xa6b3261e, red), line: white(0.36), pad: kit.Pad { l: 24.0, r: 20.0 }, cross: .Center })
+    if s.lock.checking.pid != 0 { u.text("Checking…", kit.Font { size: 19.0, weight: kit.REGULAR, color: white(0.6) }) } else {
+        let hint = if s.lock.note.is_empty() { "Enter password" } else { s.lock.note.clone() }
+        let e = u.field("password", mut s.lock.typed, kit.Field { hint, kind: .Password, size: 19.0, h: 54.0, focus: true, bare: true })
+        if e.changed {
+            s.lock.note = ""
+            s.refresh(mut u)
+        }
+        if e.entered { s.submit(mut u) }
+    }
+    u.shut()
+}
