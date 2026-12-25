@@ -1,0 +1,545 @@
+/// Weather: now, the next hours and the week, from Open-Meteo. It needs no account and is told
+/// nothing but the coordinates of the cities, to about a kilometre.
+namespace apps
+
+@derive(std.Json)
+priv struct Town { name: str, area: str, lat: f64, lon: f64 }
+@derive(std.Json)
+priv struct Cities { towns: Vec<Town>, now: u64, fahrenheit: bool }
+
+@derive(Copy)
+priv struct Hour { at: i64, temp: f64, code: i64, light: bool, rain: f64 }
+@derive(Copy)
+priv struct Day { at: i64, code: i64, hi: f64, lo: f64, rain: f64 }
+priv struct Report {
+    temp: f64, feels: f64, code: i64, light: bool, damp: f64, wind: f64, gust: f64
+    uv: f64 = 0.0
+    rise: i64 = 0
+    set: i64 = 0
+    /// Seconds ahead of UTC there.
+    offset: i64
+    hours: Vec<Hour>
+    days: Vec<Day>
+}
+
+priv struct Weather {
+    k: Cities
+    /// In the order of the towns; empty while nothing is known.
+    all: Vec<Report>
+    /// When they came, in seconds.
+    came: i64 = 0
+    failed: bool = false
+    load: kit.Child = kit.Child {}
+    got: Vec<u8>
+    // looking for a town
+    adding: bool = false
+    find: str = ""
+    look: kit.Child = kit.Child {}
+    found_raw: Vec<u8>
+    found: Vec<Town>
+    /// The answer goes straight into the list: the user's own town, the first time.
+    first: bool = false
+    aim: u64 = 0
+    art: str
+    win: u32 = 0
+}
+
+priv const T_AGAIN: u32 = 1
+priv const T_LOOK: u32 = 2
+priv const F_LOAD: u32 = 1
+priv const F_LOOK: u32 = 2
+priv const FRESH: i64 = 900
+
+pub fn weather() needs { Sys, std.Unsafe } {
+    let u = kit.Ui.new("lunaria-weather")
+    let w = Weather { k: Cities { towns: [], now: 0, fahrenheit: false }, all: [], got: [], found_raw: [], found: [], art: "${u.assets()}/apps/weather" }
+    let text = read_text(kept_at())
+    if !text.is_empty() { try { w.k = std.json.decode<Cities>(text)? } catch { std.json.Bad { .. } => kit.log("weather: the list of cities can't be read") } }
+    if w.k.now >= w.k.towns.len() { w.k.now = 0 }
+    if w.k.towns.is_empty() {
+        w.first = true
+        w.find = home_town()
+        w.seek(mut u)
+    } else {
+        w.recall()
+        w.refresh(mut u)
+    }
+    w.win = u.window(kit.Window { title: "Weather", w: 918, h: 585, min_w: 820, min_h: 560 })
+    while true { match move u.next() {
+        .Draw { .. } => w.draw(mut u)
+        .Timer { tag } => if tag == T_AGAIN { w.refresh(mut u) } else { w.seek(mut u) }
+        .Fd { tag, .. } => {
+            if tag == F_LOAD { w.loaded(mut u) } else { w.looked(mut u) }
+            u.redraw(w.win)
+        }
+        .Close { .. } | .Quit => return
+        _ => {}
+    } }
+}
+priv fn kept_at() -> str needs { std.sys.Env } { "${own_dir("CONFIG")}/weather.json" }
+priv fn cache_at() -> str needs { std.sys.Env } {
+    let base = env("XDG_CACHE_HOME")
+    if base.is_empty() { base = "${env("HOME")}/.cache" }
+    "$base/lunaria/weather.json"
+}
+priv fn Weather.save(w: Weather) needs { Sys } { let _ = save_text(kept_at(), std.json.encode(w.k)) }
+/// The city this computer's time zone is named after.
+priv fn home_town() -> str needs { std.sys.Fs, std.sys.Env } {
+    let zone = env("TZ")
+    if zone.is_empty() { zone = (try std.sys.Fs.read_link("/etc/localtime")).ok() ?? "" }
+    let name = name_of(zone).replace("_", " ")
+    if name.is_empty() || name == "UTC" { "London" } else { name }
+}
+
+// ---- asking ----
+
+priv fn ask(url: str) -> kit.Child needs { Sys, std.Unsafe } { kit.start(["curl", "-sS", "--fail", "--compressed", "--max-time", "20", "-A", "Lunaria", url.clone()], []) }
+
+priv fn places_key(k: Cities) -> str {
+    let (lat, lon) = ("", "")
+    for t in k.towns {
+        if !lat.is_empty() {
+            lat.push(",")
+            lon.push(",")
+        }
+        lat.push(std.text.fmt_f64_fixed(t.lat, 2))
+        lon.push(std.text.fmt_f64_fixed(t.lon, 2))
+    }
+    "latitude=$lat&longitude=$lon"
+}
+priv fn Weather.refresh(mut w: Weather, mut u: kit.Ui) needs { Sys, std.Unsafe } {
+    if w.load.pid != 0 || w.k.towns.is_empty() { return }
+    w.got = []
+    w.load = ask("https://api.open-meteo.com/v1/forecast?${places_key(w.k)}&current=temperature_2m,apparent_temperature,weather_code,is_day,relative_humidity_2m,wind_speed_10m,wind_gusts_10m&hourly=temperature_2m,weather_code,is_day,precipitation_probability&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,sunrise,sunset,uv_index_max&timezone=auto&timeformat=unixtime&forecast_days=7&forecast_hours=24")
+    if w.load.pid == 0 { w.failed = true } else { u.watch(w.load.out, F_LOAD, 1) }
+}
+priv fn Weather.loaded(mut w: Weather, mut u: kit.Ui) needs { Sys, std.Unsafe } {
+    if kit.drain(w.load.out, mut w.got) { return }
+    u.unwatch(w.load.out)
+    let ok = kit.finish(w.load) == 0
+    w.load = kit.Child {}
+    let text = std.text.from_utf8_lossy(w.got)
+    w.got = []
+    let new = if ok { reports(text) } else { [] }
+    w.failed = new.len() != w.k.towns.len()
+    if !w.failed {
+        w.all = move new
+        w.came = wall_ms() / 1000
+        let _ = save_text(cache_at(), "${w.came} ${places_key(w.k)}\n$text")
+    } else if ok {
+        // The list changed while we were asking.
+        w.refresh(mut u)
+        return
+    }
+    u.timer(T_AGAIN, kit.now_ns() + (if w.failed { 30 } else { FRESH.to_u64() }) * 1000 * MS)
+}
+/// What was known last time, if it is about the same cities and not too old to be of use.
+priv fn Weather.recall(mut w: Weather) needs { Sys } {
+    let .Some(p) = (try std.text.split_once(read_text(cache_at()), "\n")).ok() else { return }
+    let .Some(head) = (try std.text.split_once(p.before, " ")).ok() else { return }
+    if head.after != places_key(w.k) { return }
+    let came = (try std.text.parse_i64(head.before)).ok() ?? 0
+    if wall_ms() / 1000 - came > 12 * 3600 { return }
+    w.all = reports(p.after)
+    w.came = came
+}
+
+/// One report per place; empty when something is missing.
+priv fn reports(text: str) -> Vec<Report> {
+    let out: Vec<Report> = []
+    try {
+        let c = std.json.Cursor.new(text)
+        // A single place comes without the list around it.
+        if text.starts_with("[") { while c.next_elem()? is .Some(x) { out.push(report(x)?) } } else { out.push(report(c)?) }
+        out
+    } catch { std.json.Bad { .. } => [] }
+}
+priv fn report(c: std.json.Cursor) -> Report fails { std.json.Bad } {
+    let now = c.field("current")?
+    let r = Report {
+        temp: now.field("temperature_2m")?.as_f64()?, feels: now.field("apparent_temperature")?.as_f64()?, code: now.i64_or("weather_code", 0)?, light: now.i64_or("is_day", 1)? == 1
+        damp: now.f64_or("relative_humidity_2m", 0.0)?, wind: now.f64_or("wind_speed_10m", 0.0)?, gust: now.f64_or("wind_gusts_10m", 0.0)?
+        offset: c.i64_or("utc_offset_seconds", 0)?, hours: [], days: []
+    }
+    let h = c.field("hourly")?
+    let (at, temp, code, light, rain) = (numbers(h, "time")?, numbers(h, "temperature_2m")?, numbers(h, "weather_code")?, numbers(h, "is_day")?, numbers(h, "precipitation_probability")?)
+    for i in 0..std.num.min(at.len(), temp.len()) { r.hours.push(Hour { at: at[i].to_i64(), temp: temp[i], code: nth(code, i).to_i64(), light: nth(light, i) > 0.5, rain: nth(rain, i) }) }
+    let d = c.field("daily")?
+    let (day, hi, lo, sky, wet) = (numbers(d, "time")?, numbers(d, "temperature_2m_max")?, numbers(d, "temperature_2m_min")?, numbers(d, "weather_code")?, numbers(d, "precipitation_probability_max")?)
+    for i in 0..std.num.min(day.len(), std.num.min(hi.len(), lo.len())) { r.days.push(Day { at: day[i].to_i64(), code: nth(sky, i).to_i64(), hi: hi[i], lo: lo[i], rain: nth(wet, i) }) }
+    r.uv = nth(numbers(d, "uv_index_max")?, 0)
+    r.rise = nth(numbers(d, "sunrise")?, 0).to_i64()
+    r.set = nth(numbers(d, "sunset")?, 0).to_i64()
+    r
+}
+priv fn nth(v: Vec<f64>, i: u64) -> f64 { if i < v.len() { v[i] } else { 0.0 } }
+/// A list of numbers; ones that aren't known are 0.
+priv fn numbers(c: std.json.Cursor, name: str) -> Vec<f64> fails { std.json.Bad } {
+    let out: Vec<f64> = []
+    if c.get_field(name)? is .Some(found) {
+        let list = found
+        while list.next_elem()? is .Some(x) { out.push(if x.kind()? is .Null { 0.0 } else { x.as_f64()? }) }
+    }
+    out
+}
+test "a forecast is read, with gaps" {
+    let one = "{\"utc_offset_seconds\":3600,\"current\":{\"temperature_2m\":6.5,\"apparent_temperature\":-4,\"weather_code\":3,\"is_day\":0},\"hourly\":{\"time\":[7200,10800],\"temperature_2m\":[1,null]},\"daily\":{\"time\":[0],\"temperature_2m_max\":[9],\"temperature_2m_min\":[2.5],\"sunrise\":[5]}}"
+    let r = reports("[$one,$one]")
+    assert r.len() == 2
+    assert r[1].feels == -4.0 && !r[1].light && r[1].offset == 3600 && r[1].hours[1].temp == 0.0 && r[1].days[0].lo == 2.5 && r[1].rise == 5
+    assert reports("{\"error\":true}").is_empty()
+}
+
+priv fn Weather.seek(mut w: Weather, mut u: kit.Ui) needs { Sys, std.Unsafe } {
+    if w.look.pid != 0 {
+        u.unwatch(w.look.out)
+        let _ = kit.C.kill(w.look.pid, 15)
+        let _ = kit.finish(w.look)
+        w.look = kit.Child {}
+    }
+    if w.find.trim().len() < 2 {
+        w.found = []
+        return
+    }
+    let name = ""
+    std.enc.push_percent(mut name, w.find.trim(), .Component)
+    w.found_raw = []
+    w.look = ask("https://geocoding-api.open-meteo.com/v1/search?count=8&name=$name")
+    if w.look.pid != 0 { u.watch(w.look.out, F_LOOK, 1) }
+}
+priv fn Weather.looked(mut w: Weather, mut u: kit.Ui) needs { Sys, std.Unsafe } {
+    if kit.drain(w.look.out, mut w.found_raw) { return }
+    u.unwatch(w.look.out)
+    let _ = kit.finish(w.look)
+    w.look = kit.Child {}
+    w.found = try { towns_in(w.found_raw)? } catch { std.json.Bad { .. } => [] }
+    if !w.first { return }
+    w.first = false
+    w.find = ""
+    if w.found.is_empty() { w.failed = true } else { w.add(mut u, 0) }
+}
+priv fn towns_in(b: [u8]) -> Vec<Town> fails { std.json.Bad } {
+    let out: Vec<Town> = []
+    if std.json.Cursor.new(b).get_field("results")? is .Some(found) {
+        let list = found
+        while list.next_elem()? is .Some(x) {
+            let (part, land) = (x.str_or("admin1", "")?, x.str_or("country", "")?)
+            out.push(Town { name: x.str_or("name", "")?, area: if part.is_empty() || part == land { land } else { "$part, $land" }, lat: x.field("latitude")?.as_f64()?, lon: x.field("longitude")?.as_f64()? })
+        }
+    }
+    out
+}
+priv fn Weather.add(mut w: Weather, mut u: kit.Ui, i: u64) needs { Sys, std.Unsafe } {
+    let t = w.found[i].clone()
+    if w.k.towns.find_index({ x => x.name == t.name && x.area == t.area }) is .Some(at) { w.k.now = at } else {
+        w.k.towns.push(t)
+        w.k.now = w.k.towns.len() - 1
+        w.refresh(mut u)
+    }
+    w.save()
+}
+priv fn Weather.remove(mut w: Weather, i: u64) needs { Sys } {
+    if i >= w.k.towns.len() { return }
+    let _ = try w.k.towns.remove(i)
+    if i < w.all.len() { let _ = try w.all.remove(i) }
+    if w.k.now >= i && w.k.now > 0 { w.k.now -= 1 }
+    w.save()
+}
+
+// ---- words and pictures ----
+
+/// What a WMO weather code means.
+priv fn sky_name(code: i64, light: bool) -> str {
+    match code {
+        0 => if light { "Sunny" } else { "Clear" }
+        1 => if light { "Mostly Sunny" } else { "Mostly Clear" }
+        2 => if light { "Partly Sunny" } else { "Partly Cloudy" }
+        3 => "Cloudy"
+        45 | 48 => "Fog"
+        51 | 53 | 55 => "Drizzle"
+        56 | 57 | 66 | 67 => "Freezing Rain"
+        61 => "Light Rain"
+        63 => "Rain"
+        65 | 82 => "Heavy Rain"
+        71 | 77 => "Light Snow"
+        73 => "Snow"
+        75 | 86 => "Heavy Snow"
+        80 | 81 => "Showers"
+        85 => "Snow Showers"
+        95 | 96 | 99 => "Thunderstorm"
+        _ => "Unknown"
+    }
+}
+priv fn sky_icon(code: i64, light: bool) -> str {
+    let when = if light { "day" } else { "night" }
+    match code {
+        0 => "clear-$when"
+        1 | 2 => "partly-$when"
+        3 => "cloudy"
+        45 | 48 => "fog"
+        71 | 73 | 75 | 77 | 85 | 86 => "snow"
+        95 | 96 | 99 => "storm"
+        _ => "rain"
+    }
+}
+priv fn Weather.picture(w: Weather, mut u: kit.Ui, code: i64, light: bool, size: f64) { u.image("${w.art}/${sky_icon(code, light)}.svg", kit.Box { w: size, h: size }, .Contain, 0) }
+priv fn Weather.deg(w: Weather, t: f64) -> str {
+    let n = (if w.k.fahrenheit { t * 1.8 + 32.0 } else { t }).round().to_i64()
+    "$n°"
+}
+priv fn clock_at(at: i64, offset: i64) -> str {
+    let t = civil(at, offset)
+    "${two(t.time.hour.to_i64())}:${two(t.time.minute.to_i64())}"
+}
+
+// ---- the window ----
+
+priv fn Weather.draw(mut w: Weather, mut u: kit.Ui) needs { Sys, std.Unsafe } {
+    match u.picked("town") {
+        0 => {
+            w.remove(w.aim)
+            w.refresh(mut u)
+        }
+        1 => if w.aim > 0 {
+            w.k.towns.swap(w.aim, w.aim - 1)
+            if w.all.len() == w.k.towns.len() { w.all.swap(w.aim, w.aim - 1) }
+            if w.k.now == w.aim { w.k.now -= 1 } else if w.k.now + 1 == w.aim { w.k.now += 1 }
+            w.save()
+        }
+        _ => {}
+    }
+    u.window_frame({ mut u =>
+        u.sidebar_of(217.0, { mut u => w.towns(mut u) })
+        u.panel({ mut u =>
+            u.stack_of(kit.Box { w: kit.FILL, h: kit.FILL }, { mut u =>
+                w.page(mut u)
+                u.title_bar({ mut u => u.spring() })
+            })
+        })
+    })
+    if w.adding { w.add_dialog(mut u) } else {
+        let n = w.k.towns.len()
+        if u.pressed(kit.KEY_DOWN, false) && w.k.now + 1 < n { w.k.now += 1 }
+        if u.pressed(kit.KEY_UP, false) && w.k.now > 0 { w.k.now -= 1 }
+        if u.pressed('r', true) { w.refresh(mut u) }
+        if u.pressed('n', true) { w.open_add() }
+    }
+}
+priv fn Weather.open_add(mut w: Weather) {
+    w.adding = true
+    w.find = ""
+    w.found = []
+}
+
+priv fn Weather.towns(mut w: Weather, mut u: kit.Ui) needs { Sys, std.Unsafe } {
+    u.row(kit.Box { w: kit.FILL, h: 40.0, pad: kit.Pad { l: 9.0 }, cross: .Center }, { mut u => u.text("Weather", kit.Font { size: 21.0, weight: kit.STRONG }) })
+    u.scroll("towns", kit.Box { w: kit.FILL, h: kit.FILL, gap: 10.0 }, { mut u => for i in 0..w.k.towns.len() {
+        let on = w.k.now == i
+        let ink = if on { kit.WHITE } else { kit.TEXT }
+        u.keyed("town$i")
+        u.open(.Row, kit.Box { w: kit.FILL, h: 41.0, r: 12.0, pad: kit.pad2(10.0, 0.0), gap: 11.0, cross: .Center })
+        let t = u.touch_as(true, false)
+        let lit = u.ease("lit", if t.hover { 1.0 } else { 0.0 }, kit.FAST)
+        u.look(if on { kit.ACCENT } else { kit.fade(kit.SOFT, lit) }, 0)
+        if on { u.outline(0x4dffffff, 1.0) }
+        u.icon(if on { "mingcute-location-fill" } else { "bitcoin-icons-globe-filled" }, 24.0, ink)
+        u.text(w.k.towns[i].name, kit.Font { color: ink, w: kit.FILL })
+        if i < w.all.len() { u.text(w.deg(w.all[i].temp), kit.Font { size: 16.0, color: kit.fade(ink, 0.7) }) }
+        u.shut()
+        if t.clicked {
+            w.k.now = i
+            w.save()
+        }
+        if t.right {
+            w.aim = i
+            let back = u.stack.clone()
+            u.stack.truncate(1)
+            u.open_menu("town", if i == 0 { ["Remove"] } else { ["Remove", "Move Up"] }, u.input.x, u.input.y)
+            u.stack = move back
+        }
+    } })
+    u.row(kit.Box { w: kit.FILL, h: 46.0, main: .Between, cross: .Center }, { mut u =>
+        u.keyed("unit")
+        u.open(.Row, kit.Box { h: 36.0, r: 18.0, pad: kit.pad2(12.0, 0.0), cross: .Center })
+        let t = u.touch_as(true, false)
+        u.look(if t.hover { kit.SOFT } else { 0 }, 0)
+        u.text(if w.k.fahrenheit { "°F" } else { "°C" }, kit.Font { size: 16.0, color: kit.TEXT_MUTED })
+        u.shut()
+        if t.clicked {
+            w.k.fahrenheit = !w.k.fahrenheit
+            w.save()
+        }
+        u.open(.Row, kit.Box { w: 44.0, h: 44.0, r: 22.0, bg: kit.SURFACE, shadow: 0x2e000000, blur: 8.0, lift: 1.0, main: .Center, cross: .Center })
+        if u.icon_button("lucide-plus", 24.0) { w.open_add() }
+        u.shut()
+    })
+}
+
+priv fn Weather.page(mut w: Weather, mut u: kit.Ui) needs { Sys, std.Unsafe } {
+    let i = w.k.now
+    if i >= w.all.len() {
+        w.sky(mut u, 1, true)
+        let text = if w.failed { "The weather service can't be reached" } else if w.k.towns.is_empty() && w.look.pid == 0 { "Add a city" } else { "Loading…" }
+        u.row(kit.Box { w: kit.FILL, h: 300.0, main: .Center, cross: .Center }, { mut u => u.text(text, kit.Font { size: 21.0, color: kit.WHITE }) })
+        return
+    }
+    let r = w.all[i].clone()
+    w.sky(mut u, r.code, r.light)
+    let white = kit.Font { size: 21.0, color: kit.WHITE, w: kit.FILL, align: .Center }
+    u.col(kit.Box { w: kit.FILL, h: 300.0, cross: .Center }, { mut u =>
+        u.space(kit.Box { h: 14.0 })
+        u.text(w.k.towns[i].name, kit.Font { size: 21.0, weight: kit.STRONG, color: kit.fade(kit.WHITE, 0.9), w: 380.0, align: .Center })
+        u.space(kit.Box { h: 30.0 })
+        u.text("Feels like ${w.deg(r.feels)}", white)
+        u.text(w.deg(r.temp), kit.Font { size: 114.0, weight: kit.STRONG, color: kit.WHITE, spacing: -6.0, line: 122.0, w: kit.FILL, align: .Center })
+        u.row(kit.Box { gap: 8.0, cross: .Center }, { mut u =>
+            u.text(sky_name(r.code, r.light), kit.Font { size: 21.0, color: kit.WHITE })
+            w.picture(mut u, r.code, r.light, 30.0)
+        })
+    })
+    if !r.days.is_empty() { u.col(kit.Box { w: kit.FILL, h: 284.0, pad: kit.Pad { r: 26.0 }, gap: 4.0, main: .End, cross: .End }, { mut u => for (turn, t) in [(0i32, r.days[0].hi), (2i32, r.days[0].lo)] { u.row(kit.Box { gap: 8.0, cross: .Center }, { mut u =>
+        u.icon_turned("tabler-arrow-up", 16.0, kit.fade(kit.WHITE, 0.75), turn)
+        u.text(w.deg(t), kit.Font { size: 16.0, color: kit.fade(kit.WHITE, 0.75) })
+    }) } }) }
+    let old = wall_ms() / 1000 - w.came
+    if old > FRESH + 120 { u.row(kit.Box { w: kit.FILL, h: 288.0, pad: kit.Pad { l: 20.0 }, cross: .End }, { mut u => u.text("From ${when_text(w.came)}", kit.Font { size: kit.T_SMALL, color: kit.fade(kit.WHITE, 0.75) }) }) }
+    u.row(kit.Box { w: kit.FILL, h: kit.FILL, pad: kit.Pad { l: 17.0, t: 317.0, r: 17.0, b: 17.0 }, gap: 14.0 }, { mut u =>
+        w.week(mut u, r)
+        u.col(kit.Box { w: kit.FILL, h: kit.FILL, gap: 14.0 }, { mut u =>
+            w.hours(mut u, r)
+            w.facts(mut u, r)
+        })
+    })
+}
+/// The upper part of the page: colours and clouds for the weather and the time of day.
+priv fn Weather.sky(w: Weather, mut u: kit.Ui, code: i64, light: bool) {
+    let dull = code >= 3
+    let (a, b, c, d) = if !light { if dull { (0xff1b2436u32, 0xff2f3c55u32, 0xff5a6a86u32, 0xff74839bu32) } else { (0xff0a1536u32, 0xff1c3470u32, 0xff5068a8u32, 0xff7c8cbcu32) } } else if dull { (0xff55789cu32, 0xff7d9dbbu32, 0xffb9cad9u32, 0xffd3dde3u32) } else { (0xff0a8ce3u32, 0xff47a6ffu32, 0xffb4d8f6u32, 0xffdde9eau32) }
+    u.keyed("sky")
+    u.open(.Stack, kit.Box { w: kit.FILL, h: 300.0, r: 22.0, clip: true })
+    let wide = u.place().w
+    u.draw_rect(kit.Area { w: wide, h: 127.0 }, 0.0, a, b)
+    u.draw_rect(kit.Area { y: 126.0, w: wide, h: 148.0 }, 0.0, b, c)
+    u.draw_rect(kit.Area { y: 273.0, w: wide, h: 27.0 }, 0.0, c, d)
+    if code >= 1 {
+        let k = if light { 1.0 } else { 0.35 }
+        let clouds = "${w.art}/clouds.png"
+        u.image(clouds, kit.Box { x: -219.0, y: -56.0, w: 578.0, h: 278.0, alpha: 0.9 * k }, .Contain, 0)
+        u.image(clouds, kit.Box { x: wide - 200.0, y: -98.0, w: 699.0, h: 335.0, alpha: k }, .Contain, 0)
+        if dull { u.image(clouds, kit.Box { x: wide * 0.35, y: -150.0, w: 578.0, h: 278.0, alpha: 0.6 * k }, .Contain, 0) }
+    }
+    u.shut()
+}
+priv fn Weather.week(w: Weather, mut u: kit.Ui, r: Report) needs { Sys, std.Unsafe } {
+    let low: f64 = 1000.0
+    let high: f64 = -1000.0
+    for d in r.days {
+        low = low.min(d.lo)
+        high = high.max(d.hi)
+    }
+    let span = (high - low).max(1.0)
+    u.card(kit.Box { w: 318.0, h: kit.FILL, r: 10.0, pad: kit.pad2(18.0, 10.0), main: .Between }, { mut u => for i in 0..r.days.len() {
+        let d = r.days[i]
+        u.row(kit.Box { w: kit.FILL, h: 28.0, cross: .Center }, { mut u =>
+            let font = kit.Font { size: 15.0, w: 52.0 }
+            let day = std.time.weekday_long(std.time.weekday(civil(d.at, r.offset).date))
+            u.text(if i == 0 { "Today" } else { day[0..3].clone() }, font)
+            w.picture(mut u, d.code, true, 26.0)
+            u.text(if d.rain >= 20.0 { "${d.rain.to_i64()}%" } else { "" }, kit.Font { size: 12.0, color: 0xff2f8ef0, w: 40.0, align: .Center })
+            u.text(w.deg(d.lo), kit.Font { size: 15.0, color: kit.TEXT_MUTED, w: 34.0, align: .End })
+            u.space(kit.Box { w: 9.0 })
+            w.span_bar(mut u, (d.lo - low) / span, (d.hi - low) / span, if i == 0 { ((r.temp - low) / span).clamp(0.0, 1.0) } else { -1.0 })
+            u.text(w.deg(d.hi), kit.Font { size: 15.0, w: 34.0, align: .End })
+        })
+    } })
+}
+priv fn Weather.hours(w: Weather, mut u: kit.Ui, r: Report) needs { Sys, std.Unsafe } {
+    u.keyed("hours")
+    u.open_card(kit.Box { w: kit.FILL, h: 116.0, r: 10.0, pad: kit.pad2(14.0, 10.0) })
+    let n = std.num.min(((u.place().w - 28.0).max(0.0) / 48.0).floor().to_u64(), r.hours.len())
+    u.row(kit.Box { w: kit.FILL, h: kit.FILL, main: .Between }, { mut u => for i in 0..n {
+        let h = r.hours[i]
+        u.col(kit.Box { w: 48.0, h: kit.FILL, main: .Between, cross: .Center }, { mut u =>
+            u.text(if i == 0 { "Now" } else { clock_at(h.at, r.offset) }, kit.Font { size: 13.0, color: kit.TEXT_MUTED })
+            w.picture(mut u, h.code, h.light, 28.0)
+            if h.rain >= 20.0 { u.text("${h.rain.to_i64()}%", kit.Font { size: 11.0, line: 12.0, color: 0xff2f8ef0 }) } else { u.space(kit.Box { h: 12.0 }) }
+            u.text(w.deg(if i == 0 { r.temp } else { h.temp }), kit.Font { size: 15.0 })
+        })
+    } })
+    u.shut()
+}
+/// Where a day's temperatures lie within the week's, from yellow for the coldest to orange for the
+/// warmest; `now` is a dot, unless negative.
+priv fn Weather.span_bar(_w: Weather, mut u: kit.Ui, from: f64, to: f64, now: f64) {
+    u.keyed("bar")
+    u.open(.Stack, kit.Box { w: kit.FILL, h: 6.0, r: 3.0, bg: 0x1a000000 })
+    let wide = u.place().w
+    let x = from * wide
+    let len = ((to - from) * wide).max(6.0)
+    x = x.min((wide - len).max(0.0))
+    // Round ends, and thin slices between them.
+    let (cold, warm) = (0xffffd500u32, 0xffff8000u32)
+    u.draw_rect(kit.Area { x, w: 6.0, h: 6.0 }, 3.0, kit.mix(cold, warm, from), kit.mix(cold, warm, from))
+    u.draw_rect(kit.Area { x: x + len - 6.0, w: 6.0, h: 6.0 }, 3.0, kit.mix(cold, warm, to), kit.mix(cold, warm, to))
+    let n = ((len - 6.0) / 6.0).ceil().to_u64()
+    let step = (len - 6.0) / (n.to_f64()).max(1.0)
+    for k in 0..n {
+        let c = kit.mix(cold, warm, from + (to - from) * (k.to_f64() + 0.5) / n.to_f64())
+        u.draw_rect(kit.Area { x: x + 3.0 + k.to_f64() * step, w: step + 0.5, h: 6.0 }, 0.0, c, c)
+    }
+    if now >= 0.0 { u.draw_rect(kit.Area { x: (now * wide - 3.0).clamp(0.0, (wide - 6.0).max(0.0)), w: 6.0, h: 6.0 }, 3.0, kit.TEXT, kit.TEXT) }
+    u.shut()
+}
+/// Four small cards about today.
+priv fn Weather.facts(w: Weather, mut u: kit.Ui, r: Report) {
+    // Before the sun sets, that is what comes next.
+    let up = r.light
+    let mile: f64 = if w.k.fahrenheit { 1.609 } else { 1.0 }
+    let unit = if w.k.fahrenheit { "mph" } else { "km/h" }
+    let uv = r.uv.round().to_i64()
+    let burn = if uv < 3 { "Low" } else if uv < 6 { "Moderate" } else if uv < 8 { "High" } else { "Very high" }
+    let damp = r.damp.round().to_i64()
+    let (rise, set) = (clock_at(r.rise, r.offset), clock_at(r.set, r.offset))
+    u.col(kit.Box { w: kit.FILL, h: kit.FILL, gap: 10.0 }, { mut u =>
+        u.row(kit.Box { w: kit.FILL, h: kit.FILL, gap: 10.0 }, { mut u =>
+            fact(mut u, "Humidity", if damp < 35 { "Dry" } else if damp < 65 { "Pleasant" } else { "Damp" }, "$damp%")
+            fact(mut u, "Wind", "Gusts ${(r.gust / mile).round().to_i64()}", "${(r.wind / mile).round().to_i64()} $unit")
+        })
+        u.row(kit.Box { w: kit.FILL, h: kit.FILL, gap: 10.0 }, { mut u =>
+            fact(mut u, "UV Index", burn, "$uv")
+            if up { fact(mut u, "Sunset", "Rose $rise", set) } else { fact(mut u, "Sunrise", "Set $set", rise) }
+        })
+    })
+}
+priv fn fact(mut u: kit.Ui, name: str, note: str, value: str) {
+    u.card(kit.Box { w: kit.FILL, h: kit.FILL, r: 10.0, pad: kit.pad2(12.0, 6.0) }, { mut u => u.row(kit.Box { w: kit.FILL, h: kit.FILL, cross: .Center }, { mut u =>
+        u.col(kit.Box { w: kit.FILL, gap: 1.0 }, { mut u =>
+            u.text(name, kit.Font { size: 13.0, w: kit.FILL })
+            u.text(note, kit.Font { size: 12.0, color: kit.TEXT_MUTED, w: kit.FILL })
+        })
+        u.text(value, kit.Font { size: 17.0, weight: kit.STRONG })
+    }) })
+}
+
+priv fn Weather.add_dialog(mut w: Weather, mut u: kit.Ui) needs { Sys, std.Unsafe } {
+    let took: i64 = -1
+    let shut = u.dialog("Add City", "", 460.0, { mut u =>
+        let e = u.field("find", mut w.find, kit.Field { hint: "Search for a city", kind: .Search, focus: true, h: 50.0 })
+        if e.changed { u.timer(T_LOOK, u.now + 300 * MS) }
+        if e.entered && !w.found.is_empty() && w.look.pid == 0 { took = 0 }
+        u.scroll("found", kit.Box { w: kit.FILL, h: 290.0, gap: 6.0, pad: kit.pad(3.0) }, { mut u =>
+            for i in 0..w.found.len() { if place_row(mut u, w.found[i], i) { took = i.to_i64() } }
+            if w.found.is_empty() && w.find.trim().len() > 1 { u.row(kit.Box { w: kit.FILL, h: 120.0, main: .Center, cross: .Center }, { mut u => u.text(if w.look.pid != 0 { "Searching…" } else { "Nothing found" }, kit.Font { color: kit.TEXT_MUTED }) }) }
+        })
+    })
+    if took >= 0 { w.add(mut u, took.to_u64()) }
+    if shut || took >= 0 { w.adding = false }
+}
+/// A row of its own key, because cities share names.
+priv fn place_row(mut u: kit.Ui, t: Town, i: u64) -> bool {
+    u.keyed("place$i")
+    u.open(.Col, kit.Box { w: kit.FILL })
+    let hit = u.item(t.name, t.area, "", false, { mut _u => () })
+    u.shut()
+    hit
+}

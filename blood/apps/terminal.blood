@@ -199,6 +199,14 @@ priv fn Term.body(mut t: Term, mut u: kit.Ui) needs { Sys, std.Unsafe } {
     let ch = (t.size * 1.32).floor()
     let touch = u.touch()
     u.point(kit.BEAM)
+    let drop = u.drops(kit.FILES)
+    if drop.over { u.outline(kit.ACCENT, 2.0) }
+    if drop.done {
+        // Their names, quoted for a shell.
+        let names = ""
+        for p in paths_in(drop.text) { names.push("'${p.replace("'", "'\\''")}' ") }
+        t.insert(mut u, names)
+    }
     let at = u.place()
     if at.w > 0.0 {
         let w = kit.imax(((at.w - 2.0 * PAD_X) / cw).floor().to_i32(), 2)
@@ -323,12 +331,18 @@ priv fn Term.another(t: Term) needs { Sys, std.Unsafe } { kit.launch([own_path()
 /// The folder the shell is in.
 priv fn Term.folder(t: Term) -> str needs { Sys } { (try std.sys.Fs.read_link("/proc/${t.pid}/cwd")).ok() ?? env("HOME") }
 
+/// Types text for the user.
+priv fn Term.insert(mut t: Term, mut u: kit.Ui, raw: str) needs { Sys, std.Unsafe } {
+    let text = raw.replace("\r\n", "\r").replace("\n", "\r").replace("\x1b", "")
+    t.say(mut u, if t.s.brackets { "\x1b[200~$text\x1b[201~" } else { text })
+}
+
 priv fn Term.keys(mut t: Term, mut u: kit.Ui) needs { Sys, std.Unsafe } {
     let act = u.input.act
     if act is .Text {
-        let text = u.input.text.replace("\r\n", "\r").replace("\n", "\r").replace("\x1b", "")
+        let text = u.input.text.clone()
         u.input.act = .None
-        t.say(mut u, if t.s.brackets { "\x1b[200~$text\x1b[201~" } else { text })
+        t.insert(mut u, text)
         return
     }
     if !(act is .Key) { return }
