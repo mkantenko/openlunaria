@@ -2,7 +2,12 @@
 namespace kit
 
 @derive(Copy, Eq)
-pub enum Family { Sans, Mono }
+pub enum Family {
+    Sans
+    Mono
+    /// Letters of an old pocket calculator.
+    Display
+}
 
 /// How a piece of text is set, in pixels.
 @derive(Copy, Eq)
@@ -74,6 +79,7 @@ fn style_name(weight: i32) -> str { if weight >= 700 { "bold" } else if weight >
 
 fn main_file(mut f: Fonts, t: Type) -> str needs { Sys, std.Unsafe } {
     if t.family is .Sans && !f.assets.is_empty() { return "${f.assets}/fonts/DMSans-VF.ttf" }
+    if t.family is .Display { return "${f.assets}/fonts/Jersey10-Regular.ttf" }
     let key = if t.family is .Sans { "DM Sans:${style_name(t.weight)}" } else { "JetBrains Mono:${style_name(t.weight)}" }
     if f.files.lookup(key) is .Some(p) { return p }
     let path = find_file(key)
@@ -112,7 +118,7 @@ fn sticks(ch: u32) -> bool {
     ch == 0x200d || ch == 0x20e3 || (ch >= 0xfe00 && ch <= 0xfe0f) || (ch >= 0x0300 && ch <= 0x036f) || (ch >= 0x1f3fb && ch <= 0x1f3ff) || (ch >= 0xe0020 && ch <= 0xe007f)
 }
 /// Pictures rather than letters, unless the text asks otherwise.
-fn emoji(ch: u32) -> bool { ch >= 0x1f000 && ch <= 0x1faff || ch >= 0x2600 && ch <= 0x27bf && ch != 0x2713 && ch != 0x2715 }
+fn emoji(ch: u32) -> bool { ch >= 0x1f000 && ch <= 0x1faff || ch >= 0x2600 && ch <= 0x27bf && ch != 0x2713 && ch != 0x2715 || ch == 0x2b50 || ch == 0x2b55 }
 
 fn face_for(mut f: Fonts, main: u32, ch: u32, t: Type) -> u32 needs { Sys, std.Unsafe } {
     if main != 0xffffffff && !emoji(ch) && Ft.char_index(f.faces[main.to_u64()].ft, ch.to_u64()) != 0 { return main }
@@ -131,7 +137,7 @@ fn face_for(mut f: Fonts, main: u32, ch: u32, t: Type) -> u32 needs { Sys, std.U
 fn type_seed(t: Type) -> u64 {
     let k = (t.size * 64.0).round().to_u64() << 20
     k |= (t.weight.to_u64() & 0xfff) << 4
-    k |= if t.family is .Mono { 1u64 } else { 0u64 }
+    k |= match t.family { .Sans => 0u64, .Mono => 1u64, .Display => 2u64 }
     k.wrapping_mul(0x9e3779b97f4a7c15).wrapping_add((t.spacing * 256.0).round().to_i64().to_u64())
 }
 

@@ -24,8 +24,8 @@ priv fn Pins.load(mut p: Pins) -> bool needs { Sys } {
     !same
 }
 pub fn Pins.read(mut p: Pins) -> bool needs { Sys } {
-    let events = std.bytes.Bytes.new()
-    let _ = drain(p.fd, mut events)
+    let events: Vec<u8> = []
+    let _ = kit.drain(p.fd, mut events)
     p.load()
 }
 pub fn Pins.toggle(mut p: Pins, id: str) needs { Sys } {

@@ -15,7 +15,7 @@ fn Shell.switch_by(mut s: Shell, mut u: kit.Ui, by: i64) needs { Sys } {
         s.preview = Preview {}
         s.switcher = Switcher { wins: all, on: true }
         // A quick tap switches without showing anything.
-        u.timer(T_SWITCHER, now_ns() + 120 * MS)
+        u.timer(T_SWITCHER, kit.now_ns() + 120 * MS)
     }
     let n = s.switcher.wins.len().to_i64()
     s.switcher.at = ((s.switcher.at.to_i64() + by + n) % n).to_u64()

@@ -97,7 +97,7 @@ priv fn Session.notify(mut s: Session, m: dbus.Msg) -> u32 needs { Sys, std.Unsa
     let wait = m.arg(7).int()
     if n.title.is_empty() { n.title = n.app.clone() }
     if !s.quiet || n.urgent {
-        n.until = if wait == 0 || wait < 0 && n.urgent { NEVER } else { now_ns() + (if wait > 0 { wait.to_u64() } else { 5000 }) * 1000000 }
+        n.until = if wait == 0 || wait < 0 && n.urgent { NEVER } else { kit.now_ns() + (if wait > 0 { wait.to_u64() } else { 5000 }) * 1000000 }
     }
     if n.transient && n.until == 0 { return id }
     s.notices.retain({ x => x.id != id })

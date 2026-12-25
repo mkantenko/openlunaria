@@ -3,7 +3,7 @@ namespace bloodshell
 
 pub struct Compositor {
     fd: i32 = -1
-    inbuf: std.bytes.Bytes
+    inbuf: Vec<u8>
     layout: u64 = 0
     /// What the taskbar calls each layout.
     layouts: Vec<str>
@@ -13,26 +13,26 @@ pub struct Compositor {
 pub enum Wish { Launcher, Notices, Controls, Power, Lock, SwitchNext, SwitchPrev, SwitchDone, SwitchCancel }
 
 pub fn Compositor.open() -> Compositor needs { Sys, std.Unsafe } {
-    let c = Compositor { fd: dial(env("LUNARIA_SOCKET")), inbuf: std.bytes.Bytes.new(), layouts: [] }
+    let c = Compositor { fd: dial(env("LUNARIA_SOCKET")), inbuf: [], layouts: [] }
     c.ask("{\"cmd\":\"subscribe\"}")
     c.ask("{\"cmd\":\"layout_get\"}")
     c
 }
 /// Sends one request. They are short and rare, so the socket always has room.
-priv fn Compositor.ask(c: Compositor, line: str) needs { C } {
+priv fn Compositor.ask(c: Compositor, line: str) needs { Sys } {
     // MSG_NOSIGNAL | MSG_DONTWAIT
     if c.fd >= 0 { let _ = C.send(c.fd, "$line\n", 0x4040) }
 }
-pub fn Compositor.action(c: Compositor, name: str) needs { C } { c.ask("{\"cmd\":\"action\",\"name\":${std.json.encode(name)}}") }
-pub fn Compositor.next_layout(c: Compositor) needs { C } { c.ask("{\"cmd\":\"layout_next\"}") }
-pub fn Compositor.screenshot(c: Compositor, path: str) needs { C } { c.ask("{\"cmd\":\"screenshot\",\"path\":${std.json.encode(path)}}") }
+pub fn Compositor.action(c: Compositor, name: str) needs { Sys } { c.ask("{\"cmd\":\"action\",\"name\":${std.json.encode(name)}}") }
+pub fn Compositor.next_layout(c: Compositor) needs { Sys } { c.ask("{\"cmd\":\"layout_next\"}") }
+pub fn Compositor.screenshot(c: Compositor, path: str) needs { Sys } { c.ask("{\"cmd\":\"screenshot\",\"path\":${std.json.encode(path)}}") }
 pub fn Compositor.short_layout(c: Compositor) -> str { c.layouts.get_cloned(c.layout) ?? "" }
 
 /// Reads what arrived and answers the user's wishes, oldest first. `fd` is -1 afterwards when the compositor left.
 pub fn Compositor.read(mut c: Compositor) -> Vec<Wish> needs { Sys, std.Unsafe } {
     let out: Vec<Wish> = []
-    let alive = drain(c.fd, mut c.inbuf)
-    let buf = std.mem.replace(mut c.inbuf, std.bytes.Bytes.new())
+    let alive = kit.drain(c.fd, mut c.inbuf)
+    let buf = std.mem.replace(mut c.inbuf, [])
     let from: u64 = 0
     for i in 0..buf.len() {
         if buf.view_of()[i] != 10 { continue }
@@ -46,7 +46,7 @@ pub fn Compositor.read(mut c: Compositor) -> Vec<Wish> needs { Sys, std.Unsafe }
     }
     out
 }
-priv fn Compositor.line(mut c: Compositor, line: [u8]) -> Option<Wish> needs { C } {
+priv fn Compositor.line(mut c: Compositor, line: [u8]) -> Option<Wish> needs { Sys } {
     try {
         let j = std.json.Cursor.new(line)
         let event = j.str_or("event", "")?

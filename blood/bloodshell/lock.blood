@@ -31,7 +31,7 @@ fn Shell.refuse(mut s: Shell, why: str) {
 /// The password check has ended.
 fn Shell.checked(mut s: Shell, mut u: kit.Ui) needs { Sys, std.Unsafe } {
     let v = verdict(s.lock.checking)
-    s.lock.checking = Child {}
+    s.lock.checking = kit.Child {}
     match v {
         .Right => if s.lock.ready { s.end_lock(mut u) } else { s.lock.opened = s.lock.on }
         .Wrong => s.refuse("Incorrect password")
@@ -84,9 +84,9 @@ fn Shell.draw_lock(mut s: Shell, mut u: kit.Ui, win: u32) needs { Sys, std.Unsaf
     // Nobody can see what is open, so there is no way to end the session from here without a restart.
     if t.clicked { u.open_menu("ways", ["Suspend", "Restart", "Power Off"], at.x + at.w - 180.0, at.y - 134.0) }
     match u.picked("ways") {
-        0 => launch(["systemctl", "suspend"], "")
-        1 => launch(["systemctl", "reboot"], "")
-        2 => launch(["systemctl", "poweroff"], "")
+        0 => kit.launch(["systemctl", "suspend"], "")
+        1 => kit.launch(["systemctl", "reboot"], "")
+        2 => kit.launch(["systemctl", "poweroff"], "")
         _ => ()
     }
     u.shut()
@@ -97,7 +97,7 @@ fn Shell.draw_password(mut s: Shell, mut u: kit.Ui) needs { Sys, std.Unsafe } {
     // Shaken once for every refusal.
     let k = if s.lock.fails > 0 { u.enter("shake${s.lock.fails}", 1.0, 0.0, 500) } else { 0.0 }
     let red = u.ease("red", if wrong { 1.0 } else { 0.0 }, kit.FAST)
-    u.open(.Row, kit.Box { w: 416.0, h: 56.0, x: (k * 22.0).sin() * 14.0 * k, r: 28.0, bg: kit.mix(kit.fade(NAVY, 0.52), 0xa6b3261e, red), line: white(0.36), pad: kit.Pad { l: 12.0, r: 8.0 }, cross: .Center })
+    u.open(.Row, kit.Box { w: 416.0, h: 56.0, x: (k * 22.0).sin() * 14.0 * k, r: 28.0, bg: kit.mix(kit.fade(NAVY, 0.52), 0xa6b3261e, red), line: white(0.36), pad: kit.Pad { l: 24.0, r: 20.0 }, cross: .Center })
     if s.lock.checking.pid != 0 { u.text("Checking…", kit.Font { size: 19.0, weight: kit.REGULAR, color: white(0.6) }) } else {
         let hint = if s.lock.note.is_empty() { "Enter password" } else { s.lock.note.clone() }
         let e = u.field("password", mut s.lock.typed, kit.Field { hint, kind: .Password, size: 19.0, h: 54.0, focus: true, bare: true })

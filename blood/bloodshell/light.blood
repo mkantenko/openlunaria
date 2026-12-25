@@ -33,8 +33,8 @@ pub fn Light.present(l: Light) -> bool { l.max > 0 }
 pub fn Light.fraction(l: Light) -> f64 { if l.max > 0 { l.now.to_f64() / l.max.to_f64() } else { 0.0 } }
 /// The kernel reported a change; true when the level is another one.
 pub fn Light.read(mut l: Light) -> bool needs { Sys } {
-    let events = std.bytes.Bytes.new()
-    let _ = drain(l.fd, mut events)
+    let events: Vec<u8> = []
+    let _ = kit.drain(l.fd, mut events)
     let was = l.now
     l.now = l.level()
     l.now != was

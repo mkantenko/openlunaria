@@ -110,7 +110,7 @@ fn writing(mut s: State, mut u: kit.Ui) needs { kit.Sys, std.Unsafe } {
         let _ = u.field("find", mut s.find, kit.Field { hint: "Search", kind: .Search })
         let _ = u.field("secret", mut s.secret, kit.Field { hint: "Password", kind: .Password })
         for size in [12.0f64, 14.0, 18.0, 21.0, 32.0] { u.text("Hamburgefonstiv 0123 $size", kit.Font { size }) }
-        u.text("let mono = \"JetBrains Mono\" // != -> =>", kit.Font { mono: true, size: 15.0 })
+        u.text("let mono = \"JetBrains Mono\" // != -> =>", kit.Font { family: .Mono, size: 15.0 })
         let _ = u.editor("note", mut s.note, "Write something", kit.Font {}, kit.Box { w: kit.FILL, h: kit.FILL, bg: kit.SURFACE, r: kit.R_CARD, pad: kit.pad(14.0) })
     })
 }

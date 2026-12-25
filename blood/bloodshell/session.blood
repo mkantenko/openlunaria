@@ -49,7 +49,7 @@ priv fn Session.answer(mut s: Session, ask: SessionAsk, v: dbus.Value) needs { S
         .Position(name) => for p in mut s.players {
             if p.name == name {
                 p.position = v.int()
-                p.seen = now_ns()
+                p.seen = kit.now_ns()
             }
         }
         // DBUS_REQUEST_NAME_REPLY_PRIMARY_OWNER

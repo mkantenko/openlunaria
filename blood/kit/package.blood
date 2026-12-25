@@ -8,6 +8,7 @@ Package {
         symbols: [
             "clock_gettime", "close", "connect", "fcntl", "free", "ftruncate", "getenv", "malloc", "memcpy", "memfd_create", "memset"
             "mmap", "munmap", "open", "pipe2", "poll", "pread", "read", "recvmsg", "sendmsg", "socket", "strlen", "write"
+            "dlsym", "kill", "posix_spawn*", "waitpid"
             "xkb_*", "FT_*", "Fc*", "hb_*"
         ]
         linux: Link { libs: ["xkbcommon", "freetype", "fontconfig", "harfbuzz", "harfbuzz-raster"] }

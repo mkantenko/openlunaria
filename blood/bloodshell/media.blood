@@ -54,7 +54,7 @@ fn Session.add_player(mut s: Session, name: str, owner: str) needs { Sys, std.Un
     s.want(n, .Player(name.clone()))
 }
 fn Session.player_props(mut s: Session, i: u64, v: dbus.Value) needs { Sys, std.Unsafe } {
-    let now = now_ns()
+    let now = kit.now_ns()
     let moved = false
     v.each { k, x => match k {
         "PlaybackStatus" => {
@@ -108,7 +108,7 @@ fn Session.media_heard(mut s: Session, msg: dbus.Msg) needs { Sys, std.Unsafe } 
         if s.players[i].owner != msg.sender { continue }
         if msg.member == "Seeked" {
             s.players[i].position = msg.arg(0).int()
-            s.players[i].seen = now_ns()
+            s.players[i].seen = kit.now_ns()
         } else { s.player_props(i, msg.arg(1)) }
         // One program can have several names, but then its signals fit them all.
     }
@@ -122,6 +122,6 @@ pub fn Session.seek(mut s: Session, i: u64, f: f64) needs { Sys, std.Unsafe } {
     let to = (s.players[i].length.to_f64() * f).to_i64()
     if !s.players[i].can_seek || s.players[i].length <= 0 || s.players[i].track.is_empty() { return }
     s.players[i].position = to
-    s.players[i].seen = now_ns()
+    s.players[i].seen = kit.now_ns()
     let _ = s.bus.call(player_at(s.players[i].name), "SetPosition", [.Path(s.players[i].track.clone()), .I64(to)])
 }

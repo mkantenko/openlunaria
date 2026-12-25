@@ -50,12 +50,12 @@ fn Shell.draw_controls(mut s: Shell, mut u: kit.Ui) needs { Sys, std.Unsafe } {
 }
 fn Shell.open_app(mut s: Shell, name: str) needs { Sys, std.Unsafe } {
     s.goal = .None
-    launch(["lunaria-app", name.clone()], "")
+    kit.launch(["lunaria-app", name.clone()], "")
 }
 /// Saves the screen to the pictures folder once the control centre has gone.
 fn Shell.take_screenshot(mut s: Shell, mut u: kit.Ui) needs { Sys, std.Unsafe } {
     s.goal = .None
-    u.timer(T_SCREENSHOT, now_ns() + 400 * MS)
+    u.timer(T_SCREENSHOT, kit.now_ns() + 400 * MS)
 }
 fn Shell.save_screenshot(mut s: Shell) needs { Sys, std.Unsafe } {
     let dir = "${env("HOME")}/Pictures/Screenshots"

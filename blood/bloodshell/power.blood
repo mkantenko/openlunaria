@@ -13,8 +13,8 @@ const CHOICES: [(str, str, f64, str, str); 4] = [
 fn Shell.choose(mut s: Shell, mut u: kit.Ui, i: u64) needs { Sys, std.Unsafe } {
     s.goal = .None
     match i {
-        0 => launch(["systemctl", "poweroff"], "")
-        1 => launch(["systemctl", "reboot"], "")
+        0 => kit.launch(["systemctl", "poweroff"], "")
+        1 => kit.launch(["systemctl", "reboot"], "")
         2 => s.comp.action("quit")
         _ => s.start_lock(mut u)
     }

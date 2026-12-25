@@ -13,6 +13,7 @@ pub struct Win {
 }
 
 /// A picture of a window on its way: the frame object, the buffer it is copied into and the size to shrink it to.
+@derive(Copy)
 pub struct Shot {
     win: u32
     tw: i32, th: i32
@@ -194,7 +195,7 @@ priv fn Windows.frame_event(mut w: Windows, mut u: kit.Ui, i: u64, op: u32, mut 
         u.set_pixels(shot_name(w.shots[i].win), x, y, shrink_shot(w.shots[i], x, y))
     }
     w.end_frame(mut u, i)
-    if ready && w.shots[i].live { w.shots[i].again = now_ns() + SHOT_GAP } else {
+    if ready && w.shots[i].live { w.shots[i].again = kit.now_ns() + SHOT_GAP } else {
         w.drop_buffer(mut u, i)
         let _ = try w.shots.remove(i)
         w.start_shots(mut u)
@@ -261,7 +262,7 @@ priv fn shrink_shot(s: Shot, w: i32, h: i32) -> Vec<u32> needs { std.Unsafe } {
             let sy = std.num.min(((y * ny + j) * s.h) / (h * ny), s.h - 1)
             for i in 0..nx {
                 let sx = std.num.min(((x * nx + i) * s.w) / (w * nx), s.w - 1)
-                let c = rd32(s.buf.p + (sy * s.stride + sx * 4).to_u64())
+                let c = kit.rd32(s.buf.p + (sy * s.stride + sx * 4).to_u64())
                 a += c >> 24
                 r += c >> 16 & 255
                 g += c >> 8 & 255

@@ -132,11 +132,11 @@ fn Shell.draw_item(mut s: Shell, mut u: kit.Ui, i: u64, cell: f64, tell: u32, sc
         s.preview.next_x = middle
         s.preview.next_screen = screen
         // Going along the icons changes the card at once; the first one waits a little.
-        u.timer(T_PREVIEW, now_ns() + (if s.preview.id.is_empty() { 400 } else { 30 }) * MS)
+        u.timer(T_PREVIEW, kit.now_ns() + (if s.preview.id.is_empty() { 400 } else { 30 }) * MS)
     } else if !t.hover && s.preview.next == id && !(u.input.act is .None) {
         s.preview.next = ""
         u.cancel(T_PREVIEW)
-        if !s.preview.menu { u.timer(T_PREVIEW_END, now_ns() + 250 * MS) }
+        if !s.preview.menu { u.timer(T_PREVIEW_END, kit.now_ns() + 250 * MS) }
     }
 }
 
@@ -203,7 +203,7 @@ fn Shell.draw_preview(mut s: Shell, mut u: kit.Ui) needs { Sys, std.Unsafe } {
     let inside = pointer_on(u)
     if inside != s.preview.inside {
         s.preview.inside = inside
-        if inside { u.cancel(T_PREVIEW_END) } else { u.timer(T_PREVIEW_END, now_ns() + (if menu { 600 } else { 250 }) * MS) }
+        if inside { u.cancel(T_PREVIEW_END) } else { u.timer(T_PREVIEW_END, kit.now_ns() + (if menu { 600 } else { 250 }) * MS) }
     }
     if menu { s.draw_menu(mut u) } else { for w in s.preview_wins(u) { s.draw_thumb(mut u, w) } }
     u.shut()
@@ -266,7 +266,7 @@ fn Shell.draw_player(mut s: Shell, mut u: kit.Ui) needs { Sys, std.Unsafe } {
         s.goal = .None
         return
     }
-    let now = now_ns()
+    let now = kit.now_ns()
     let at = s.session.players[p].position_at(now)
     let long = s.session.players[p].length
     // The next second of the track, not of the clock.
@@ -329,16 +329,16 @@ fn Shell.draw_player(mut s: Shell, mut u: kit.Ui) needs { Sys, std.Unsafe } {
 fn Shell.settle_art(mut s: Shell) needs { Sys, std.Unsafe } {
     let from = if s.session.player() is .Some(p) { s.session.players[p].art.clone() } else { "" }
     if from == s.art.from || s.art.loading.pid != 0 { return }
-    if s.art.from.starts_with("http") { try { std.sys.Fs.remove(art_file(s.art.from))? } catch { std.sys.IoError { .. } => {} } }
+    if s.art.from.starts_with("http") { try { std.sys.Fs.remove(art_file(s.art.from))? } catch { std.sys.IoError { .. } => log("could not remove an old cover") } }
     s.art.from = from.clone()
     s.art.file = ""
     if after(from, "file://") is .Some(path) { std.enc.push_percent_decode_lossy(mut s.art.file, path) } else if from.starts_with("http://") || from.starts_with("https://") {
-        s.art.loading = start(["curl", "-sfL", "--proto", "=http,https", "--max-time", "15", "--max-filesize", "8000000", "-o", art_file(from), from], [])
+        s.art.loading = kit.start(["curl", "-sfL", "--proto", "=http,https", "--max-time", "15", "--max-filesize", "8000000", "-o", art_file(from), from], [])
     }
 }
 priv fn art_file(from: str) -> str needs { Sys } { "${env("XDG_RUNTIME_DIR")}/lunaria-art-${std.hash.xxh64(from, 0)}" }
 fn Shell.art_loaded(mut s: Shell) needs { Sys, std.Unsafe } {
-    let ok = finish(s.art.loading) == 0
-    s.art.loading = Child {}
+    let ok = kit.finish(s.art.loading) == 0
+    s.art.loading = kit.Child {}
     if ok { s.art.file = art_file(s.art.from) }
 }

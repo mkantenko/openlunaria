@@ -54,7 +54,7 @@ pub struct Font {
     weight: i32 = 500
     /// 0 uses `Ui.ink`.
     color: u32 = 0
-    mono: bool = false
+    family: Family = .Sans
     /// Most lines to break it into; 0 is any number. One line is cut with an ellipsis.
     lines: u32 = 1
     align: Align = .Start
@@ -405,6 +405,12 @@ pub fn Ui.pressed(mut u: Ui, code: u32, ctrl: bool) -> bool {
 }
 /// Text typed in this pass, for programs that handle the keyboard themselves.
 pub fn Ui.typed(u: Ui) -> str { if u.input.act is .Key || u.input.act is .Text { u.input.text.clone() } else { "" } }
+/// Wheel steps over the box being built, down is positive, and uses them up. For boxes that don't scroll.
+pub fn Ui.wheel_steps(mut u: Ui) -> i32 {
+    if !(u.input.act is .Scroll) || u.hot != u.nodes[u.top().to_u64()].id || u.input.dy == 0.0 { return 0 }
+    u.input.act = .None
+    if u.input.dy > 0.0 { 1 } else { -1 }
+}
 /// Pointer shape while over the box being built, one of the `WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_` values.
 pub fn Ui.point(mut u: Ui, shape: u32) {
     let id = u.nodes[u.top().to_u64()].id
@@ -517,7 +523,7 @@ fn eased(m: Mem, now: u64, ms: u32) -> f64 {
 
 // ---- layout ----
 
-fn type_of(f: Font, k: f64) -> Type { Type { family: if f.mono { .Mono } else { .Sans }, size: f.size * k, weight: f.weight, spacing: f.spacing * k } }
+fn type_of(f: Font, k: f64) -> Type { Type { family: f.family, size: f.size * k, weight: f.weight, spacing: f.spacing * k } }
 fn line_height(f: Font) -> f64 { if f.line > 0.0 { f.line } else { (f.size * 1.302).ceil() } }
 
 fn limit(v: f64, lo: f64, hi: f64) -> f64 { (if hi > 0.0 { v.min(hi) } else { v }).max(lo) }
@@ -796,9 +802,8 @@ fn Ui.emit_text(mut u: Ui, mut out: Vec<Op>, base: Op, v: Node, k: f64) needs { 
     let t = v.text.to_u64() - 1
     let f = u.texts[t].font
     let tall = line_height(f)
-    // DM Sans and JetBrains Mono, as parts of the size.
-    let up: f64 = if f.mono { 1.02 } else { 0.992 }
-    let down: f64 = if f.mono { 0.3 } else { 0.31 }
+    // Ascent and descent of the fonts, as parts of the size.
+    let (up, down) = match f.family { .Sans => (0.992f64, 0.31f64), .Mono => (1.02f64, 0.3f64), .Display => (0.804f64, 0.268f64) }
     for n in 0..u.texts[t].lines.len() {
         let text = u.texts[t].lines[n].clone()
         if text.is_empty() { continue }

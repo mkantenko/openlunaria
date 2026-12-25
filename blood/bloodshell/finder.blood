@@ -21,7 +21,7 @@ fn Launcher.search(mut l: Launcher) {
 fn Shell.launch_shown(mut s: Shell, i: u64) needs { Sys, std.Unsafe } {
     if i >= s.launcher.shown.len() { return }
     let n = s.launcher.shown[i]
-    launch(s.launcher.apps[n].command([]), s.launcher.apps[n].dir)
+    kit.launch(s.launcher.apps[n].command([]), s.launcher.apps[n].dir)
     s.goal = .None
 }
 fn Shell.app_icon(mut s: Shell, u: kit.Ui, n: u64, size: f64) -> str needs { Sys } {

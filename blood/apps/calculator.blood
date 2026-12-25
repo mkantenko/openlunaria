@@ -1,0 +1,145 @@
+/// The calculator: a green display above a keypad, worked with the mouse or the keyboard.
+namespace apps
+
+priv struct Calc {
+    /// The left operand and the operation waiting for the right one; 0 when there is none.
+    acc: f64 = 0.0
+    op: u8 = 0
+    entry: str = "0"
+    /// `entry` is a result: the next digit starts a new number.
+    fresh: bool = true
+    error: bool = false
+}
+
+/// Twelve digits, as many as fit the display.
+priv fn show(v: f64) -> str needs { C } {
+    if !(v.abs() < 1.0e300) { return "Error" }
+    let buf: Vec<u8> = Vec.filled(40, 0)
+    let n = C.snprintf(mut buf.items.slice_mut(0, 40), 40, c"%.12g", v)
+    let s = std.text.from_utf8_lossy(buf.view_of()[0..n.to_u64()])
+    if s.len() <= 14 { return if s == "-0" { "0" } else { s } }
+    let m = C.snprintf(mut buf.items.slice_mut(0, 40), 40, c"%.6e", v)
+    std.text.from_utf8_lossy(buf.view_of()[0..m.to_u64()])
+}
+priv fn value(s: str) -> f64 { std.num.parse_f64(s) ?? 0.0 }
+priv fn apply(a: f64, op: u8, b: f64) -> f64 { match op { '+' => a + b, '-' => a - b, '*' => a * b, '/' => a / b, _ => b } }
+priv fn sign(op: u8) -> str { match op { '+' => "+", '-' => "−", '*' => "×", '/' => "÷", _ => "" } }
+
+priv fn Calc.settle(mut c: Calc, v: f64) needs { C } {
+    c.entry = show(v)
+    c.error = c.entry == "Error"
+    c.fresh = true
+}
+/// One key: a digit, '.', an operator, '=', 'n' to negate, 'b' for backspace, 'e' for CE, 'c' for C.
+priv fn Calc.press(mut c: Calc, k: u8) needs { C } {
+    match k {
+        'c' => c = Calc {}
+        'e' => {
+            if c.error { c = Calc {} }
+            c.entry = "0"
+            c.fresh = true
+        }
+        'b' => if c.error { c = Calc {} } else if !c.fresh {
+            let bare = if c.entry.starts_with("-") { 2u64 } else { 1u64 }
+            c.entry = if c.entry.len() > bare { c.entry[0..c.entry.len() - 1].clone() } else { "0" }
+        }
+        'n' => if !c.error && c.entry != "0" { c.entry = if c.entry.starts_with("-") { c.entry[1..c.entry.len()].clone() } else { "-${c.entry}" } }
+        '=' => if !c.error && c.op != 0 {
+            let r = apply(c.acc, c.op, value(c.entry))
+            c.op = 0
+            c.settle(r)
+        }
+        '+' | '-' | '*' | '/' => if !c.error {
+            if c.op == 0 { c.acc = value(c.entry) } else if !c.fresh { c.acc = apply(c.acc, c.op, value(c.entry)) }
+            c.op = k
+            c.settle(c.acc)
+        }
+        _ => {
+            if c.error { c = Calc {} }
+            let d = if k == '.' { "." } else { "${k - '0'}" }
+            if c.fresh {
+                c.entry = if k == '.' { "0." } else { d }
+                c.fresh = false
+            } else if k == '.' && c.entry.contains(".") || c.entry.replace(".", "").replace("-", "").len() >= 12 { return } else { c.entry = if c.entry == "0" && k != '.' { d } else { "${c.entry}$d" } }
+        }
+    }
+}
+
+pub fn calculator() needs { Sys, std.Unsafe } {
+    let u = kit.Ui.new("lunaria-calculator")
+    let c = Calc {}
+    let _ = u.window(kit.Window { title: "Calculator", w: 387, h: 566, min_w: 387, min_h: 566, max_w: 387, max_h: 566 })
+    while true { match move u.next() {
+        .Draw { .. } => draw(mut c, mut u)
+        .Close { .. } | .Quit => return
+        _ => {}
+    } }
+}
+
+priv fn Calc.keyboard(mut c: Calc, mut u: kit.Ui) needs { C } {
+    if u.pressed(kit.KEY_ENTER, false) { c.press('=') }
+    if u.pressed(kit.KEY_BACKSPACE, false) { c.press('b') }
+    if u.pressed(kit.KEY_DELETE, false) { c.press('e') }
+    if u.pressed(kit.KEY_ESCAPE, false) { c.press('c') }
+    for b in std.bytes.of_str(u.typed()) { if b >= '0' && b <= '9' || b == '.' || b == '+' || b == '-' || b == '*' || b == '/' || b == '=' { c.press(b) } else if b == ',' { c.press('.') } }
+}
+
+priv fn draw(mut c: Calc, mut u: kit.Ui) needs { Sys, std.Unsafe } {
+    c.keyboard(mut u)
+    u.window_frame({ mut u => u.panel({ mut u =>
+        u.title_bar({ mut u =>
+            u.space(kit.Box { w: 60.0 })
+            u.bar_title("Calculator", .Center)
+        })
+        u.col(kit.Box { w: kit.FILL, h: kit.FILL, pad: kit.Pad { l: 6.0, r: 6.0, b: 6.0 }, gap: 8.0 }, { mut u =>
+            let lcd = kit.Font { family: .Display, size: 43.0, color: 0xff0b2a05, w: kit.FILL }
+            u.col(kit.Box { w: kit.FILL, h: 132.0, r: kit.R_CARD, bg: 0xffb3d8ac, pad: kit.pad2(18.0, 8.0) }, { mut u =>
+                u.text(if c.op == 0 { "" } else { "${show(c.acc)}${sign(c.op)}" }, lcd)
+                u.spring()
+                lcd.align = .End
+                u.text(c.entry, lcd)
+            })
+            c.keypad(mut u)
+        })
+    }) })
+}
+
+priv fn Calc.keypad(mut c: Calc, mut u: kit.Ui) needs { C } {
+    let keys = "ecb/789*456-123+n0.="
+    // Pictures for the keys that aren't digits: file name and size.
+    let own = "${u.assets()}/apps/calculator"
+    let icons = ["$own/ce.svg", "$own/c.svg", "fluent-backspace-16-filled", "$own/divide.svg", "", "", "", "fluent-emoji-high-contrast-cross-mark", "", "", "", "$own/minus.svg", "", "", "", "$own/plus.svg", "ic-twotone-plus-minus-alt", "", "$own/dot.svg", "$own/equals.svg"]
+    let sizes = [37.0f64, 20.0, 30.0, 19.0, 0.0, 0.0, 0.0, 22.0, 0.0, 0.0, 0.0, 16.0, 0.0, 0.0, 0.0, 21.0, 32.0, 0.0, 8.0, 19.0]
+    for line in 0..5u64 {
+        u.row(kit.Box { w: kit.FILL, h: kit.FILL, gap: 7.0 }, { mut u =>
+            for i in line * 4..line * 4 + 4 {
+                let k = keys.byte(i)
+                u.keyed("key$i")
+                u.open(.Stack, kit.Box { w: kit.FILL, h: kit.FILL, main: .Center, cross: .Center })
+                let t = u.touch()
+                if t.clicked { c.press(k) }
+                let lit = u.ease("lit", if t.down { 0.18 } else if t.hover { 0.08 } else { 0.0 }, kit.FAST)
+                let small = u.ease("small", if t.down { 0.02 } else { 0.0 }, kit.FAST)
+                let at = u.place()
+                let bg = kit.mix(if k == '=' { 0xffff6b00 } else { 0xff382f2b }, kit.WHITE, lit)
+                u.draw_rect(kit.Area { x: at.w * small, y: at.h * small, w: at.w * (1.0 - 2.0 * small), h: at.h * (1.0 - 2.0 * small) }, kit.R_CARD, bg, bg)
+                if k >= '0' && k <= '9' { u.text("${k - '0'}", kit.Font { size: 31.0, weight: kit.STRONG, color: kit.WHITE }) } else if icons[i].starts_with("/") { u.image(icons[i], kit.Box { w: sizes[i], h: sizes[i] }, .Contain, kit.WHITE) } else { u.icon(icons[i], sizes[i], kit.WHITE) }
+                u.shut()
+            }
+        })
+    }
+}
+
+test "arithmetic follows a pocket calculator" {
+    provide { C } {
+        let c = Calc {}
+        for k in std.bytes.of_str("0.1+0.2=") { c.press(k) }
+        assert c.entry == "0.3"
+        for k in std.bytes.of_str("+2*3=") { c.press(k) }
+        assert c.entry == "6.9"
+        for k in std.bytes.of_str("/0=") { c.press(k) }
+        assert c.error
+        c.press('7')
+        assert c.entry == "7"
+    }
+}

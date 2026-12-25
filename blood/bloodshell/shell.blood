@@ -26,9 +26,9 @@ pub struct Known { id: str, name: str, icon: str }
 pub struct Preview { id: str = "", x: f64 = 0.0, screen: u32 = 0, menu: bool = false, inside: bool = false, next: str = "", next_x: f64 = 0.0, next_screen: u32 = 0 }
 pub struct Launcher { apps: Vec<xdg.Entry>, typed: str = "", all: bool = false, group: u64 = 0, at: u64 = 0, shown: Vec<u64> }
 pub struct Switcher { wins: Vec<u32>, at: u64 = 0, on: bool = false, shown: bool = false }
-pub struct LockState { on: bool = false, ready: bool = false, typed: str = "", note: str = "", fails: u64 = 0, checking: Child = Child {}, opened: bool = false }
+pub struct LockState { on: bool = false, ready: bool = false, typed: str = "", note: str = "", fails: u64 = 0, checking: kit.Child = kit.Child {}, opened: bool = false }
 /// The album art shown, by the address the player gave, and the file it is in.
-pub struct Art { from: str = "", file: str = "", loading: Child = Child {} }
+pub struct Art { from: str = "", file: str = "", loading: kit.Child = kit.Child {} }
 @derive(Copy, Eq)
 pub enum Level { Volume, Brightness }
 
@@ -204,7 +204,7 @@ fn Shell.ready(mut s: Shell, mut u: kit.Ui, tag: u32) -> bool needs { Sys, std.U
 fn Shell.show_level(mut s: Shell, mut u: kit.Ui, what: Level) needs { Sys } {
     if s.popup == .Controls || s.lock.on { return }
     s.osd = what
-    s.osd_until = now_ns() + 1800 * MS
+    s.osd_until = kit.now_ns() + 1800 * MS
     u.timer(T_OSD, s.osd_until)
 }
 fn Shell.wish(mut s: Shell, mut u: kit.Ui, w: Wish) needs { Sys, std.Unsafe } {
@@ -261,7 +261,7 @@ fn Shell.settle(mut s: Shell, mut u: kit.Ui) needs { Sys, std.Unsafe } {
     s.settle_preview(mut u)
     s.settle_switcher(mut u)
 
-    let now = now_ns()
+    let now = kit.now_ns()
     let fds: Vec<i32> = [s.machine.bus.fd, s.session.bus.fd, s.sound.fd, s.clock.fd, s.comp.fd, s.light.fd, s.pins.fd, s.lock.checking.out, s.art.loading.out]
     let more = [s.machine.bus.flush(), s.session.bus.flush()]
     for i in 0..fds.len() {
@@ -379,7 +379,7 @@ fn Shell.list_items(mut s: Shell) needs { Sys } {
     s.items = move out
 }
 fn Shell.start_app(mut s: Shell, id: str) needs { Sys, std.Unsafe } {
-    if xdg.app(id) is .Some(e) { launch(e.command([]), e.dir) } else if after(id, "lunaria-") is .Some(own) { launch(["lunaria-app", own], "") } else if xdg.app_of_window(id) is .Some(e) { launch(e.command([]), e.dir) }
+    if xdg.app(id) is .Some(e) { kit.launch(e.command([]), e.dir) } else if after(id, "lunaria-") is .Some(own) { kit.launch(["lunaria-app", own], "") } else if xdg.app_of_window(id) is .Some(e) { kit.launch(e.command([]), e.dir) }
 }
 /// A click on a taskbar icon: start it, bring its window up, or put it away.
 fn Shell.click_item(mut s: Shell, mut u: kit.Ui, i: u64) needs { Sys, std.Unsafe } {

@@ -3,7 +3,7 @@ namespace bloodshell
 
 pub struct Sound {
     fd: i32 = -1
-    inbuf: std.bytes.Bytes
+    inbuf: Vec<u8>
     tag: u32 = 0
     /// The question an answer to which is still due, so bursts of changes ask once.
     asking: u32 = 0
@@ -22,7 +22,7 @@ const SINK: str = "@DEFAULT_SINK@"
 const FULL: f64 = 65536.0
 const NONE32: u32 = 0xffffffff
 
-pub fn Sound.none() -> Sound { Sound { inbuf: std.bytes.Bytes.new() } }
+pub fn Sound.none() -> Sound { Sound { inbuf: [] } }
 /// Connects unless it is connected. The server is started by its socket, so this normally works.
 pub fn Sound.connect(mut s: Sound) needs { Sys, std.Unsafe } {
     s.retry = 0
@@ -65,7 +65,7 @@ priv fn Sound.lost(mut s: Sound) needs { Sys } {
     s.ready = false
     // A few tries while the server restarts; after that, opening the control centre tries again.
     s.tries += 1
-    s.retry = if s.tries <= 5 { now_ns() + s.tries * SECOND } else { 0 }
+    s.retry = if s.tries <= 5 { kit.now_ns() + s.tries * SECOND } else { 0 }
 }
 
 priv fn put_u32(mut b: std.bytes.Bytes, v: u32) {
@@ -126,9 +126,9 @@ pub fn Sound.toggle_mute(mut s: Sound) needs { Sys } {
 
 /// Handles what arrived; true when the volume shown has to change.
 pub fn Sound.read(mut s: Sound) -> bool needs { Sys } {
-    let alive = drain(s.fd, mut s.inbuf)
+    let alive = kit.drain(s.fd, mut s.inbuf)
     let was = "${s.ready} ${s.volume} ${s.muted}"
-    let buf = std.mem.replace(mut s.inbuf, std.bytes.Bytes.new())
+    let buf = std.mem.replace(mut s.inbuf, [])
     let at: u64 = 0
     while buf.len() - at >= 20 {
         let n = be32(buf, at).to_u64()
