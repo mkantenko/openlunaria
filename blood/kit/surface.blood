@@ -78,6 +78,15 @@ pub fn Ui.title(mut u: Ui, win: u32, text: str) {
     a.s(text)
     u.send(u.surfs[i].top, XDG_TOPLEVEL_SET_TITLE, a)
 }
+/// Gives a window a size of its own accord; does nothing while it fills the screen.
+pub fn Ui.resize(mut u: Ui, win: u32, w: i32, h: i32) {
+    let .Some(i) = u.find(win) else { return }
+    if u.surfs[i].maximized { return }
+    if u.surfs[i].fixed { for op in [XDG_TOPLEVEL_SET_MIN_SIZE, XDG_TOPLEVEL_SET_MAX_SIZE] { u.q(u.surfs[i].top, op, [w.to_u32(), h.to_u32()]) } }
+    u.surfs[i].normal = (w, h)
+    u.sized(i, w, h)
+    u.surfs[i].dirty = true
+}
 pub fn Ui.minimize(mut u: Ui, win: u32) { if u.find(win) is .Some(i) { u.q(u.surfs[i].top, XDG_TOPLEVEL_SET_MINIMIZED, []) } }
 pub fn Ui.toggle_maximized(mut u: Ui, win: u32) {
     if u.find(win) is .Some(i) { u.q(u.surfs[i].top, if u.surfs[i].maximized { XDG_TOPLEVEL_UNSET_MAXIMIZED } else { XDG_TOPLEVEL_SET_MAXIMIZED }, []) }

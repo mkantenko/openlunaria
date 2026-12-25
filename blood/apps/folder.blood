@@ -268,18 +268,24 @@ struct Place { name: str, path: str, icon: str }
 fn own_folders() -> Vec<Place> needs { Sys } {
     let home = env("HOME")
     let out: Vec<Place> = [Place { name: "Home", path: home.clone(), icon: "material-symbols-home-rounded" }]
-    let base = env("XDG_CONFIG_HOME")
-    if base.is_empty() { base = "$home/.config" }
-    let lines = read_text("$base/user-dirs.dirs")
     for kind in ["DESKTOP", "DOCUMENTS", "DOWNLOAD", "MUSIC", "PICTURES", "VIDEOS"] {
-        let path = "$home/${std.text.ascii_upper_str(kind[0..1].clone())}${std.text.ascii_lower_str(kind[1..kind.len()].clone())}${if kind == "DOWNLOAD" { "s" } else { "" }}"
-        for line in lines.split("\n") { if line.starts_with("XDG_${kind}_DIR=\"") {
-            let v = line[line.find("\"") ?? 0..line.len()].clone()
-            path = std.text.replace(std.text.replace(v, "\"", ""), "$$HOME", home).trim().clone()
-        } }
-        if path != home && path != "$home/" && exists(path) { out.push(Place { name: name_of(path), path, icon: "material-symbols-folder-outline-rounded" }) }
+        let path = own_folder(kind)
+        if path != home { out.push(Place { name: name_of(path), path, icon: "material-symbols-folder-outline-rounded" }) }
     }
     out
+}
+/// The user's folder for `kind`, such as "MUSIC"; the home folder when there is none.
+fn own_folder(kind: str) -> str needs { Sys } {
+    let home = env("HOME")
+    if kind.is_empty() { return home }
+    let base = env("XDG_CONFIG_HOME")
+    if base.is_empty() { base = "$home/.config" }
+    let path = "$home/${std.text.ascii_upper_str(kind[0..1].clone())}${std.text.ascii_lower_str(kind[1..kind.len()].clone())}${if kind == "DOWNLOAD" { "s" } else { "" }}"
+    for line in read_text("$base/user-dirs.dirs").split("\n") { if line.starts_with("XDG_${kind}_DIR=\"") {
+        let v = line[line.find("\"") ?? 0..line.len()].clone()
+        path = std.text.replace(std.text.replace(v, "\"", ""), "$$HOME", home).trim().clone()
+    } }
+    if path != "$home/" && exists(path) { path } else { home }
 }
 /// Sticks, cards and other disks that are mounted for the user.
 fn disks() -> Vec<Place> needs { Sys } {

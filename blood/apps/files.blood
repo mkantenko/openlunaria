@@ -22,6 +22,10 @@ enum Deed { Copy, Move, Trash, Delete }
 struct Task { deed: Deed, from: Vec<str>, to: Vec<str>, at: u64 = 0, child: kit.Child = kit.Child {}, failed: str = "" }
 
 struct Files {
+    /// Only asks for files, of the kind given if any: they are printed, one path per line.
+    asks: bool = false
+    only: What = .Other
+    done: bool = false
     now: Stop
     back: Vec<Stop>
     ahead: Vec<Stop>
@@ -93,7 +97,14 @@ pub fn files(args: Vec<str>) needs { Sys, std.Unsafe } {
         now: Stop { at: .Folder, path: env("HOME") }, back: [], ahead: [], all: [], picks: Set.new(), then: [], set: move saved, own: own_folders(), disks: disks()
         found: [], held: Set.new(), weight: [], apps: [], menu: [], tasks: [], thumbs: Thumbs.new(), art: "${u.assets()}/apps/files"
     }
-    let first = path_of(args.get_cloned(1) ?? "")
+    let at = args.get_cloned(1) ?? ""
+    if at.starts_with("--pick") {
+        f.asks = true
+        f.only = if at == "--pick=picture" { .Picture } else if at == "--pick=audio" { .Audio } else { .Other }
+        f.now.path = own_folder(if f.only is .Picture { "PICTURES" } else if f.only is .Audio { "MUSIC" } else { "" })
+        at = args.get_cloned(2) ?? ""
+    }
+    let first = path_of(at)
     if exists(first) {
         if entry(first).kind is .Folder { f.now.path = first } else {
             f.now.path = folder_of(first)
@@ -103,12 +114,12 @@ pub fn files(args: Vec<str>) needs { Sys, std.Unsafe } {
     // IN_NONBLOCK | IN_CLOEXEC
     f.notes = C.inotify_init1(0x80800)
     if f.notes >= 0 { u.watch(f.notes, F_NOTES, 1) }
-    f.win = u.window(kit.Window { title: "Files", w: 1000, h: 607, min_w: 640, min_h: 400 })
+    f.win = u.window(kit.Window { title: if f.asks { "Choose a File" } else { "Files" }, w: 1000, h: 607, min_w: 640, min_h: 400 })
     f.arrive(mut u)
     // Reports an error, of all things, whenever something is mounted.
     let mounts = kit.open_path("/proc/self/mounts", 0)
     if mounts >= 0 { u.watch(mounts, F_DISKS, 0) }
-    while true { match move u.next() {
+    while !f.done { match move u.next() {
         .Draw { .. } => f.draw(mut u)
         .Timer { tag } => match tag {
             T_LOAD => f.load(mut u)
@@ -213,6 +224,7 @@ fn Files.load(mut f: Files, mut u: kit.Ui) needs { Sys, std.Unsafe } {
             []
         }
     }
+    if !(f.only is .Other) { f.all.retain({ e => e.kind is .Folder || e.kind == f.only }) }
     if !(f.now.at is .Recent) { f.sort() }
     let keep: Set<str> = Set.new()
     if !f.then.is_empty() {
@@ -296,6 +308,14 @@ fn Files.open(mut f: Files, mut u: kit.Ui) needs { Sys, std.Unsafe } {
     let list = [e.clone() for e in f.all if f.picks.contains(e.path)]
     if list.len() == 1 && list[0].kind is .Folder {
         f.enter(mut u, list[0].path)
+        return
+    }
+    if f.asks {
+        let out = ""
+        for e in list { if !(e.kind is .Folder) { out.push("${e.path}\n") } }
+        if out.is_empty() { return }
+        let _ = kit.C.write(1, out)
+        f.done = true
         return
     }
     for e in list { kit.launch(if e.kind is .Folder { [own_path(), "files", e.path.clone()] } else { ["xdg-open", e.path.clone()] }, folder_of(e.path)) }

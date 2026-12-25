@@ -18,7 +18,7 @@ fn Files.draw(mut f: Files, mut u: kit.Ui) needs { Sys, std.Unsafe } {
         u.panel({ mut u =>
             f.bar(mut u)
             f.list(mut u)
-            f.foot(mut u)
+            if f.asks { f.choosing(mut u) } else { f.foot(mut u) }
         })
     })
     f.questions(mut u)
@@ -383,6 +383,13 @@ priv fn Files.line(mut f: Files, mut u: kit.Ui, i: u64) needs { Sys, std.Unsafe 
     u.shut()
 }
 
+priv fn Files.choosing(mut f: Files, mut u: kit.Ui) needs { Sys, std.Unsafe } {
+    u.row(kit.Box { w: kit.FILL, h: 72.0, pad: kit.pad2(16.0, 0.0), gap: 10.0, cross: .Center }, { mut u =>
+        u.text(if f.picks.len() > 1 { "${f.picks.len()} files" } else { "" }, kit.Font { size: kit.T_SMALL, color: kit.TEXT_MUTED, w: kit.FILL })
+        if u.button("Cancel", .Neutral) { f.done = true }
+        if u.button("Choose", .Primary) { f.open(mut u) }
+    })
+}
 priv fn Files.foot(mut f: Files, mut u: kit.Ui) needs { Sys, std.Unsafe } {
     u.row(kit.Box { w: kit.FILL, h: 32.0, pad: kit.pad2(20.0, 0.0), gap: 10.0, cross: .Center }, { mut u =>
         let font = kit.Font { size: kit.T_SMALL, color: kit.TEXT_MUTED }
