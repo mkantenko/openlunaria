@@ -1,0 +1,278 @@
+/// Settings: how the desktop looks.
+namespace apps
+
+pub struct LookPage {
+    groups: Vec<(str, Vec<str>)>
+    /// Where the lock screen's clock is while it is dragged, and where it was grabbed.
+    drag: bool = false
+    x: f64 = 0.0
+    y: f64 = 0.0
+    at_x: f64 = 0.0
+    at_y: f64 = 0.0
+}
+
+/// Saves a changed look; it comes back through the toolkit, like in every other program.
+priv fn Setup.wear(mut s: Setup, st: kit.Style) needs { Sys } { if !kit.save_style(st) { s.trouble = "The setting could not be saved." } }
+
+priv fn picture_groups(assets: str) -> Vec<(str, Vec<str>)> needs { Sys } {
+    let dir = "$assets/wallpapers"
+    let names = [f.name.clone() for f in (try std.sys.Fs.list(dir)).ok() ?? []]
+    names.sort()
+    let out: Vec<(str, Vec<str>)> = []
+    for (title, begin) in [("Ultra Glass", "ultraglass"), ("Abstraction", "abstraction"), ("Ethereal", "ethereal"), ("Weather", "clouds"), ("Text", "codename-text")] {
+        // "" is the picture that comes with Lunaria.
+        let own: Vec<str> = if title == "Ultra Glass" { [""] } else { [] }
+        for n in names { if n.starts_with(begin) { own.push("$dir/$n") } }
+        if !own.is_empty() { out.push((title.clone(), own)) }
+    }
+    out
+}
+/// Whether white reads better than navy on the part of a picture where the clock usually is.
+priv fn is_dark(path: str) -> bool needs { Sys } {
+    let .Some(im) = kit.picture_file(path, 256) else { return false }
+    let sum: u64 = 0
+    let n: u64 = 0
+    let (w, h) = (im.w.to_u64(), im.h.to_u64())
+    for y in 0..32u64 { for x in 0..32u64 {
+        let at = ((h / 6 + y * h / 96) * w + w / 32 + x * w / 64) * 4
+        if at + 2 >= im.pixels.len() { continue }
+        sum += im.pixels[at].to_u64() * 3 + im.pixels[at + 1].to_u64() * 6 + im.pixels[at + 2].to_u64()
+        n += 10
+    } }
+    n > 0 && sum / n < 110
+}
+fn Setup.choose_wallpaper(mut s: Setup, mut u: kit.Ui, path: str) needs { Sys } {
+    let st = u.style.clone()
+    st.wallpaper = path.clone()
+    st.pale = !path.is_empty() && is_dark(path)
+    s.wear(st)
+}
+fn Setup.draw_look(mut s: Setup, mut u: kit.Ui) needs { Sys, std.Unsafe } {
+    let st = u.style.clone()
+    let art = "${u.assets()}/apps/settings"
+    u.text("System mode", kit.Font { w: kit.FILL })
+    u.row(kit.Box { w: kit.FILL, main: .Center, gap: 52.0, pad: kit.pad2(0.0, 6.0) }, { mut u =>
+        for dark in [false, true] {
+            u.keyed("mode$dark")
+            u.open(.Col, kit.Box { gap: 8.0, cross: .Center })
+            let t = u.touch_as(true, false)
+            let on = st.dark == dark
+            u.open(.Stack, kit.Box { w: 190.0, h: 122.0, r: 18.0, main: .Center, cross: .Center, line: if on || t.focus && u.ring { kit.ACCENT } else { 0 }, line_w: 4.0, own: true })
+            u.open(.Stack, kit.Box { w: 174.0, h: 106.0, r: 11.0, clip: true, main: .Center, cross: .Center })
+            u.image("$art/mode-${if dark { "dark" } else { "light" }}.jpg", kit.Box { w: 174.0, h: 106.0 }, .Cover, 0)
+            u.row(kit.Box { w: 120.0, h: 75.0, r: 8.0, bg: if dark { 0x42000000 } else { 0x61ffffff }, line: if dark { 0x4fffffff } else { kit.WHITE }, pad: kit.pad(5.0), gap: 3.0 }, { mut u =>
+                let sheet: u32 = if dark { 0xa1000000 } else { kit.WHITE }
+                u.space(kit.Box { w: 26.0, h: kit.FILL, r: 3.0, bg: sheet })
+                u.space(kit.Box { w: kit.FILL, h: kit.FILL, r: 3.0, bg: sheet })
+            })
+            u.shut()
+            u.shut()
+            u.text(if dark { "Dark" } else { "Light" }, kit.Font { size: 16.0 })
+            u.shut()
+            if t.clicked && !on { s.set_dark(mut u, dark) }
+        }
+    })
+    heading(mut u, "Customization")
+    if way(mut u, "Taskbar", "", "material-symbols-computer-rounded") { s.sub = "Taskbar" }
+    if way(mut u, "Lock Screen", "", "lock-screen") { s.sub = "Lock Screen" }
+    u.line("Accent Color", "", "ri-brush-fill", { mut u => u.row(kit.Box { gap: 14.0, own: true }, { mut u =>
+        for c in [0u32, 0xffff453a, 0xffff9f0a, 0xffffd60a, 0xff30d158, 0xffbf5af2] {
+            u.keyed("accent$c")
+            // The toolkit would paint its own blue in the accent; this one stays what it is.
+            u.open(.Stack, kit.Box { w: 31.0, h: 31.0, r: 15.5, bg: if c == 0 { 0xff0a84ff } else { c }, line: 0x26000000, main: .Center, cross: .Center })
+            let t = u.touch_as(true, false)
+            if t.focus && u.ring { u.outline(kit.TEXT, 2.0) }
+            if st.accent == c { u.icon("lucide-check", 24.0, kit.WHITE) }
+            u.shut()
+            if t.clicked {
+                let new = st.clone()
+                new.accent = c
+                s.wear(new)
+            }
+        }
+    }) })
+    if way(mut u, "Additional Settings", "", "boxicons-motion-alt-filled") { s.sub = "Additional Settings" }
+
+    u.row(kit.Box { w: kit.FILL, pad: kit.Pad { t: 10.0 }, cross: .Center }, { mut u =>
+        u.text("Background", kit.Font { w: kit.FILL })
+        if u.button_in("Add Picture", .Neutral, kit.Box { h: 38.0, pad: kit.pad2(18.0, 0.0), r: kit.R_CONTROL }) && !s.running(.Wallpaper) { s.run(mut u, .Wallpaper, [own_path(), "files", "--pick=picture", own_folder("PICTURES")]) }
+    })
+    if s.look.groups.is_empty() { s.look.groups = picture_groups(u.assets()) }
+    let groups = s.look.groups.clone()
+    if !st.wallpaper.is_empty() && !groups.any({ g => g.1.contains(st.wallpaper) }) { groups.push(("Yours", [st.wallpaper.clone()])) }
+    u.card(kit.Box { w: kit.FILL, pad: kit.pad(16.0), gap: 9.0 }, { mut u =>
+        // As many beside each other as there is room for.
+        let wide = u.place().w - 32.0
+        let across = std.num.max((wide + 8.0) / 192.0, 2.0).to_u64()
+        for (title, pictures) in groups {
+            u.text(title, kit.Font {})
+            let from: u64 = 0
+            while from < pictures.len() {
+                u.row(kit.Box { gap: 8.0 }, { mut u =>
+                    for i in from..std.num.min(from + across, pictures.len()) {
+                        let p = pictures[i].clone()
+                        u.keyed("picture$p")
+                        u.open(.Stack, kit.Box { w: 184.0, h: 111.0, r: 10.0, clip: true, bg: kit.SOFT })
+                        let t = u.touch_as(true, false)
+                        u.image(if p.is_empty() { "${u.assets()}/wallpapers/default.png" } else { p }, kit.Box { w: kit.FILL, h: kit.FILL }, .Cover, 0)
+                        let on = st.wallpaper == p
+                        u.space(kit.Box { w: kit.FILL, h: kit.FILL, r: 10.0, line: if on || t.focus && u.ring { kit.ACCENT } else { 0x1f000000 }, line_w: if on { 4.0 } else { 1.0 } })
+                        u.shut()
+                        if t.clicked && !on { s.choose_wallpaper(mut u, p) }
+                    }
+                })
+                from += across
+            }
+        }
+    })
+}
+/// Our own programs follow the look; others are told in the ways they know.
+priv fn Setup.set_dark(mut s: Setup, mut u: kit.Ui, dark: bool) needs { Sys, std.Unsafe } {
+    let st = u.style.clone()
+    st.dark = dark
+    s.wear(st)
+    kit.launch(["gsettings", "set", "org.gnome.desktop.interface", "color-scheme", if dark { "prefer-dark" } else { "default" }], "")
+    s.set_conf("decoration", "titlebar_color", if dark { "\"#CC101215\"" } else { "\"#CCF6FBFF\"" })
+    s.set_conf("decoration", "titlebar_text_color", if dark { "\"#EDEDED\"" } else { "\"#1C1C1C\"" })
+}
+
+fn Setup.draw_taskbar(mut s: Setup, mut u: kit.Ui) needs { Sys } {
+    let st = u.style.clone()
+    let hit = switch(mut u, "Battery Percentage", "", "majesticons-battery", mut st.percent)
+    if switch(mut u, "Date", "Beside the time.", "bxs-time-five", mut st.date) { hit = true }
+    if switch(mut u, "12-Hour Clock", "2:30 instead of 14:30, on the lock screen as well.", "lucide-timer", mut st.twelve) { hit = true }
+    if switch(mut u, "Playing Music", "The song that is playing, in the middle of the taskbar.", "solar-play-bold", mut st.media) { hit = true }
+    if hit { s.wear(st) }
+}
+fn Setup.draw_quiet(mut s: Setup, mut u: kit.Ui) needs { Sys } {
+    let st = u.style.clone()
+    if switch(mut u, "Do Not Disturb", "Notifications wait in the notification centre; only urgent ones pop up.", "ic-round-do-not-disturb-on", mut st.quiet) { s.wear(st) }
+}
+
+fn Setup.draw_lock_page(mut s: Setup, mut u: kit.Ui) needs { Sys, std.Unsafe } {
+    let st = u.style.clone()
+    note(mut u, "Drag the clock to where you want it, and choose how it looks.")
+    // A small copy of the lock screen.
+    let (sw, sh) = if u.screens.is_empty() { (1920.0f64, 1080.0f64) } else { (u.screens[0].w.to_f64(), u.screens[0].h.to_f64()) }
+    let h: f64 = 330.0
+    let k = h / sh.max(1.0)
+    let w = sw * k
+    let shown = st.clone()
+    if s.look.drag {
+        shown.clock_x = s.look.x
+        shown.clock_y = s.look.y
+    }
+    u.row(kit.Box { w: kit.FILL, main: .Center }, { mut u =>
+        u.open(.Stack, kit.Box { w, h, r: 16.0, clip: true, own: true })
+        u.image(if st.wallpaper.is_empty() { "${u.assets()}/wallpapers/default.png" } else { st.wallpaper }, kit.Box { w, h }, .Cover, 0)
+        u.row(kit.Box { x: w / 2.0 - 208.0 * k, y: h - 76.0 * k, w: 416.0 * k, h: 56.0 * k, r: 28.0 * k, bg: 0x850c243b, line: 0x5cffffff }, { _u => () })
+        let (rw, rh) = ((sw - 112.0) * k, (sh - 223.0) * k)
+        u.open(.Stack, kit.Box { x: 56.0 * k, y: 53.0 * k, w: rw, h: rh })
+        let room = u.place()
+        let now = std.time.at_offset(std.time.Timestamp { ns: wall_ms() * 1000000 }, zone_offset("", "", wall_ms() / 1000))
+        u.open_big_clock(shown, rw, rh, k, now.time.hour.to_u64(), now.time.minute.to_u64(), long_date(now))
+        let t = u.touch_as(false, true)
+        u.point(kit.HAND)
+        let at = u.place()
+        if t.pressed > 0 {
+            s.look.at_x = t.x
+            s.look.at_y = t.y
+            s.look.x = st.clock_x
+            s.look.y = st.clock_y
+            s.look.drag = true
+        } else if s.look.drag && t.down {
+            s.look.x = if rw > at.w { ((at.x - room.x + t.x - s.look.at_x) / (rw - at.w)).clamp(0.0, 1.0) } else { 0.0 }
+            s.look.y = if rh > at.h { ((at.y - room.y + t.y - s.look.at_y) / (rh - at.h)).clamp(0.0, 1.0) } else { 0.0 }
+        } else if s.look.drag && !t.down {
+            shown.clock_x = s.look.x
+            shown.clock_y = s.look.y
+            s.look.drag = false
+            s.wear(shown)
+        }
+        u.shut()
+        u.shut()
+        u.shut()
+    })
+    u.card(kit.Box { w: kit.FILL, pad: kit.pad(18.0), gap: 16.0 }, { mut u =>
+        u.row(kit.Box { w: kit.FILL, main: .Center, gap: 24.0 }, { mut u =>
+            for (name, kind) in [("Classic", "classic"), ("Stacked", "stacked"), ("Text", "text"), ("One", "one")] {
+                if face_tile(mut u, name, 111.0, st.clock == kind, { mut u => match kind {
+                    "stacked" => {
+                        u.text("12", sample(41.0, .Sans))
+                        u.text("00", sample(41.0, .Sans))
+                    }
+                    "text" => {
+                        u.text("twelve", sample(22.0, .Sans))
+                        u.text("o’clock", sample(22.0, .Sans))
+                    }
+                    "one" => {
+                        u.text("Wednesday", sample(12.0, .Sans))
+                        u.text("12:00", sample(32.0, .Sans))
+                    }
+                    _ => u.text("12:00", sample(32.0, .Sans))
+                } }) {
+                    let new = st.clone()
+                    new.clock = kind.clone()
+                    s.wear(new)
+                }
+            }
+        })
+        u.row(kit.Box { w: kit.FILL, main: .Center, gap: 24.0 }, { mut u =>
+            for (name, kind) in [("DM Sans", "sans"), ("Monospace", "mono"), ("Display", "display")] {
+                let family: kit.Family = if kind == "mono" { .Mono } else if kind == "display" { .Display } else { .Sans }
+                if face_tile(mut u, name, 95.0, st.clock_font == kind, { mut u => u.text("12", sample(48.0, family)) }) {
+                    let new = st.clone()
+                    new.clock_font = kind.clone()
+                    s.wear(new)
+                }
+            }
+        })
+    })
+}
+priv fn sample(size: f64, family: kit.Family) -> kit.Font { kit.Font { size, weight: kit.BOLD, color: 0xffe8f4ff, family, line: size * 0.92 } }
+/// A dark square with a sample of a clock, blue when it is the chosen one.
+priv fn face_tile(mut u: kit.Ui, name: str, side: f64, on: bool, body: (mut kit.Ui) -> ()) -> bool {
+    u.keyed("face$name")
+    u.open(.Col, kit.Box { gap: 6.0, cross: .Center })
+    let t = u.touch_as(true, false)
+    u.open(.Col, kit.Box { w: side, h: side, r: side * 0.162, main: .Center, cross: .Center, bg: if on { kit.ACCENT_TOP } else { 0xff39505f }, bg2: if on { kit.ACCENT_BOTTOM } else { 0xff363636 }, line: if t.focus && u.ring { kit.FOCUS } else { 0x26ffffff }, line_w: 1.5, own: true })
+    body(mut u)
+    u.shut()
+    u.text(name, kit.Font { size: 16.0 })
+    u.shut()
+    t.clicked
+}
+
+fn Setup.draw_effects(mut s: Setup, mut u: kit.Ui) needs { Sys } {
+    note(mut u, "Fine details of the whole desktop. Turning blur and animations off makes a slow computer faster.")
+    heading(mut u, "Visual Effects")
+    let blur = s.conf_on("blur", "enabled")
+    if switch(mut u, "Blur", "Behind glass, such as the taskbar and window frames.", "fluent-blur-16-filled", mut blur) { s.set_conf("blur", "enabled", "$blur") }
+    if blur {
+        let n = s.conf_num("blur", "passes", 3.0).to_i64()
+        u.line("Blur Strength", "", "fluent-blur-16-filled", { mut u =>
+            let by = u.stepper("passes", "$n").to_i64()
+            if by != 0 && n + by >= 1 && n + by <= 6 { s.set_conf("blur", "passes", "${n + by}") }
+        })
+    }
+    let r = s.conf_num("decoration", "radius", 29.0).to_i64()
+    u.line("Corner Radius", "Of windows whose frame the desktop draws.", "iconmind-corner-radius-outline-bold", { mut u =>
+        let by = u.stepper("radius", "$r").to_i64()
+        if by != 0 && r + by >= 0 && r + by <= 40 { s.set_conf("decoration", "radius", "${r + by}") }
+    })
+    heading(mut u, "Animations")
+    let moves = s.conf_on("animations", "enabled")
+    if switch(mut u, "Animations", "", "boxicons-motion-alt-filled", mut moves) { s.set_conf("animations", "enabled", "$moves") }
+    if moves {
+        let v = s.conf_num("animations", "speed", 1.0)
+        u.line("Speed", "", "lucide-timer", { mut u =>
+            let to = v + 0.25 * u.stepper("speed", "${std.text.fmt_f64_fixed(v, 2)}×").to_f64()
+            if to != v && to >= 0.25 && to <= 4.0 { s.set_conf("animations", "speed", "${std.text.fmt_f64_fixed(to, 2)}") }
+        })
+    }
+    heading(mut u, "Windows")
+    let snap = s.conf_on("snapping", "enabled")
+    if switch(mut u, "Snapping", "A window dragged to an edge or a corner fills that half or quarter of the screen.", "uis-grid", mut snap) { s.set_conf("snapping", "enabled", "$snap") }
+    let line = conf_get(s.conf, "border", "enabled") == "true"
+    if switch(mut u, "Border Around Windows", "", "fluent-scale-fit-16-filled", mut line) { s.set_conf("border", "enabled", "$line") }
+}

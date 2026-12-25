@@ -38,7 +38,7 @@ fn Shell.draw_controls(mut s: Shell, mut u: kit.Ui) needs { Sys, std.Unsafe } {
     u.space(kit.Box { w: 416.0, h: 2.0, x: 6.0, bg: kit.GLASS_TILE_LINE })
     u.open(.Row, kit.Box { w: kit.FILL, h: 40.0, y: 16.0, pad: kit.pad2(4.0, 0.0), gap: 11.0 })
     if round_button(mut u, "fluent-screenshot-16-filled", 29.0, false) { s.take_screenshot(mut u) }
-    if round_button(mut u, "ic-round-do-disturb-on", 24.0, s.session.quiet) { s.session.quiet = !s.session.quiet }
+    if round_button(mut u, "ic-round-do-disturb-on", 24.0, s.session.quiet) { s.set_quiet(mut u, !s.session.quiet) }
     u.spring()
     u.open(.Row, kit.Box { h: 40.0, r: 20.0, line: kit.GLASS_TILE_LINE, pad: kit.pad2(5.0, 0.0), cross: .Center })
     if u.icon_button("boxicons-terminal-filled", 24.0) { s.open_app("terminal") }

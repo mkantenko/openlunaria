@@ -56,12 +56,14 @@ pub fn Ui.icon_button_in(mut u: Ui, icon: str, size: f64, on: bool) -> bool {
 /// A switch; true when it was flipped.
 pub fn Ui.toggle(mut u: Ui, key: str, mut on: bool) -> bool {
     u.keyed(key)
-    u.open(.Stack, Box { w: 67.0, h: 30.0, r: R_PILL, line: 0x14ffffff })
+    u.open(.Stack, Box { w: 67.0, h: 30.0, r: R_PILL, line: 0x14ffffff, own: true })
     let t = u.touch_as(true, false)
     if t.clicked { on = !on }
     let k = u.ease("on", if on { 1.0 } else { 0.0 }, FAST)
     let wide = u.ease("wide", if t.down { 0.715 } else { 0.6 }, FAST) * 67.0
-    u.look(mix(0xff363636, 0xff609fff, k), mix(0xff1b1b1b, 0xff476cff, k))
+    // Off is lighter than the dark cards it lies on.
+    let dim = u.style.dark && !u.dark
+    u.look(mix(if dim { 0xff5b5f67 } else { 0xff363636 }, 0xff609fff, k), mix(if dim { 0xff4b4f57 } else { 0xff1b1b1b }, 0xff476cff, k))
     u.show_ring(t)
     u.draw_rect(Area { x: 4.0 + k * (59.0 - wide), y: 4.0, w: wide, h: 22.0 }, 11.0, WHITE, WHITE)
     u.shut()
@@ -166,6 +168,39 @@ pub fn Ui.item(mut u: Ui, title: str, note: str, icon: str, chosen: bool, body: 
     body(mut u)
     u.shut()
     t.clicked
+}
+/// A row like `item` that isn't a button itself: `body` puts the controls at its right end.
+pub fn Ui.line(mut u: Ui, title: str, note: str, icon: str, body: (mut Ui) -> ()) {
+    u.keyed("line$title")
+    u.open(.Row, Box { w: FILL, min_h: 56.0, r: R_CARD, bg: if u.dark { fade(WHITE, 0.08) } else { SURFACE }, pad: pad2(15.0, 8.0), gap: 12.0, cross: .Center, shadow: if u.dark { 0 } else { 0x1c000000 }, blur: 5.0, lift: 1.0 })
+    if !icon.is_empty() { u.any_icon(icon, 24.0, u.ink) }
+    u.open(.Col, Box { w: FILL })
+    u.text(title, Font { w: FILL })
+    if !note.is_empty() { u.text(note, Font { size: T_SMALL, color: fade(u.ink, 0.6), w: FILL, lines: 3 }) }
+    u.shut()
+    body(mut u)
+    u.shut()
+}
+/// A value between buttons for less and more; -1, 1, or 0 when neither was pressed.
+pub fn Ui.stepper(mut u: Ui, key: str, value: str) -> i32 {
+    let by: i32 = 0
+    u.keyed(key)
+    u.open(.Row, Box { h: 36.0, r: R_CONTROL, bg: if u.dark { GLASS_TILE } else { SOFT }, pad: pad(4.0), gap: 4.0, cross: .Center })
+    for more in [false, true] {
+        if more { u.text(value, Font { size: 16.0, w: 62.0, align: .Center }) }
+        u.keyed(if more { "more" } else { "less" })
+        u.open(.Stack, Box { w: 28.0, h: 28.0, r: R_SMALL })
+        let t = u.touch_as(true, false)
+        let lit = u.ease("lit", if t.hover { 1.0 } else { 0.0 }, FAST)
+        u.look(if u.dark { fade(WHITE, 0.1 + 0.1 * lit) } else { mix(SURFACE, 0xffeef2f7, lit) }, 0)
+        u.show_ring(t)
+        u.draw_rect(Area { x: 9.0, y: 13.0, w: 10.0, h: 2.0 }, 1.0, u.ink, u.ink)
+        if more { u.draw_rect(Area { x: 13.0, y: 9.0, w: 2.0, h: 10.0 }, 1.0, u.ink, u.ink) }
+        u.shut()
+        if t.clicked { by = if more { 1 } else { -1 } }
+    }
+    u.shut()
+    by
 }
 /// One of our icons by name, or any picture by its path.
 pub fn Ui.any_icon(mut u: Ui, icon: str, size: f64, color: u32) {
@@ -518,7 +553,8 @@ pub fn Ui.dialog(mut u: Ui, title: str, message: str, w: f64, body: (mut Ui) -> 
     u.keyed("dialog$title")
     u.open(.Stack, Box { w: FILL, h: FILL, main: .Center, cross: .Center })
     let k = u.enter("in", 0.0, 1.0, NORMAL)
-    u.look(fade(BLACK, 0.25 * k), 0)
+    // Not quite black, which would turn white in the dark look.
+    u.look(fade(0xff01001c, 0.25 * k), 0)
     let t = u.touch()
     let out = t.clicked && u.clicked == u.nodes[u.top().to_u64()].id || u.pressed(KEY_ESCAPE, false)
     u.open(.Col, Box { w, r: if u.dark { R_DIALOG } else { R_TASKBAR }, bg: if u.dark { 0xf01a1c20 } else { PANEL }, line: if u.dark { GLASS_LINE } else { 0 }, pad: pad(if u.dark { 24.0 } else { 19.0 }), gap: if u.dark { 18.0 } else { 14.0 }, shadow: 0x40000000, blur: 30.0, lift: 6.0, y: (1.0 - k) * 12.0, alpha: k })

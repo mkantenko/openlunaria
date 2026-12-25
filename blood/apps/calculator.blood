@@ -109,9 +109,9 @@ priv fn Calc.keypad(mut c: Calc, mut u: kit.Ui) needs { C } {
     // Pictures for the keys that aren't digits: file name and size.
     let own = "${u.assets()}/apps/calculator"
     let icons = ["$own/ce.svg", "$own/c.svg", "fluent-backspace-16-filled", "$own/divide.svg", "", "", "", "fluent-emoji-high-contrast-cross-mark", "", "", "", "$own/minus.svg", "", "", "", "$own/plus.svg", "ic-twotone-plus-minus-alt", "", "$own/dot.svg", "$own/equals.svg"]
-    let sizes = [37.0f64, 20.0, 30.0, 19.0, 0.0, 0.0, 0.0, 22.0, 0.0, 0.0, 0.0, 16.0, 0.0, 0.0, 0.0, 21.0, 32.0, 0.0, 8.0, 19.0]
+    let sizes = [37.0f64, 20.0, 30.0, 19.0, 0.0, 0.0, 0.0, 34.0, 0.0, 0.0, 0.0, 16.0, 0.0, 0.0, 0.0, 21.0, 32.0, 0.0, 8.0, 19.0]
     for line in 0..5u64 {
-        u.row(kit.Box { w: kit.FILL, h: kit.FILL, gap: 7.0 }, { mut u =>
+        u.row(kit.Box { w: kit.FILL, h: kit.FILL, gap: 7.0, own: true }, { mut u =>
             for i in line * 4..line * 4 + 4 {
                 let k = keys.byte(i)
                 u.keyed("key$i")

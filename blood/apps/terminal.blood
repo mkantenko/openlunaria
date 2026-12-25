@@ -186,7 +186,7 @@ priv fn Term.draw(mut t: Term, mut u: kit.Ui) needs { Sys, std.Unsafe } {
             u.bar_title(if t.title.is_empty() { "Console" } else { t.title }, .Center)
         })
         u.keyed("body")
-        u.open(.Stack, kit.Box { w: kit.FILL, h: kit.FILL, r: kit.R_CONTENT, bg: 0xe61e1e1e, clip: true })
+        u.open(.Stack, kit.Box { w: kit.FILL, h: kit.FILL, r: kit.R_CONTENT, bg: 0xe61e1e1e, clip: true, own: true })
         t.body(mut u)
         u.shut()
     }) })

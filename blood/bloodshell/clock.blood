@@ -5,8 +5,10 @@ pub struct Clock {
     /// A timer that also fires when the clock is set or the machine wakes up.
     fd: i32 = -1
     minute: i64 = 0
-    /// "14:23", "Mon 15", "Monday, December 15"
-    time: str = "", day: str = "", date: str = ""
+    hour: u64 = 0
+    min: u64 = 0
+    /// "Mon 15", "Monday, December 15"
+    day: str = "", date: str = ""
 }
 pub fn Clock.open() -> Clock needs { Sys, std.Unsafe } {
     // LC_TIME
@@ -19,7 +21,8 @@ pub fn Clock.open() -> Clock needs { Sys, std.Unsafe } {
 priv fn Clock.set(mut c: Clock) needs { Sys, std.Unsafe } {
     let now = C.time(0)
     c.minute = now / 60
-    c.time = local_time(now, "%H:%M")
+    c.hour = std.num.parse_u64(local_time(now, "%H")) ?? 0
+    c.min = std.num.parse_u64(local_time(now, "%M")) ?? 0
     c.day = local_time(now, "%a %-d")
     c.date = local_time(now, "%A, %B %-d")
     let spec: [i64; 4] = [0, 0, (now / 60 + 1) * 60, 0]
@@ -30,7 +33,7 @@ priv fn Clock.set(mut c: Clock) needs { Sys, std.Unsafe } {
 pub fn Clock.tick(mut c: Clock) -> bool needs { Sys, std.Unsafe } {
     let eight: Vec<u8> = Vec.filled(8, 0)
     let _ = C.read(c.fd, mut eight.items.slice_mut(0, 8))
-    let old = "${c.time} ${c.date}"
+    let old = "${c.hour} ${c.min} ${c.date}"
     c.set()
-    old != "${c.time} ${c.date}"
+    old != "${c.hour} ${c.min} ${c.date}"
 }

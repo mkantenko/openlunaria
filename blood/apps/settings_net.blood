@@ -1,0 +1,617 @@
+/// Settings: what the system bus offers. Networks through NetworkManager, Bluetooth through BlueZ,
+/// battery and power profiles.
+namespace apps
+
+/// The question a pending call asked.
+enum About {
+    Net, Card(str), Wifi(str), Point(str), Address(str), SavedList, Saved(str), Join
+    Blue, Pair(str), Reach(str), Agent
+    Battery, Profiles
+    /// Only a refusal is of interest.
+    Done(str)
+}
+struct Card { path: str, name: str = "", kind: i64 = 0, state: i64 = 0, ip: str = "" }
+priv struct Point { path: str, ssid: str = "", force: i64 = 0, locked: bool = false, company: bool = false }
+priv struct Known { path: str, ssid: str = "" }
+pub struct Net {
+    wifi: bool = false
+    cards: Vec<Card>
+    points: Vec<Point>
+    kept: Vec<Known>
+    /// The access point in use.
+    active: str = ""
+    /// The network being joined, and its new connection, which is thrown away when that fails.
+    joining: str = ""
+    fresh: str = ""
+    /// A dialog is open about this network: to give the password, or to leave it.
+    ask: str = ""
+    leaving: str = ""
+    company: bool = false
+    secret: str = ""
+    wrong: bool = false
+}
+fn Net.new() -> Net { Net { cards: [], points: [], kept: [] } }
+
+struct Gadget { path: str, name: str = "", icon: str = "", paired: bool = false, on: bool = false, charge: i64 = -1, near: i64 = -200, named: bool = false }
+pub struct Blue {
+    adapter: str = ""
+    on: bool = false
+    looking: bool = false
+    gadgets: Vec<Gadget>
+    /// Paths that are being connected to.
+    busy: Vec<str>
+    /// The device a dialog is about, to disconnect or forget it.
+    open: str = ""
+    /// A question of the pairing agent: its call, what it wants, and a code to show.
+    call: Option<dbus.Msg> = .None
+    code: str = ""
+    typed: str = ""
+}
+fn Blue.new() -> Blue { Blue { gadgets: [], busy: [] } }
+
+pub struct PowerState { has: bool = false, percent: f64 = 0.0, state: i64 = 0, left: i64 = 0, full: i64 = 0, profile: str = "", profiles: Vec<str>, light: f64 = 0.0, lamp: str = "", lamp_max: f64 = 0.0 }
+
+priv const NM: str = "org.freedesktop.NetworkManager"
+priv const NM_DEVICE: str = "org.freedesktop.NetworkManager.Device"
+priv const NM_WIFI: str = "org.freedesktop.NetworkManager.Device.Wireless"
+priv const NM_KEPT: str = "org.freedesktop.NetworkManager.Settings"
+priv const BLUEZ: str = "org.bluez"
+priv const ADAPTER: str = "org.bluez.Adapter1"
+priv const DEVICE: str = "org.bluez.Device1"
+priv const AGENT_PATH: str = "/org/lunaria/settings/agent"
+priv const UPOWER: str = "org.freedesktop.UPower"
+priv const PROFILES: str = "net.hadess.PowerProfiles"
+
+priv fn to(dest: str, path: str, iface: str) -> dbus.Target { dbus.Target { dest: dest.clone(), path: path.clone(), iface: iface.clone() } }
+priv fn nm() -> dbus.Target { to(NM, "/org/freedesktop/NetworkManager", NM) }
+priv fn battery() -> dbus.Target { to(UPOWER, "/org/freedesktop/UPower/devices/DisplayDevice", "org.freedesktop.UPower.Device") }
+priv fn profiles() -> dbus.Target { to(PROFILES, "/net/hadess/PowerProfiles", PROFILES) }
+priv fn Setup.want(mut s: Setup, serial: u32, move what: About) { if serial != 0 { s.asks.insert(serial, move what) } }
+
+fn Setup.listen_system(mut s: Setup) needs { Sys, dbus.C, std.Unsafe } {
+    for about in [NM, NM_DEVICE, NM_WIFI, ADAPTER, DEVICE, "org.freedesktop.UPower.Device", PROFILES] { s.system.listen("interface='${dbus.PROPS}',member='PropertiesChanged',arg0='$about'") }
+    s.system.listen("sender='$BLUEZ',interface='org.freedesktop.DBus.ObjectManager'")
+    s.system.listen("sender='$NM',interface='$NM_KEPT'")
+}
+fn Setup.heard_system(mut s: Setup, mut u: kit.Ui) needs { Sys, dbus.C, std.Unsafe } {
+    let was = s.system.fd
+    for msg in s.system.read() {
+        if msg.answers != 0 {
+            let asked = s.asks.remove(msg.answers)
+            if asked is .Some(what) { if msg.kind == .Reply { s.told(what, msg) } else { s.refused(what, msg) } }
+        } else if msg.kind == .Call { s.agent_called(msg) } else if msg.kind == .Signal {
+            if msg.member == "PropertiesChanged" && msg.arg(0).text() == NM_DEVICE { s.card_changed(msg.path, msg.arg(1)) }
+            // Changes come in bursts; one question afterwards is enough.
+            let about = msg.arg(0).text()
+            if msg.sender.is_empty() { continue }
+            if s.page == "Network" { u.timer(T_NET, kit.now_ns() + 150 * MS) }
+            if s.page == "Bluetooth" { u.timer(T_BLUE, kit.now_ns() + 150 * MS) }
+            if s.page == "Power" && msg.member == "PropertiesChanged" && (about == PROFILES || about.starts_with(UPOWER)) { s.enter_power() }
+        }
+    }
+    if s.system.fd < 0 { u.unwatch(was) }
+}
+priv fn Setup.told(mut s: Setup, what: About, msg: dbus.Msg) needs { Sys, dbus.C, std.Unsafe } {
+    let v = msg.arg(0)
+    match what {
+        .Net => {
+            let paths: Vec<str> = []
+            v.each { k, x => match k {
+                "WirelessEnabled" => s.net.wifi = x.truth()
+                "Devices" => paths = x.texts()
+                _ => {}
+            } }
+            s.net.cards.retain({ c => paths.contains(c.path) })
+            for p in paths {
+                if !s.net.cards.any({ c => c.path == p }) { s.net.cards.push(Card { path: p.clone() }) }
+                let n = s.system.get_all(to(NM, p, NM_DEVICE))
+                s.want(n, .Card(p.clone()))
+            }
+        }
+        .Card(path) => {
+            let config = ""
+            v.each { k, x => if k == "Ip4Config" { config = x.text() } }
+            for c in mut s.net.cards { if c.path == path { v.each { k, x => match k {
+                "Interface" => c.name = x.text()
+                "DeviceType" => c.kind = x.int()
+                "State" => c.state = x.int()
+                _ => {}
+            } } } }
+            if s.net.cards.any({ c => c.path == path && c.kind == 2 }) {
+                let n = s.system.get_all(to(NM, path, NM_WIFI))
+                s.want(n, .Wifi(path.clone()))
+            }
+            if config.len() > 1 {
+                let n = s.system.get(to(NM, config, "org.freedesktop.NetworkManager.IP4Config"), "AddressData")
+                s.want(n, .Address(path.clone()))
+            } else { for c in mut s.net.cards { if c.path == path { c.ip = "" } } }
+        }
+        .Address(path) => {
+            let ip = ""
+            // A variant with a list of dictionaries; the first address is the one shown.
+            if v is .Variant(b) { if b[0] is .List { items, .. } { if items.len() > 0 { items[0].each { k, x => if k == "address" { ip = x.text() } } } } }
+            for c in mut s.net.cards { if c.path == path { c.ip = ip.clone() } }
+        }
+        .Wifi(_) => {
+            let paths: Vec<str> = []
+            v.each { k, x => match k {
+                "ActiveAccessPoint" => s.net.active = x.text()
+                "AccessPoints" => paths = x.texts()
+                _ => {}
+            } }
+            s.net.points.retain({ p => paths.contains(p.path) })
+            for p in paths {
+                if !s.net.points.any({ x => x.path == p }) { s.net.points.push(Point { path: p.clone() }) }
+                let n = s.system.get_all(to(NM, p, "org.freedesktop.NetworkManager.AccessPoint"))
+                s.want(n, .Point(p.clone()))
+            }
+        }
+        .Point(path) => for p in mut s.net.points { if p.path == path { v.each { k, x => match k {
+            "Ssid" => p.ssid = ssid_text(x)
+            "Strength" => p.force = x.int()
+            // NM_802_11_AP_FLAGS_PRIVACY
+            "Flags" => if x.int() & 1 != 0 { p.locked = true }
+            "WpaFlags" | "RsnFlags" => {
+                if x.int() != 0 { p.locked = true }
+                // NM_802_11_AP_SEC_KEY_MGMT_802_1X
+                if x.int() & 0x200 != 0 { p.company = true }
+            }
+            _ => {}
+        } } } }
+        .SavedList => {
+            let paths = v.texts()
+            s.net.kept.retain({ k => paths.contains(k.path) })
+            for p in paths { if !s.net.kept.any({ k => k.path == p }) {
+                s.net.kept.push(Known { path: p.clone() })
+                let n = s.system.call(to(NM, p, "org.freedesktop.NetworkManager.Settings.Connection"), "GetSettings", [])
+                s.want(n, .Saved(p.clone()))
+            } }
+        }
+        .Saved(path) => v.each { group, values => if group == "802-11-wireless" { values.each { k, x => if k == "ssid" { for c in mut s.net.kept { if c.path == path { c.ssid = ssid_text(x) } } } } } }
+        .Join => if !s.net.joining.is_empty() && msg.args.len() > 1 { s.net.fresh = v.text() }
+        .Blue => s.gadgets_came(v)
+        .Pair(path) => {
+            let _ = s.system.set(to(BLUEZ, path, DEVICE), "Trusted", .Bool(true))
+            let n = s.system.call(to(BLUEZ, path, DEVICE), "Connect", [])
+            s.want(n, .Reach(path.clone()))
+            s.blue.code = ""
+        }
+        .Reach(path) => s.blue.busy.retain({ p => p != path })
+        .Agent => { let _ = s.system.call(to(BLUEZ, "/org/bluez", "org.bluez.AgentManager1"), "RequestDefaultAgent", [.Path(AGENT_PATH)]) }
+        .Battery => v.each { k, x => match k {
+            "IsPresent" => s.power.has = x.truth()
+            "Percentage" => s.power.percent = x.num()
+            "State" => s.power.state = x.int()
+            "TimeToEmpty" => s.power.left = x.int()
+            "TimeToFull" => s.power.full = x.int()
+            _ => {}
+        } }
+        .Profiles => v.each { k, x => match k {
+            "ActiveProfile" => s.power.profile = x.text()
+            "Profiles" => {
+                s.power.profiles = []
+                if x is .Variant(b) { if b[0] is .List { items, .. } { for i in items { i.each { k, x => if k == "Profile" { s.power.profiles.push(x.text()) } } } } }
+            }
+            _ => {}
+        } }
+        .Done(_) => {}
+    }
+}
+priv fn Setup.refused(mut s: Setup, what: About, msg: dbus.Msg) needs { Sys } {
+    match what {
+        .Join => {
+            s.net.wrong = true
+            s.net.ask = s.net.joining.clone()
+            s.net.joining = ""
+        }
+        .Pair(path) | .Reach(path) => {
+            s.blue.busy.retain({ p => p != path })
+            s.blue.code = ""
+            s.blue.call = .None
+            if !msg.error.contains("Canceled") { s.trouble = "The device could not be connected. Is it switched on, close by and ready to pair?" }
+        }
+        .Done(why) => s.trouble = why.clone()
+        _ => {}
+    }
+}
+
+// ---- network ----
+
+priv fn ssid_text(v: dbus.Value) -> str {
+    match v { .Bytes(raw) => std.text.from_utf8_lossy(raw), .Variant(b) => ssid_text(b[0]), _ => "" }
+}
+fn Setup.enter_net(mut s: Setup) needs { Sys, dbus.C, std.Unsafe } {
+    s.ask_net()
+    for c in s.net.cards { if c.kind == 2 { let _ = s.system.call(to(NM, c.path, NM_WIFI), "RequestScan", [dbus.dict([])]) } }
+}
+fn Setup.ask_net(mut s: Setup) needs { Sys, dbus.C, std.Unsafe } {
+    let a = s.system.get_all(nm())
+    s.want(a, .Net)
+    let b = s.system.call(to(NM, "/org/freedesktop/NetworkManager/Settings", NM_KEPT), "ListConnections", [])
+    s.want(b, .SavedList)
+}
+/// Follows a network being joined to its end.
+priv fn Setup.card_changed(mut s: Setup, path: str, v: dbus.Value) needs { Sys, dbus.C, std.Unsafe } {
+    let state: i64 = 0
+    v.each { k, x => if k == "State" { state = x.int() } }
+    if s.net.joining.is_empty() || !s.net.cards.any({ c => c.path == path && c.kind == 2 }) { return }
+    // NM_DEVICE_STATE_ACTIVATED, _FAILED
+    if state == 100 {
+        s.net.joining = ""
+        s.net.fresh = ""
+        s.net.secret = ""
+    } else if state == 120 {
+        if !s.net.fresh.is_empty() { let _ = s.system.call(to(NM, s.net.fresh, "org.freedesktop.NetworkManager.Settings.Connection"), "Delete", []) }
+        s.net.fresh = ""
+        s.net.wrong = true
+        s.net.ask = s.net.joining.clone()
+        s.net.joining = ""
+    }
+}
+priv fn Setup.join(mut s: Setup, ssid: str, secret: str) needs { Sys, dbus.C, std.Unsafe } {
+    let card = ""
+    for c in s.net.cards { if c.kind == 2 { card = c.path.clone() } }
+    let point = ""
+    let best: i64 = -1
+    for p in s.net.points { if p.ssid == ssid && p.force > best {
+        point = p.path.clone()
+        best = p.force
+    } }
+    s.net.joining = ssid.clone()
+    s.net.fresh = ""
+    s.net.wrong = false
+    let old = ""
+    for k in s.net.kept { if k.ssid == ssid { old = k.path.clone() } }
+    if !old.is_empty() && secret.is_empty() {
+        let n = s.system.call(nm(), "ActivateConnection", [.Path(old), .Path(card), .Path("/")])
+        s.want(n, .Join)
+        return
+    }
+    // A new password replaces the connection that had the old one.
+    if !old.is_empty() { let _ = s.system.call(to(NM, old, "org.freedesktop.NetworkManager.Settings.Connection"), "Delete", []) }
+    let groups: Vec<dbus.Value> = []
+    if !secret.is_empty() { groups.push(.Pair([.Str("802-11-wireless-security"), dbus.dict([("psk", .Str(secret.clone()))])])) }
+    let n = s.system.call(nm(), "AddAndActivateConnection", [.List { of: "{sa{sv}}", items: move groups }, .Path(card), .Path(point)])
+    s.want(n, .Join)
+}
+priv fn Setup.forget_net(mut s: Setup, ssid: str) needs { Sys, dbus.C, std.Unsafe } {
+    for k in s.net.kept.clone() { if k.ssid == ssid {
+        let n = s.system.call(to(NM, k.path, "org.freedesktop.NetworkManager.Settings.Connection"), "Delete", [])
+        s.want(n, .Done("The network could not be forgotten."))
+    } }
+}
+
+fn Setup.draw_net(mut s: Setup, mut u: kit.Ui) needs { Sys, dbus.C, std.Unsafe } {
+    if s.system.fd < 0 || s.net.cards.is_empty() && s.asks.len() == 0 {
+        note(mut u, "NetworkManager isn’t running, so networks can’t be shown.")
+        return
+    }
+    let wifi = Card { path: "" }
+    for c in s.net.cards { if c.kind == 2 { wifi = c.clone() } }
+    if !wifi.path.is_empty() {
+        let on = s.net.wifi
+        if switch(mut u, "Wi-Fi", "", "material-symbols-wifi-rounded", mut on) {
+            s.net.wifi = on
+            let n = s.system.set(nm(), "WirelessEnabled", .Bool(on))
+            s.want(n, .Done("Wi-Fi could not be switched."))
+        }
+    }
+    for c in s.net.cards.clone() { if c.kind == 1 {
+        let about = if c.state == 100 { "Connected${if c.ip.is_empty() { "" } else { " · ${c.ip}" }}" } else if c.state <= 20 { "Cable unplugged" } else if c.state == 30 { "Not connected" } else { "Connecting…" }
+        u.line("Wired (${c.name})", about, "iconoir-network-solid", { mut u =>
+            if c.state == 100 || c.state == 30 {
+                if u.button_in(if c.state == 100 { "Disconnect" } else { "Connect" }, .Neutral, kit.Box { h: 38.0, pad: kit.pad2(18.0, 0.0), r: kit.R_CONTROL }) {
+                    let n = if c.state == 100 { s.system.call(to(NM, c.path, NM_DEVICE), "Disconnect", []) } else { s.system.call(nm(), "ActivateConnection", [.Path("/"), .Path(c.path.clone()), .Path("/")]) }
+                    s.want(n, .Done("The wired network could not be switched."))
+                }
+            }
+        })
+    } }
+    if wifi.path.is_empty() || !s.net.wifi { return }
+    heading(mut u, "Networks")
+    // One row for each name: the strongest access point stands for all.
+    let list: Vec<Point> = []
+    let here = ""
+    for p in s.net.points { if p.path == s.net.active { here = p.ssid.clone() } }
+    for p in s.net.points {
+        if p.ssid.is_empty() { continue }
+        if list.find_index({ x => x.ssid == p.ssid }) is .Some(i) { if list[i].force < p.force { list[i] = p.clone() } } else { list.push(p.clone()) }
+    }
+    let rank = [(if p.ssid == here { 1000i64 } else if s.net.kept.any({ k => k.ssid == p.ssid }) { 500i64 } else { 0i64 }) + p.force / 10 for p in list]
+    let order = [i for i in 0..list.len()]
+    order.sort_by_key({ i => (0 - rank[i], list[i].ssid.clone()) })
+    if order.is_empty() { note(mut u, "Looking for networks…") }
+    for i in order {
+        let p = list[i].clone()
+        let kept = s.net.kept.any({ k => k.ssid == p.ssid })
+        let mine = p.ssid == here && wifi.state == 100
+        let going = p.ssid == s.net.joining || p.ssid == here && !mine
+        let about = if mine { "Connected${if wifi.ip.is_empty() { "" } else { " · ${wifi.ip}" }}" } else if going { "Connecting…" } else if kept { "Saved" } else if p.locked { "Secured" } else { "Open" }
+        let hit = u.item(p.ssid, about, "", mine, { mut u =>
+            let ink = if mine { kit.WHITE } else { kit.TEXT }
+            if p.locked { u.icon("material-symbols-lock", 18.0, kit.fade(ink, 0.6)) }
+            u.icon("material-symbols-wifi-rounded", 24.0, kit.fade(ink, 0.3 + 0.7 * p.force.to_f64() / 100.0))
+        })
+        if !hit || going { continue }
+        if mine || kept { s.net.leaving = p.ssid.clone() } else if p.locked {
+            s.net.ask = p.ssid.clone()
+            s.net.company = p.company
+            s.net.secret = ""
+            s.net.wrong = false
+        } else { s.join(p.ssid, "") }
+    }
+}
+fn Setup.net_dialogs(mut s: Setup, mut u: kit.Ui) needs { Sys, dbus.C, std.Unsafe } {
+    if !s.net.leaving.is_empty() {
+        let name = s.net.leaving.clone()
+        let here = s.net.points.any({ p => p.path == s.net.active && p.ssid == name })
+        if u.dialog(name, if here { "You are connected to this network." } else { "The password of this network is saved." }, 480.0, { mut u =>
+            u.row(kit.Box { w: kit.FILL, main: .End, gap: 12.0 }, { mut u =>
+                if u.button("Forget", .Danger) {
+                    s.forget_net(name)
+                    s.net.leaving = ""
+                }
+                if u.button(if here { "Disconnect" } else { "Connect" }, .Primary) {
+                    if here { for c in s.net.cards.clone() { if c.kind == 2 { let _ = s.system.call(to(NM, c.path, NM_DEVICE), "Disconnect", []) } } } else { s.join(name, "") }
+                    s.net.leaving = ""
+                }
+            })
+        }) { s.net.leaving = "" }
+    }
+    if s.net.ask.is_empty() { return }
+    let name = s.net.ask.clone()
+    if s.net.company {
+        if u.dialog(name, "This network asks for a user name as well. Set it up in the terminal, with nmtui.", 480.0, { mut u =>
+            match ends(mut u, "Cancel", "Open Terminal", .Primary) {
+                1 => s.net.ask = ""
+                2 => {
+                    kit.launch([own_path(), "terminal", "-e", "nmtui"], "")
+                    s.net.ask = ""
+                }
+                _ => {}
+            }
+        }) { s.net.ask = "" }
+        return
+    }
+    let done = false
+    if u.dialog(name, if s.net.wrong { "That didn’t work. Is the password right?" } else { "Password of this network:" }, 480.0, { mut u =>
+        let e = u.field("secret", mut s.net.secret, kit.Field { hint: "Password", kind: .Password, focus: true })
+        done = e.entered
+        match ends(mut u, "Cancel", "Connect", .Primary) {
+            1 => {
+                s.net.ask = ""
+                u.wipe(mut s.net.secret)
+            }
+            2 => done = true
+            _ => {}
+        }
+    }) { s.net.ask = "" }
+    // WPA passwords have 8 characters or more.
+    if done && s.net.secret.len() >= 8 {
+        s.net.ask = ""
+        let secret = s.net.secret.clone()
+        s.join(name, secret)
+        u.wipe(mut s.net.secret)
+    }
+}
+
+// ---- Bluetooth ----
+
+fn Setup.enter_blue(mut s: Setup) needs { Sys, dbus.C, std.Unsafe } {
+    s.ask_blue()
+    // KeyboardDisplay: codes can be shown and typed.
+    let n = s.system.call(to(BLUEZ, "/org/bluez", "org.bluez.AgentManager1"), "RegisterAgent", [.Path(AGENT_PATH), .Str("KeyboardDisplay")])
+    s.want(n, .Agent)
+}
+fn Setup.leave_blue(mut s: Setup) needs { Sys, dbus.C, std.Unsafe } {
+    if s.blue.looking { let _ = s.system.call(to(BLUEZ, s.blue.adapter, ADAPTER), "StopDiscovery", []) }
+    s.blue.looking = false
+    let _ = s.system.call(to(BLUEZ, "/org/bluez", "org.bluez.AgentManager1"), "UnregisterAgent", [.Path(AGENT_PATH)])
+}
+fn Setup.ask_blue(mut s: Setup) needs { Sys, dbus.C, std.Unsafe } {
+    let n = s.system.call(to(BLUEZ, "/", "org.freedesktop.DBus.ObjectManager"), "GetManagedObjects", [])
+    s.want(n, .Blue)
+}
+priv fn Setup.gadgets_came(mut s: Setup, v: dbus.Value) needs { Sys, dbus.C, std.Unsafe } {
+    let list: Vec<Gadget> = []
+    let adapter = ""
+    let on = false
+    v.each { path, faces =>
+        let g = Gadget { path: path.clone() }
+        let ours = false
+        faces.each { face, props =>
+            if face == ADAPTER && adapter.is_empty() {
+                adapter = path.clone()
+                props.each { k, x => if k == "Powered" { on = x.truth() } }
+            }
+            if face == "org.bluez.Battery1" { props.each { k, x => if k == "Percentage" { g.charge = x.int() } } }
+            if face == DEVICE {
+                ours = true
+                props.each { k, x => match k {
+                    "Alias" => g.name = x.text()
+                    "Name" => g.named = true
+                    "Icon" => g.icon = x.text()
+                    "Paired" => g.paired = x.truth()
+                    "Connected" => g.on = x.truth()
+                    "RSSI" => g.near = x.int()
+                    _ => {}
+                } }
+            }
+        }
+        if ours && (g.named || g.paired) { list.push(g.clone()) }
+    }
+    s.blue.adapter = adapter
+    s.blue.on = on
+    s.blue.gadgets = move list
+    if !on { s.blue.looking = false }
+    if on && !s.blue.looking && s.page == "Bluetooth" {
+        s.blue.looking = true
+        let _ = s.system.call(to(BLUEZ, s.blue.adapter, ADAPTER), "StartDiscovery", [])
+    }
+}
+/// BlueZ asks the user something while pairing. Calls from anyone else are turned away.
+priv fn Setup.agent_called(mut s: Setup, msg: dbus.Msg) needs { Sys, dbus.C, std.Unsafe } {
+    if msg.path != AGENT_PATH || msg.iface != "org.bluez.Agent1" {
+        s.system.refuse(msg, "org.freedesktop.DBus.Error.UnknownMethod", "nothing here")
+        return
+    }
+    s.blue.typed = ""
+    match msg.member {
+        "RequestConfirmation" => {
+            s.blue.code = six(msg.arg(1).int())
+            s.blue.call = .Some(msg.clone())
+        }
+        "RequestAuthorization" | "RequestPinCode" | "RequestPasskey" => {
+            s.blue.code = ""
+            s.blue.call = .Some(msg.clone())
+        }
+        "DisplayPasskey" | "DisplayPinCode" => {
+            s.blue.code = if msg.member == "DisplayPasskey" { six(msg.arg(1).int()) } else { msg.arg(1).text() }
+            s.blue.call = .None
+            s.system.reply(msg, [])
+        }
+        _ => {
+            s.blue.call = .None
+            s.blue.code = ""
+            s.system.reply(msg, [])
+        }
+    }
+}
+priv fn six(n: i64) -> str {
+    let out = "$n"
+    while out.len() < 6 { out = "0$out" }
+    out
+}
+priv fn gadget_icon(kind: str) -> str {
+    if kind.starts_with("audio") { "material-symbols-headphones-rounded" } else if kind == "input-mouse" { "tabler-mouse-filled" } else if kind.starts_with("input-keyboard") { "solar-keyboard-bold" } else if kind == "input-gaming" { "streamline-controller-1-solid" } else if kind == "phone" { "streamline-flex-iphone-remix" } else if kind == "computer" { "material-symbols-computer-rounded" } else { "solar-bluetooth-bold" }
+}
+priv fn Setup.reach(mut s: Setup, g: Gadget) needs { Sys, dbus.C, std.Unsafe } {
+    s.blue.busy.push(g.path.clone())
+    let n = s.system.call(to(BLUEZ, g.path, DEVICE), if g.paired { "Connect" } else { "Pair" }, [])
+    s.want(n, if g.paired { .Reach(g.path.clone()) } else { .Pair(g.path.clone()) })
+}
+fn Setup.draw_blue(mut s: Setup, mut u: kit.Ui) needs { Sys, dbus.C, std.Unsafe } {
+    if s.blue.adapter.is_empty() {
+        note(mut u, if s.asks.len() > 0 { "" } else { "This computer has no Bluetooth, or its service isn’t running." })
+        return
+    }
+    let on = s.blue.on
+    if switch(mut u, "Bluetooth", "", "solar-bluetooth-bold", mut on) {
+        s.blue.on = on
+        let n = s.system.set(to(BLUEZ, s.blue.adapter, ADAPTER), "Powered", .Bool(on))
+        s.want(n, .Done("Bluetooth could not be switched."))
+    }
+    if !s.blue.on { return }
+    let list = s.blue.gadgets.clone()
+    list.sort_by_key({ g => (0 - g.near / 10, g.name.clone()) })
+    for mine in [true, false] {
+        if mine && !list.any({ g => g.paired }) { continue }
+        heading(mut u, if mine { "My Devices" } else { "Nearby" })
+        for g in list {
+            if g.paired != mine { continue }
+            let busy = s.blue.busy.contains(g.path)
+            let about = if busy { "Connecting…" } else if g.on { "Connected${if g.charge >= 0 { " · ${g.charge}%" } else { "" }}" } else if g.paired { "Not connected" } else { "" }
+            u.keyed(g.path)
+            u.open(.Row, kit.Box { w: kit.FILL })
+            let hit = u.item(g.name, about, gadget_icon(g.icon), g.on, { mut u => if g.paired { u.icon("lucide-chevron-right", 22.0, if g.on { kit.WHITE } else { kit.TEXT_MUTED }) } })
+            u.shut()
+            if hit && !busy { if g.paired { s.blue.open = g.path.clone() } else { s.reach(g) } }
+        }
+        if !mine && !list.any({ g => !g.paired }) { note(mut u, "Looking for devices…") }
+    }
+}
+fn Setup.blue_dialogs(mut s: Setup, mut u: kit.Ui) needs { Sys, dbus.C, std.Unsafe } {
+    let found = s.blue.gadgets.find_index({ g => g.path == s.blue.open && !s.blue.open.is_empty() })
+    if found is .Some(i) {
+        let g = s.blue.gadgets[i].clone()
+        if u.dialog(g.name, if g.on { "This device is connected." } else { "This device is paired with the computer." }, 480.0, { mut u =>
+            u.row(kit.Box { w: kit.FILL, main: .End, gap: 12.0 }, { mut u =>
+                if u.button("Forget", .Danger) {
+                    let n = s.system.call(to(BLUEZ, s.blue.adapter, ADAPTER), "RemoveDevice", [.Path(g.path.clone())])
+                    s.want(n, .Done("The device could not be forgotten."))
+                    s.blue.open = ""
+                }
+                if u.button(if g.on { "Disconnect" } else { "Connect" }, .Primary) {
+                    if g.on { let _ = s.system.call(to(BLUEZ, g.path, DEVICE), "Disconnect", []) } else { s.reach(g) }
+                    s.blue.open = ""
+                }
+            })
+        }) { s.blue.open = "" }
+    }
+    let asked = s.blue.call.clone()
+    let .Some(msg) = asked else {
+        let code = s.blue.code.clone()
+        if !code.is_empty() { if u.dialog(code, "Type this code on the device, then press Enter there.", 460.0, { mut u => if ends(mut u, "", "OK", .Primary) == 2 { s.blue.code = "" } }) { s.blue.code = "" } }
+        return
+    }
+    let types = msg.member == "RequestPinCode" || msg.member == "RequestPasskey"
+    let answer: u64 = 0
+    let code = s.blue.code.clone()
+    if u.dialog(if code.is_empty() { "Pair" } else { code }, if types { "Type the code of the device." } else if code.is_empty() { "A device wants to pair with this computer." } else { "Does the device show the same code?" }, 460.0, { mut u =>
+        if types { let _ = u.field("pin", mut s.blue.typed, kit.Field { hint: "Code", focus: true }) }
+        answer = ends(mut u, "Cancel", "Pair", .Primary)
+    }) { answer = 1 }
+    if answer == 0 || answer == 2 && types && s.blue.typed.is_empty() { return }
+    if answer == 1 { s.system.refuse(msg, "org.bluez.Error.Rejected", "refused by the user") } else if msg.member == "RequestPinCode" { s.system.reply(msg, [.Str(s.blue.typed.clone())]) } else if types { s.system.reply(msg, [.U32((std.num.parse_u64(s.blue.typed.trim()) ?? 0).to_u32())]) } else { s.system.reply(msg, []) }
+    s.blue.call = .None
+    s.blue.code = ""
+}
+
+// ---- power ----
+
+priv const LAMPS: str = "/sys/class/backlight"
+fn Setup.enter_power(mut s: Setup) needs { Sys, dbus.C, std.Unsafe } {
+    let a = s.system.get_all(battery())
+    s.want(a, .Battery)
+    let b = s.system.get_all(profiles())
+    s.want(b, .Profiles)
+    for d in (try std.sys.Fs.list(LAMPS)).ok() ?? [] {
+        let max = std.num.parse_f64(read_text("$LAMPS/${d.name}/max_brightness").trim()) ?? 0.0
+        if max <= 0.0 { continue }
+        s.power.lamp = d.name.clone()
+        s.power.lamp_max = max
+        s.power.light = (std.num.parse_f64(read_text("$LAMPS/${d.name}/brightness").trim()) ?? max) / max
+        break
+    }
+}
+priv fn hours(secs: i64) -> str {
+    let (h, m) = (secs / 3600, secs / 60 % 60)
+    if h == 0 { "$m min" } else { "$h h $m min" }
+}
+fn Setup.draw_power(mut s: Setup, mut u: kit.Ui) needs { Sys, dbus.C, std.Unsafe } {
+    if s.power.has {
+        // UP_DEVICE_STATE: 1 charging, 2 discharging, 4 full
+        let about = if s.power.state == 4 { "Full" } else if s.power.state == 1 { if s.power.full > 0 { "Charging, full in ${hours(s.power.full)}" } else { "Charging" } } else if s.power.state == 2 { if s.power.left > 0 { "${hours(s.power.left)} left" } else { "On battery" } } else { "Plugged in" }
+        u.line("Battery", about, "majesticons-battery", { mut u =>
+            let f = s.power.percent / 100.0
+            u.stack_of(kit.Box { w: 160.0, h: 14.0, r: 7.0, bg: kit.NEUTRAL, clip: true }, { mut u => u.space(kit.Box { w: 160.0 * f, h: 14.0, bg: if s.power.percent <= 10.0 { kit.DANGER } else if s.power.percent <= 20.0 { kit.WARNING } else { kit.SUCCESS } }) })
+            u.text("${s.power.percent.round().to_i64()}%", kit.Font { w: 48.0, align: .End })
+        })
+    }
+    if !s.power.profiles.is_empty() {
+        let names = [profile_name(p) for p in s.power.profiles]
+        let now = s.power.profiles.find_index({ p => p == s.power.profile }) ?? 0
+        u.line("Power Mode", "Saving power makes the battery last longer; more performance makes the computer louder and warmer.", "leaf", { mut u =>
+            if u.choice("mode", names, mut now, 190.0) {
+                s.power.profile = s.power.profiles[now].clone()
+                let n = s.system.set(profiles(), "ActiveProfile", .Str(s.power.profile.clone()))
+                s.want(n, .Done("The power mode could not be changed."))
+            }
+        })
+    }
+    if !s.power.lamp.is_empty() {
+        u.line("Brightness", "", "lucide-sun-medium", { mut u =>
+            if u.slider("light", mut s.power.light, 260.0) {
+                let v = (s.power.light.max(0.01) * s.power.lamp_max).round().max(1.0)
+                let _ = s.system.call(to("org.freedesktop.login1", "/org/freedesktop/login1/session/auto", "org.freedesktop.login1.Session"), "SetBrightness", [.Str("backlight"), .Str(s.power.lamp.clone()), .U32(v.to_u32())])
+            }
+        })
+    }
+    let times: Vec<i64> = [0, 60, 120, 300, 600, 900, 1800, 3600]
+    let secs = s.conf_num("idle", "dpms_timeout", 600.0).to_i64()
+    if !times.contains(secs) { times.push(secs) }
+    let names = [if t == 0 { "Never" } else if t % 60 == 0 { "${t / 60} min" } else { "$t s" } for t in times]
+    let now = times.find_index({ t => t == secs }) ?? 0
+    u.line("Turn Off the Screen", "After this long without a key press or movement.", "solar-monitor-bold", { mut u => if u.choice("off", names, mut now, 140.0) { s.set_conf("idle", "dpms_timeout", "${times[now]}") } })
+}
+priv fn profile_name(p: str) -> str { match p { "power-saver" => "Save power", "performance" => "Performance", "balanced" => "Balanced", _ => p.clone() } }

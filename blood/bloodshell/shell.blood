@@ -103,6 +103,7 @@ pub fn run() -> u8 needs { Sys, std.Unsafe } {
         icons: xdg.Icons.open("breeze-dark")
         known: Map.new(), items: [], open: [], launcher: Launcher { apps: [], shown: [] }, preview: Preview {}, switcher: Switcher { wins: [] }, lock: LockState {}, art: Art {}, pictures: [], watched: Vec.filled(9, -1)
     }
+    s.session.quiet = u.style.quiet
     s.sound.connect()
     s.list_items()
     s.settle(mut u)
@@ -157,12 +158,19 @@ fn Shell.handle(mut s: Shell, mut u: kit.Ui, e: kit.Event) needs { Sys, std.Unsa
             s.lock.ready = true
             if s.lock.opened { s.end_lock(mut u) }
         }
+        .Restyled => s.session.quiet = u.style.quiet
         .LockEnded => {
             u.unlock(false)
             s.lock = LockState {}
         }
         _ => ()
     }
+}
+/// Do not disturb, remembered with the look.
+fn Shell.set_quiet(mut s: Shell, mut u: kit.Ui, on: bool) needs { Sys } {
+    s.session.quiet = on
+    u.style.quiet = on
+    let _ = kit.save_style(u.style)
 }
 /// Draws everything again whose content can change. The wallpaper would have to be decoded once more.
 fn Shell.refresh(s: Shell, mut u: kit.Ui) {
@@ -450,6 +458,6 @@ fn Shell.draw(mut s: Shell, mut u: kit.Ui, win: u32) needs { Sys, std.Unsafe } {
     }
 }
 fn wallpaper(u: kit.Ui) -> str needs { Sys } {
-    let own = env("LUNARIA_WALLPAPER")
+    let own = u.style.wallpaper.clone()
     if !own.is_empty() && exists(own) { own } else { "${u.assets()}/wallpapers/default.png" }
 }

@@ -12,10 +12,11 @@ fn run() -> u8 needs { Sys, dbus.C, std.Unsafe } {
         "weather" => weather()
         "files" => files(args)
         "music" => music(args)
+        "settings" => settings(args)
         "terminal" => return terminal(args)
         "--thumb" => return if args.len() == 3 && make_thumb(args[1], args[2]) { 0 } else { 1 }
         _ => {
-            kit.log("usage: lunaria-app calculator|clock|files|music|notes|terminal|weather")
+            kit.log("usage: lunaria-app calculator|clock|files|music|notes|settings|terminal|weather")
             return 2
         }
     }

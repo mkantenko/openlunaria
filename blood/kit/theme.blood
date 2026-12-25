@@ -19,7 +19,8 @@ pub const BLACK: u32 = 0xff000000
 // light windows
 pub const WINDOW_GLASS: u32 = 0xccf6fbff
 pub const PANEL: u32 = 0xfff5f8fb
-pub const SURFACE: u32 = 0xffffffff
+/// A shade off white, which tells surfaces from things that are white on a colour.
+pub const SURFACE: u32 = 0xfffefefe
 pub const SOFT: u32 = 0x1a1c1c1c
 pub const NEUTRAL: u32 = 0x261c1c1c
 pub const TEXT: u32 = 0xff1c1c1c

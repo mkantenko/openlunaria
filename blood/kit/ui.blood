@@ -26,6 +26,8 @@ pub enum Event {
     Wire { obj: u32, op: u32, args: Vec<u8> }
     /// Screens were added, removed or changed.
     Outputs
+    /// `Ui.style` changed; everything is drawn again already.
+    Restyled
     Locked
     /// The lock was refused or taken away.
     LockEnded
@@ -285,6 +287,9 @@ pub struct Ui {
     /// Colour of text that doesn't name one.
     ink: u32 = 0xff1c1c1c
     menu: Menu
+    /// The user's wishes, from `look.json`.
+    style: Style
+    style_fd: i32 = -1
 }
 
 /// Connects to the desktop; `app` is the application id. `Quit` is the first event if that fails.
@@ -292,8 +297,9 @@ pub fn Ui.new(app: str) -> Ui needs { Sys, std.Unsafe } {
     let u = Ui {
         app: app.clone(), inbuf: std.bytes.Bytes.new(), in_fds: [], out: std.bytes.Bytes.new(), out_fds: [], spare: [], objs: Map.new(), globals: []
         seat: Seat { last_at: (0.0, 0.0), finger_from: (0.0, 0.0), offers: Map.new(), copied: [], pasted: [], carried: [], drag_at: (0.0, 0.0) }, screens: [], surfs: [], events: [], alarms: [], watches: [], fonts: Fonts.new(find_assets()), pics: Map.new(), raws: Map.new(), scratch: Scratch {}
-        input: In {}, nodes: [], marks: [], texts: [], stack: [], menu: Menu { items: [] }
+        input: In {}, nodes: [], marks: [], texts: [], stack: [], menu: Menu { items: [] }, style: Style {}
     }
+    u.follow_style()
     let name = env(c"WAYLAND_DISPLAY")
     if name.is_empty() { name = "wayland-0" }
     let path = if name.starts_with("/") { name } else { "${env(c"XDG_RUNTIME_DIR")}/$name" }
@@ -679,7 +685,7 @@ fn Ui.wait(mut u: Ui, limit: u64) needs { Sys, std.Unsafe } {
         for i in 0..u.watches.len() {
             let e = rd16(p + 22 + i * 8).to_u32()
             let ready = (if e & 1 != 0 { 1u32 } else { 0 }) | (if e & 4 != 0 { 2u32 } else { 0 }) | (if e & 0x38 != 0 { 4u32 } else { 0 })
-            if ready != 0 { again.push(Event.Fd { tag: u.watches[i].tag, ready }) }
+            if ready != 0 && u.watches[i].tag == W_STYLE { u.style_changed() } else if ready != 0 { again.push(Event.Fd { tag: u.watches[i].tag, ready }) }
         }
         if rd16(p + 14) != 0 { u.read_paste() }
         if rd16(p + 6) != 0 { u.read() }

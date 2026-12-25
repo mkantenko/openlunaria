@@ -45,6 +45,8 @@ pub struct Box {
     alpha: f64 = 1.0
     /// Cuts the content off at the rounded edge.
     clip: bool = false
+    /// Keeps its colours, and those of what is inside, in the dark look.
+    own: bool = false
 }
 
 /// How text looks.
@@ -492,6 +494,13 @@ pub fn Ui.drop_image(mut u: Ui, name: str) {
     for s in mut u.surfs { for o in s.ops { if o.shape is .Image && old.contains(o.id) { s.dirty = true } } }
     for k in old { let _ = u.pics.remove(k) }
 }
+/// Reads a picture file again, which has another content now.
+pub fn Ui.forget_image(mut u: Ui, path: str) {
+    let from = std.hash.xxh64(path, 0)
+    let old = [k for k in u.pics.keys_view() if u.pics.get_view(k) is .Some(p) && p.from == from]
+    for k in old { let _ = u.pics.remove(k) }
+    u.redraw_all()
+}
 /// One of our own icons, by file name without the ending.
 pub fn Ui.icon(mut u: Ui, name: str, size: f64, color: u32) { u.icon_turned(name, size, color, 0) }
 /// The same after `turns` quarter turns clockwise.
@@ -689,7 +698,7 @@ fn Ui.share_out(mut u: Ui, i: u64, wide: bool) {
 // ---- the display list ----
 
 @derive(Copy)
-priv struct Cut { clip: Rect, round: Area = Area {}, round_r: f64 = 0.0, alpha: f64 = 1.0 }
+priv struct Cut { clip: Rect, round: Area = Area {}, round_r: f64 = 0.0, alpha: f64 = 1.0, own: bool = false }
 
 fn Ui.emit(mut u: Ui) -> Vec<Op> needs { Sys, std.Unsafe } {
     let k = u.surfs[u.si].scale
@@ -702,6 +711,7 @@ fn Ui.emit(mut u: Ui) -> Vec<Op> needs { Sys, std.Unsafe } {
         let at = Area { x: v.x, y: v.y, w: v.w, h: v.h }.scaled(k).snapped()
         let r = (v.b.r * k).min(at.w / 2.0).min(at.h / 2.0).max(0.0)
         cut.alpha *= v.b.alpha
+        cut.own = cut.own || v.b.own
         let base = Op { shape: .Fill, at, clip: cut.clip, bounds: at.outer(), round: cut.round, round_r: cut.round_r, r, k: (cut.alpha * 255.0).round().clamp(0.0, 255.0).to_u32() }
         let seen = base.k > 0 && base.bounds.meets(cut.clip)
         if v.b.shadow != 0 && base.k > 0 {
@@ -717,20 +727,20 @@ fn Ui.emit(mut u: Ui) -> Vec<Op> needs { Sys, std.Unsafe } {
         if seen {
             if v.b.bg != 0 || v.b.bg2 != 0 {
                 let f = base
-                f.c0 = premul(v.b.bg)
-                f.c1 = if v.b.bg2 != 0 { premul(v.b.bg2) } else { f.c0 }
+                f.c0 = premul(u.tone(v.b.bg, cut.own))
+                f.c1 = if v.b.bg2 != 0 { premul(u.tone(v.b.bg2, cut.own)) } else { f.c0 }
                 out.push(f)
             }
             if v.b.line != 0 {
                 let f = base
                 f.shape = .Stroke
                 f.w = (v.b.line_w * k).max(1.0).round()
-                f.c0 = premul(v.b.line)
+                f.c0 = premul(u.tone(v.b.line, cut.own))
                 f.c1 = f.c0
                 out.push(f)
             }
-            if v.mark != 0 { u.emit_marks(mut out, base, v, k) }
-            if v.text != 0 { u.emit_text(mut out, base, v, k) }
+            if v.mark != 0 { u.emit_marks(mut out, base, v, k, cut.own) }
+            if v.text != 0 { u.emit_text(mut out, base, v, k, cut.own) }
         }
         if v.b.clip {
             // Rounded corners inside rounded corners: the innermost wins.
@@ -744,7 +754,7 @@ fn Ui.emit(mut u: Ui) -> Vec<Op> needs { Sys, std.Unsafe } {
     }
     out
 }
-fn Ui.emit_marks(mut u: Ui, mut out: Vec<Op>, base: Op, v: Node, k: f64) needs { Sys, std.Unsafe } {
+fn Ui.emit_marks(mut u: Ui, mut out: Vec<Op>, base: Op, v: Node, k: f64, own: bool) needs { Sys, std.Unsafe } {
     let from = out.len()
     let n = v.mark
     while n != 0 {
@@ -756,7 +766,7 @@ fn Ui.emit_marks(mut u: Ui, mut out: Vec<Op>, base: Op, v: Node, k: f64) needs {
             let words = m.w.to_u64() - 1
             let w = base.at.w.to_i32()
             let h = base.at.h.to_i32()
-            f.id = u.pic_id(m.id, words, w, h)
+            f.id = u.pic_id(m.id, words, w, h, own)
             let .Some(p) = u.pics.get_view(f.id) else { continue }
             f.clip = f.clip.clip(base.at.outer())
             f.at = Area { x: base.at.x + ((w - p.w) / 2).to_f64(), y: base.at.y + ((h - p.h) / 2).to_f64(), w: p.w.to_f64(), h: p.h.to_f64() }
@@ -769,8 +779,8 @@ fn Ui.emit_marks(mut u: Ui, mut out: Vec<Op>, base: Op, v: Node, k: f64) needs {
         f.bounds = f.at.outer()
         f.r = if m.shape is .Fill { (m.r * k).min(f.at.w / 2.0).min(f.at.h / 2.0) } else { m.r * k }
         f.w = m.w * k
-        f.c0 = premul(m.c0)
-        f.c1 = premul(m.c1)
+        f.c0 = premul(u.tone(m.c0, own))
+        f.c1 = premul(u.tone(m.c1, own))
         f.p = if m.shape is .Arc { Ends { a: (v.x + m.p.a) * k, b: (v.y + m.p.b) * k, c: m.p.c, d: m.p.d } } else { Ends { a: (v.x + m.p.a) * k, b: (v.y + m.p.b) * k, c: (v.x + m.p.c) * k, d: (v.y + m.p.d) * k } }
         if f.bounds.meets(f.clip) { out.push(f) }
     }
@@ -788,11 +798,12 @@ fn Ui.emit_marks(mut u: Ui, mut out: Vec<Op>, base: Op, v: Node, k: f64) needs {
     }
 }
 /// The key in `pics` of a picture at this size, loading it if it is new.
-fn Ui.pic_id(mut u: Ui, id: u64, words: u64, w: i32, h: i32) -> u64 needs { Sys } {
+fn Ui.pic_id(mut u: Ui, id: u64, words: u64, w: i32, h: i32, own: bool) -> u64 needs { Sys } {
     let path = u.texts[words].text.clone()
     let f = u.texts[words].font
+    if f.color != 0 { f.color = u.tone(f.color, own) }
     let fit: Fit = if f.lines == 1 { .Cover } else { .Contain }
-    let key = id ^ (w.to_u64() << 40) ^ (h.to_u64() << 20)
+    let key = id ^ (w.to_u64() << 40) ^ (h.to_u64() << 20) ^ f.color.to_u64().wrapping_mul(0x9e3779b97f4a7c15)
     let pic: Option<Pic> = .None
     if path.starts_with("mem:") {
         let .Some(raw) = u.raws.get_view(path[4..path.len()].clone()) else { return 0 }
@@ -818,7 +829,7 @@ fn Ui.pic_id(mut u: Ui, id: u64, words: u64, w: i32, h: i32) -> u64 needs { Sys 
     u.pics.insert(key, move got)
     key
 }
-fn Ui.emit_text(mut u: Ui, mut out: Vec<Op>, base: Op, v: Node, k: f64) needs { Sys, std.Unsafe } {
+fn Ui.emit_text(mut u: Ui, mut out: Vec<Op>, base: Op, v: Node, k: f64, own: bool) needs { Sys, std.Unsafe } {
     let t = v.text.to_u64() - 1
     let f = u.texts[t].font
     let tall = line_height(f)
@@ -839,7 +850,7 @@ fn Ui.emit_text(mut u: Ui, mut out: Vec<Op>, base: Op, v: Node, k: f64) needs { 
         // Slanted and stacked letters reach a little outside their line.
         o.at = Area { x: x - f.size * k * 0.25, y: y - f.size * k * 1.2, w: w + f.size * k * 0.5, h: f.size * k * 1.65 }
         o.bounds = o.at.outer()
-        o.c0 = premul(f.color)
+        o.c0 = premul(u.tone(f.color, own))
         out.push(o)
     }
 }

@@ -33,7 +33,7 @@ fn Shell.draw_bar(mut s: Shell, mut u: kit.Ui, screen: u32) needs { Sys, std.Uns
 
     u.open(.Row, kit.Box { h: kit.FILL, gap: 15.0, cross: .Center })
     u.open(.Row, kit.Box { gap: 7.0 })
-    if s.session.player() is .Some(p) {
+    if u.style.media && s.session.player() is .Some(p) {
         let title = std.text.join([x.clone() for x in [s.session.players[p].title.clone(), s.session.players[p].artist.clone()] if !x.is_empty()], " - ")
         if pill(mut u, "media", if title.is_empty() { "Media" } else { title }, 0xff2fae1c, { mut u =>
             u.open(.Stack, kit.Box { w: 26.0, h: 26.0, r: 6.0, clip: true, bg: 0x33000000 })
@@ -41,7 +41,7 @@ fn Shell.draw_bar(mut s: Shell, mut u: kit.Ui, screen: u32) needs { Sys, std.Uns
             u.shut()
         }) { s.toggle(.Player, screen) }
     }
-    if s.session.quiet && pill(mut u, "quiet", "Do not Disturb", 0xffc8202a, { mut u => u.icon("ic-round-do-not-disturb-on", 26.0, 0) }) { s.session.quiet = false }
+    if s.session.quiet && pill(mut u, "quiet", "Do not Disturb", 0xffc8202a, { mut u => u.icon("ic-round-do-not-disturb-on", 26.0, 0) }) { s.set_quiet(mut u, false) }
     u.shut()
     let layout = s.comp.short_layout()
     if !layout.is_empty() {
@@ -69,7 +69,7 @@ fn Shell.draw_bar(mut s: Shell, mut u: kit.Ui, screen: u32) needs { Sys, std.Uns
     u.keyed("clock")
     u.open(.Row, kit.Box { h: 52.0, cross: .Center })
     if u.touch().clicked { s.toggle(.Notices, screen) }
-    u.text("${s.clock.day}  ${s.clock.time}", kit.Font { weight: kit.STRONG })
+    u.text("${if u.style.date { "${s.clock.day}  " } else { "" }}${kit.clock_text(s.clock.hour, s.clock.min, u.style.twelve)}", kit.Font { weight: kit.STRONG })
     u.shut()
     u.shut()
     u.shut()
@@ -79,7 +79,7 @@ fn draw_battery(mut u: kit.Ui, b: Battery, size: f64) {
     let ink = if b.charging { kit.SUCCESS } else if b.percent <= 10 { kit.DANGER } else if b.percent <= 20 { kit.WARNING } else { 0 }
     u.open(.Row, kit.Box { gap: 2.0, cross: .Center })
     u.icon_turned("majesticons-battery", size + 3.0, ink, 3)
-    u.text("${b.percent}%", kit.Font { size })
+    if u.style.percent { u.text("${b.percent}%", kit.Font { size }) }
     u.shut()
 }
 /// A 40 high capsule for something that is going on, glowing from below. True when it was clicked.

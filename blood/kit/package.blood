@@ -6,7 +6,7 @@ Package {
     deps: [Dep { name: "svg", source: .Blood }, Dep { name: "image", source: .Blood }]
     ffi: .Some { value: Ffi {
         symbols: [
-            "clock_gettime", "close", "connect", "fcntl", "free", "ftruncate", "getenv", "malloc", "malloc_trim", "memcpy", "memfd_create", "memset"
+            "clock_gettime", "close", "connect", "fcntl", "free", "ftruncate", "getenv", "inotify_*", "malloc", "malloc_trim", "memcpy", "memfd_create", "memset"
             "mmap", "munmap", "open", "pipe2", "poll", "pread", "read", "recvmsg", "sendmsg", "socket", "strlen", "write"
             "dlsym", "kill", "posix_spawn*", "waitpid"
             "xkb_*", "FT_*", "Fc*", "hb_*"

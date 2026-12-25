@@ -150,6 +150,17 @@ priv fn answer_line(mut c: Comp, k: u32, line: [u8]) needs { Sys, std.Unsafe } {
             }
             reply(mut c, k, "{\"ok\":true,\"windows\":[$out]}")
         }
+        "outputs" => {
+            let out = ""
+            for o in c.outputs.all() {
+                let i = ix(o)
+                let modes = ""
+                for m in c.outputs.items[i].modes { modes = "$modes${if modes.is_empty() { "" } else { "," }}[${m.w},${m.h},${m.refresh}]" }
+                let now = c.outputs.items[i].mode
+                out = "$out${if out.is_empty() { "" } else { "," }}{\"name\":${std.json.encode(c.outputs.items[i].name)},\"make\":${std.json.encode(c.outputs.items[i].make)},\"model\":${std.json.encode(c.outputs.items[i].model)},\"enabled\":${c.outputs.items[i].enabled},\"x\":${c.outputs.items[i].x},\"y\":${c.outputs.items[i].y},\"w\":${now.w},\"h\":${now.h},\"refresh\":${now.refresh},\"scale\":${c.outputs.items[i].scale},\"transform\":${c.outputs.items[i].transform},\"modes\":[$modes]}"
+            }
+            reply(mut c, k, "{\"ok\":true,\"outputs\":[$out]}")
+        }
         "screenshot" => if path.starts_with("/") {
             c.shots.push((k, path))
             screens_on(mut c)
