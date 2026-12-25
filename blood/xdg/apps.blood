@@ -1,0 +1,243 @@
+/// Installed applications: desktop entries, searching them and the command that starts one.
+namespace xdg
+
+pub struct Entry {
+    /// The file's name without `.desktop`.
+    pub id: str = ""
+    pub name: str = ""
+    pub generic: str = "", pub comment: str = "", pub icon: str = ""
+    pub exec: str = ""
+    /// Folder to start in; empty for any.
+    pub dir: str = ""
+    pub terminal: bool = false
+    /// Not meant for menus.
+    pub hidden: bool = false
+    pub categories: Vec<str>, pub keywords: Vec<str>
+    /// The app id its windows have, when it isn't `id`.
+    pub window_class: str = ""
+}
+
+priv fn var(name: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? "" }
+priv fn or(a: str, b: str) -> str { if a.is_empty() { b.clone() } else { a.clone() } }
+
+/// `$XDG_DATA_HOME`, then the system's data folders, most important first and without repeats.
+pub fn data_dirs() -> Vec<str> needs { std.sys.Env } {
+    let out = [or(var("XDG_DATA_HOME"), "${var("HOME")}/.local/share")]
+    for d in or(var("XDG_DATA_DIRS"), "/usr/local/share:/usr/share").split(":") {
+        let clean = std.text.strip_suffix(d, "/") ?? d.clone()
+        if !clean.is_empty() && !out.contains(clean) { out.push(clean) }
+    }
+    out
+}
+pub fn config_dir() -> str needs { std.sys.Env } { or(var("XDG_CONFIG_HOME"), "${var("HOME")}/.config") }
+
+/// How well `[xx]` fits the user's language: 3 for language and country, 1 for the language, 0 for not at all.
+priv fn locale_rank(tag: str, lang: str) -> u64 {
+    let full = std.text.split_once(lang, ".") ?? std.text.Pair { before: lang.clone(), after: "" }
+    let short = std.text.split_once(full.before, "_") ?? std.text.Pair { before: full.before.clone(), after: "" }
+    if tag == full.before { 3 } else if tag == short.before { 1 } else { 0 }
+}
+priv fn items(s: str) -> Vec<str> { [p.trim() for p in s.split(";") if !p.trim().is_empty()] }
+priv fn unescape(s: str) -> str { if s.contains("\\") { s.replace("\\s", " ").replace("\\n", "\n").replace("\\t", "\t").replace("\\\\", "\\") } else { s.clone() } }
+
+/// Reads one desktop file; `.None` when it isn't an application or is not for this desktop.
+priv fn parse(id: str, text: str, lang: str, desktop: str) -> Option<Entry> needs { std.sys.Fs, std.sys.Env } {
+    let e = Entry { id: id.clone(), categories: [], keywords: [] }
+    let here = false
+    let app = false
+    let best_name: u64 = 0
+    let best_generic: u64 = 0
+    let best_words: u64 = 0
+    for line in text.lines() {
+        if line.starts_with("[") {
+            if here { break }
+            here = line.starts_with("[Desktop Entry]")
+            continue
+        }
+        if !here || line.starts_with("#") { continue }
+        let kv = std.text.split_once(line, "=") ?? std.text.Pair { before: "", after: "" }
+        let key = kv.before.trim()
+        let value = kv.after.trim()
+        let rank: u64 = 0
+        if key.ends_with("]") {
+            let p = std.text.split_once(key, "[") ?? std.text.Pair { before: "", after: "]" }
+            rank = locale_rank(p.after[0..p.after.len() - 1], lang)
+            if rank == 0 { continue }
+            key = p.before.clone()
+        }
+        match key {
+            "Name" => if rank >= best_name { best_name = rank; e.name = unescape(value) }
+            "GenericName" => if rank >= best_generic { best_generic = rank; e.generic = unescape(value) }
+            "Keywords" => if rank >= best_words { best_words = rank; e.keywords = items(value) }
+            "Comment" => if rank > 0 || e.comment.is_empty() { e.comment = unescape(value) }
+            "Icon" => e.icon = value
+            "Exec" => e.exec = unescape(value)
+            "Path" => e.dir = value
+            "Terminal" => e.terminal = value == "true"
+            "NoDisplay" => if value == "true" { e.hidden = true }
+            "Hidden" => if value == "true" { return .None }
+            "Categories" => e.categories = items(value)
+            "StartupWMClass" => e.window_class = value
+            "Type" => app = value == "Application"
+            "OnlyShowIn" => if !items(value).contains(desktop) { e.hidden = true }
+            "NotShowIn" => if items(value).contains(desktop) { e.hidden = true }
+            "TryExec" => if !runnable(value) { return .None }
+            _ => ()
+        }
+    }
+    if app && !e.name.is_empty() { .Some(e) } else { .None }
+}
+/// Whether a program is installed.
+pub fn runnable(name: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if name.contains("/") { return there(name) }
+    for d in var("PATH").split(":") { if !d.is_empty() && there("$d/$name") { return true } }
+    false
+}
+priv fn there(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false } }
+priv fn read(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { Option.Some(std.sys.Fs.read_text(path)?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
+}
+priv fn list(path: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
+    try { std.sys.Fs.list(path)? } catch { std.sys.IoError { .. } => [] }
+}
+priv fn load(path: str, id: str) -> Option<Entry> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(text) = read(path) else { return .None }
+    parse(id, text, or(var("LC_ALL"), or(var("LC_MESSAGES"), var("LANG"))), or(var("XDG_CURRENT_DESKTOP"), "Lunaria"))
+}
+
+/// The entry with this id (a trailing `.desktop` is fine), hidden ones included.
+pub fn app(id: str) -> Option<Entry> needs { std.sys.Fs, std.sys.Env } {
+    let short = std.text.strip_suffix(id, ".desktop") ?? id.clone()
+    if short.is_empty() || short.contains("/") { return .None }
+    for d in data_dirs() {
+        let path = "$d/applications/$short.desktop"
+        if there(path) { return load(path, short) }
+    }
+    .None
+}
+
+priv fn collect(dir: str, prefix: str, mut seen: Set<str>, mut out: Vec<Entry>) needs { std.sys.Fs, std.sys.Env } {
+    for f in list(dir) {
+        if f.name.starts_with(".") { continue }
+        if f.name.ends_with(".desktop") {
+            let id = "$prefix${std.text.strip_suffix(f.name, ".desktop") ?? ""}"
+            // The first folder wins, even when its file only says the app is gone.
+            if !seen.insert(id.clone()) { continue }
+            if load("$dir/${f.name}", id) is .Some(e) { out.push(e) }
+        } else if f.kind is .Dir && prefix.len() < 40 { collect("$dir/${f.name}", "$prefix${f.name}-", mut seen, mut out) }
+    }
+}
+/// Every installed application by name, hidden ones included.
+pub fn apps() -> Vec<Entry> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<Entry> = []
+    let seen: Set<str> = Set.new()
+    for d in data_dirs() { collect("$d/applications", "", mut seen, mut out) }
+    out.sort_by({ (a: Entry, b: Entry) -> Ordering => std.text.cmp(a.name.lower(), b.name.lower()) })
+    out
+}
+
+/// The application a window belongs to, from the app id it reports.
+pub fn app_of_window(app_id: str) -> Option<Entry> needs { std.sys.Fs, std.sys.Env } {
+    if app_id.is_empty() { return .None }
+    for id in [app_id.clone(), app_id.lower()] { if app(id) is .Some(e) { return .Some(e) } }
+    let want = app_id.lower()
+    let near: Option<Entry> = .None
+    for e in move apps() {
+        if e.window_class.lower() == want || e.id.lower() == want { return .Some(e) }
+        // `org.kde.konsole` for windows that say `konsole`.
+        if near.is_none() && e.id.lower().ends_with(".$want") { near = .Some(e) }
+    }
+    near
+}
+
+/// Places in `list` that match what was typed: names that start with it first, then other matches.
+pub fn search(list: Vec<Entry>, typed: str) -> Vec<u64> {
+    let q = typed.trim().lower()
+    let first: Vec<u64> = []
+    let rest: Vec<u64> = []
+    for i in 0..list.len() {
+        if list[i].hidden { continue }
+        let name = list[i].name.lower()
+        if name.starts_with(q) { first.push(i) } else if name.contains(q) || list[i].generic.lower().contains(q) || list[i].keywords.any({ k => k.lower().contains(q) }) { rest.push(i) }
+    }
+    first.append_copy(rest)
+    first
+}
+
+/// The program and arguments that start an application, with `files` (paths or links) to open.
+pub fn Entry.command(e: Entry, files: Vec<str>) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<str> = []
+    if e.terminal {
+        for t in ["konsole", "kgx", "foot", "alacritty", "kitty", "xterm"] {
+            if runnable(t) {
+                out.push(t.clone())
+                out.push(if t == "kgx" { "--" } else { "-e" })
+                break
+            }
+        }
+    }
+    for (word, quoted) in words(e.exec) {
+        match word {
+            "%f" | "%u" if !quoted => if files.len() > 0 { out.push(files[0].clone()) }
+            "%F" | "%U" if !quoted => for f in files { out.push(f.clone()) }
+            "%i" if !quoted => if !e.icon.is_empty() {
+                out.push("--icon")
+                out.push(e.icon.clone())
+            }
+            _ => out.push(expand(word, e, files))
+        }
+    }
+    out
+}
+priv fn expand(word: str, e: Entry, files: Vec<str>) -> str {
+    if !word.contains("%") { return word.clone() }
+    let first = files.get_cloned(0) ?? ""
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < word.len() {
+        if word.byte(i) != '%' || i + 1 >= word.len() {
+            out.push_byte(word.byte(i))
+            i += 1
+            continue
+        }
+        match word.byte(i + 1) {
+            '%' => out.push_byte('%')
+            'c' => out.push_str(e.name)
+            'f' | 'u' => out.push_str(first)
+            _ => ()
+        }
+        i += 2
+    }
+    std.text.from_utf8_lossy(out)
+}
+/// Splits an `Exec` line; the flag tells whether the word was quoted.
+priv fn words(s: str) -> Vec<(str, bool)> {
+    let out: Vec<(str, bool)> = []
+    let cur = std.bytes.Bytes.new()
+    let open = false
+    let any = false
+    let quoted = false
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            open = !open
+            any = true
+            quoted = true
+        } else if b == '\\' && open && i + 1 < s.len() {
+            i += 1
+            cur.push_byte(s.byte(i))
+        } else if (b == ' ' || b == '\t') && !open {
+            if any { out.push((std.text.from_utf8_lossy(cur), quoted)) }
+            cur.clear()
+            any = false
+            quoted = false
+        } else {
+            cur.push_byte(b)
+            any = true
+        }
+        i += 1
+    }
+    if any { out.push((std.text.from_utf8_lossy(cur), quoted)) }
+    out
+}

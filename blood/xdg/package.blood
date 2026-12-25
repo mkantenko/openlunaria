@@ -1,0 +1,5 @@
+Package {
+    name: "xdg"
+    version: "0.1.0"
+    caps: [.Fs, .Env]
+}

@@ -1,4 +1,4 @@
 Workspace {
-    members: ["compositor", "dbus", "scanner"]
+    members: ["compositor", "dbus", "scanner", "xdg"]
     toolchain: "0.0.22"
 }
