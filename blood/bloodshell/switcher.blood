@@ -19,7 +19,7 @@ fn Shell.switch_by(mut s: Shell, mut u: kit.Ui, by: i64) needs { Sys } {
     }
     let n = s.switcher.wins.len().to_i64()
     s.switcher.at = ((s.switcher.at.to_i64() + by + n) % n).to_u64()
-    u.redraw_all()
+    s.refresh(mut u)
 }
 fn Shell.switch_done(mut s: Shell, mut u: kit.Ui) {
     if s.switcher.on { s.windows.activate(mut u, s.switcher.wins[s.switcher.at]) }

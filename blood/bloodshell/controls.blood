@@ -26,11 +26,11 @@ fn Shell.draw_controls(mut s: Shell, mut u: kit.Ui) needs { Sys, std.Unsafe } {
         .Moved => {
             if s.sound.muted { s.sound.toggle_mute() }
             s.sound.set(volume)
-            u.redraw_all()
+            s.refresh(mut u)
         }
         .Clicked => {
             s.sound.toggle_mute()
-            u.redraw_all()
+            s.refresh(mut u)
         }
         .Nothing => ()
     }

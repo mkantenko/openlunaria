@@ -87,6 +87,7 @@ const T_SWITCHER: u32 = 8
 const T_SHOTS: u32 = 9
 const T_SOUND: u32 = 10
 const T_SCREENSHOT: u32 = 11
+const T_TIDY: u32 = 12
 
 const MS: u64 = 1000000
 pub const BAR: f64 = 82.0
@@ -123,14 +124,14 @@ pub fn run() -> u8 needs { Sys, std.Unsafe } {
 
 fn Shell.handle(mut s: Shell, mut u: kit.Ui, e: kit.Event) needs { Sys, std.Unsafe } {
     match e {
-        .Fd { tag, ready } => if s.ready(mut u, tag) { u.redraw_all() }
+        .Fd { tag, ready } => if s.ready(mut u, tag) { s.refresh(mut u) }
         .Wire { obj, op, args } => match s.windows.heard(mut u, obj, op, args) {
             .List => {
                 s.list_items()
                 s.check_switcher()
-                u.redraw_all()
+                s.refresh(mut u)
             }
-            .Flags | .Picture => u.redraw_all()
+            .Flags | .Picture => s.refresh(mut u)
             .Idle => s.start_lock(mut u)
             .Nothing => ()
         }
@@ -142,7 +143,8 @@ fn Shell.handle(mut s: Shell, mut u: kit.Ui, e: kit.Event) needs { Sys, std.Unsa
             if tag == T_SWITCHER { s.switcher.shown = s.switcher.on }
             if tag == T_SOUND { s.sound.connect() }
             if tag == T_SCREENSHOT { s.save_screenshot() }
-            if tag == T_SECOND || tag == T_PREVIEW { u.redraw_all() }
+            if tag == T_TIDY { let _ = C.malloc_trim(0) }
+            if tag == T_SECOND || tag == T_PREVIEW { s.refresh(mut u) }
         }
         .Close { win } => {
             let main = s.open.any({ o => o.win == win && o.part == .Main })
@@ -163,6 +165,14 @@ fn Shell.handle(mut s: Shell, mut u: kit.Ui, e: kit.Event) needs { Sys, std.Unsa
         }
         _ => ()
     }
+}
+/// Draws everything again whose content can change. The wallpaper would have to be decoded once more.
+fn Shell.refresh(s: Shell, mut u: kit.Ui) {
+    for o in s.open { match o.part {
+        .Wallpaper | .Catcher | .Dim => ()
+        _ => u.redraw(o.win)
+    } }
+    if s.lock.on { for win in [x.id for x in u.surfs if x.kind is .Lock] { u.redraw(win) } }
 }
 /// A service has news; true when something on screen may have changed.
 fn Shell.ready(mut s: Shell, mut u: kit.Ui, tag: u32) -> bool needs { Sys, std.Unsafe } {
@@ -237,13 +247,20 @@ fn Shell.toggle(mut s: Shell, p: Popup, screen: u32) {
 
 fn Shell.has(s: Shell, part: Part) -> bool { s.open.any({ o => o.part == part }) }
 fn Shell.shut(mut s: Shell, mut u: kit.Ui, part: Part) needs { Sys } {
+    if !s.has(part) { return }
     for o in s.open.clone() { if o.part == part { u.close(o.win) } }
+    tidy_soon(mut u)
     s.open.retain({ o => o.part != part })
 }
-fn Shell.show(mut s: Shell, mut u: kit.Ui, part: Part, l: kit.Layer) {
+fn Shell.show(mut s: Shell, mut u: kit.Ui, part: Part, l: kit.Layer) needs { Sys } {
     let win = u.layer(l)
     if win != 0 { s.open.push(Open { win, part, screen: l.screen }) }
+    tidy_soon(mut u)
 }
+
+/// Pictures are large while they are decoded. The C library keeps that memory unless it is told to
+/// give it back, which is worth doing once things are quiet.
+fn tidy_soon(mut u: kit.Ui) needs { Sys } { u.timer(T_TIDY, kit.now_ns() + 1000 * MS) }
 
 fn Shell.settle(mut s: Shell, mut u: kit.Ui) needs { Sys, std.Unsafe } {
     s.settle_screens(mut u)

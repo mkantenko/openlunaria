@@ -4,11 +4,7 @@ Package {
     entry: "bloodshell.main"
     deps: [Dep { name: "dbus", allow_ffi: true }, Dep { name: "kit", allow_ffi: true }, Dep { name: "xdg", caps: [.Env, .Fs] }]
     ffi: .Some { value: Ffi {
-        symbols: [
-            "clock_gettime", "close", "connect", "dlsym", "fcntl", "free", "getpwuid", "getuid", "inotify_*", "kill", "localtime_r"
-            "malloc", "memcpy", "memset", "pipe2", "posix_spawn*", "read", "send", "setlocale", "socket", "strdup", "strftime"
-            "strlen", "time", "timerfd_*", "waitpid", "write", "pam_*", "bloodshell_*"
-        ]
+        symbols: ["bloodshell_*", "close", "connect", "fcntl", "free", "getpwuid", "getuid", "inotify_*", "localtime_r", "malloc_trim", "memset", "pam_*", "read", "send", "setlocale", "socket", "strdup", "strftime", "time", "timerfd_*", "write"]
         linux: Link { libs: ["pam"] }
     } }
 }

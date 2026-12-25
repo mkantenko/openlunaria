@@ -4,18 +4,20 @@ namespace bloodshell
 
 const NAVY: u32 = 0xff0c243b
 
-fn Shell.start_lock(mut s: Shell, mut u: kit.Ui) {
+fn Shell.start_lock(mut s: Shell, mut u: kit.Ui) needs { Sys } {
     if s.lock.on || !u.lock() { return }
     s.lock = LockState { on: true }
     s.goal = .None
     s.switcher = Switcher { wins: [] }
     s.osd_until = 0
+    tidy_soon(mut u)
 }
 fn Shell.end_lock(mut s: Shell, mut u: kit.Ui) needs { Sys } {
     u.unlock(true)
     u.wipe(mut s.lock.typed)
     s.lock = LockState {}
-    u.redraw_all()
+    tidy_soon(mut u)
+    s.refresh(mut u)
 }
 fn Shell.submit(mut s: Shell, mut u: kit.Ui) needs { Sys, std.Unsafe } {
     if s.lock.typed.is_empty() || s.lock.checking.pid != 0 { return }
@@ -103,7 +105,7 @@ fn Shell.draw_password(mut s: Shell, mut u: kit.Ui) needs { Sys, std.Unsafe } {
         let e = u.field("password", mut s.lock.typed, kit.Field { hint, kind: .Password, size: 19.0, h: 54.0, focus: true, bare: true })
         if e.changed {
             s.lock.note = ""
-            u.redraw_all()
+            s.refresh(mut u)
         }
         if e.entered { s.submit(mut u) }
     }

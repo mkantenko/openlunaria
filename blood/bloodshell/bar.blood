@@ -60,7 +60,7 @@ fn Shell.draw_bar(mut s: Shell, mut u: kit.Ui, screen: u32) needs { Sys, std.Uns
     if t.clicked { s.toggle(.Controls, screen) }
     if t.hover && u.input.act is .Scroll && s.sound.ready {
         s.sound.set((s.sound.volume - u.input.dy / 96.0 * 0.05).clamp(0.0, 1.0))
-        u.redraw_all()
+        s.refresh(mut u)
     }
     if s.machine.airplane.on { u.icon("plane", 21.0, 0) } else { u.icon("material-symbols-wifi-rounded", 21.0, if s.machine.network.online { 0 } else { white(0.5) }) }
     u.icon(if s.sound.volume >= 0.5 && !s.sound.muted { "gravity-ui-volume-fill" } else { "gravity-ui-volume-low-fill" }, 24.0, if s.sound.muted { white(0.5) } else { 0 })
@@ -224,7 +224,7 @@ fn Shell.draw_menu(mut s: Shell, mut u: kit.Ui) needs { Sys, std.Unsafe } {
         } else {
             s.pins.toggle(id)
             s.list_items()
-            u.redraw_all()
+            s.refresh(mut u)
         }
         return
     }
