@@ -1,0 +1,57 @@
+/// Pictures: loaded, scaled to their size on screen, and only then kept.
+namespace kit
+
+/// Premultiplied pixels. `from` is the hash of the path or name; `own` ones stay until they are dropped.
+pub struct Pic { w: i32, h: i32, px: Vec<u32>, from: u64 = 0, own: bool = false }
+/// Pixels under a name; `im` is empty when they are used exactly as they came.
+pub struct Raw { im: image.Image, version: u64, exact: bool = false }
+
+@derive(Copy, Eq)
+pub enum Fit {
+    /// Whole picture, inside the box.
+    Contain
+    /// Fills the box; what sticks out is cut off.
+    Cover
+}
+
+fn load(path: str, w: i32, h: i32) -> Option<image.Image> needs { Sys } {
+    let .Some(data) = read_file(path) else { return .None }
+    if path.ends_with(".svg") {
+        return (try draw_svg(data, w, h)).ok()
+    }
+    (try image.decode(data, image.Caps.default())).ok()
+}
+fn draw_svg(data: [u8], w: i32, h: i32) -> image.Image fails { svg.Error } {
+    // Fit by the longer side.
+    let v = svg.probe_svg_viewport(data, 0, 0)?
+    let tall = v.height.to_f64() * w.to_f64() > v.width.to_f64() * h.to_f64()
+    let s = if tall { svg.render(data, 0, h.to_u64())? } else { svg.render(data, w.to_u64(), 0)? }
+    image.Image { w: s.width.to_u32(), h: s.height.to_u32(), pixels: move s.pixels }
+}
+
+/// Scales `src` for a `w` x `h` box and answers premultiplied pixels, tinted when `tint` isn't 0,
+/// after `turns` quarter turns clockwise. Turned pictures should be square.
+pub fn prepare(src: view image.Image, w: i32, h: i32, fit: Fit, tint: u32, turns: i32) -> Option<Pic> {
+    if src.w == 0 || src.h == 0 || w <= 0 || h <= 0 { return .None }
+    let kx = w.to_f64() / src.w.to_f64()
+    let ky = h.to_f64() / src.h.to_f64()
+    let k = if fit is .Contain { kx.min(ky) } else { kx.max(ky) }
+    let fw = imax((src.w.to_f64() * k).round().to_i32(), 1)
+    let fh = imax((src.h.to_f64() * k).round().to_i32(), 1)
+    let .Some(im) = (try image.resample(src, fw.to_u32(), fh.to_u32(), .Lanczos)).ok() else { return .None }
+    let ow = imin(fw, w)
+    let oh = imin(fh, h)
+    let ox = (fw - ow) / 2
+    let oy = (fh - oh) / 2
+    let px: Vec<u32> = Vec.with_capacity((ow * oh).to_u64())
+    let b: [u8] = im.pixels
+    for y in 0..oh {
+        for x in 0..ow {
+            let (sx, sy) = match turns & 3 { 1 => (y, oh - 1 - x), 2 => (ow - 1 - x, oh - 1 - y), 3 => (ow - 1 - y, x), _ => (x, y) }
+            let i = ((iclamp(sy + oy, 0, fh - 1) * fw + iclamp(sx + ox, 0, fw - 1)) * 4).to_u64()
+            let a = b[i + 3].to_u32()
+            px.push(if tint != 0 { scale(premul(tint), a) } else { premul((a << 24) | (b[i].to_u32() << 16) | (b[i + 1].to_u32() << 8) | b[i + 2].to_u32()) })
+        }
+    }
+    .Some(Pic { w: ow, h: oh, px: move px })
+}

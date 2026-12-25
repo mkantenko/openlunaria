@@ -1,0 +1,92 @@
+/// The design tokens of Lunaria: one look for the shell and every app.
+/// Values come from Figma; docs/design-tokens.md says which frame each one is from.
+namespace kit
+
+// brand and state
+pub const ACCENT: u32 = 0xff007fff
+pub const ACCENT_TOP: u32 = 0xff60a5ff
+pub const ACCENT_BOTTOM: u32 = 0xff4781ff
+/// Main button of system dialogs.
+pub const SYSTEM_TOP: u32 = 0xff21aaff
+pub const SYSTEM_BOTTOM: u32 = 0xff006fff
+pub const FOCUS: u32 = 0xff009dff
+pub const DANGER: u32 = 0xffff453a
+pub const SUCCESS: u32 = 0xff30d158
+pub const WARNING: u32 = 0xffff9f0a
+pub const WHITE: u32 = 0xffffffff
+pub const BLACK: u32 = 0xff000000
+
+// light windows
+pub const WINDOW_GLASS: u32 = 0xccf6fbff
+pub const PANEL: u32 = 0xfff5f8fb
+pub const SURFACE: u32 = 0xffffffff
+pub const SOFT: u32 = 0x1a1c1c1c
+pub const NEUTRAL: u32 = 0x261c1c1c
+pub const TEXT: u32 = 0xff1c1c1c
+pub const TEXT_MUTED: u32 = 0x801d1d1d
+pub const PLACEHOLDER: u32 = 0xbf1c1c1c
+pub const DIVIDER: u32 = 0x1f1c1c1c
+
+// dark glass: the shell and system dialogs
+pub const GLASS: u32 = 0xb3000000
+pub const GLASS_LINE: u32 = 0x6bffffff
+pub const GLASS_TILE: u32 = 0x4dffffff
+pub const GLASS_TILE_LINE: u32 = 0x40ffffff
+pub const GLASS_TRACK: u32 = 0x6b000000
+pub const ON_DARK: u32 = 0xffffffff
+pub const ON_DARK_MUTED: u32 = 0xbfffffff
+pub const KNOB_LINE: u32 = 0xffe8f1ff
+
+// file tags
+pub const TAG_RED: u32 = 0xfff32f23
+pub const TAG_ORANGE: u32 = 0xfff38800
+pub const TAG_YELLOW: u32 = 0xfff2bf00
+pub const TAG_GREEN: u32 = 0xff30d158
+pub const TAG_BLUE: u32 = 0xff0a84ff
+pub const TAG_PURPLE: u32 = 0xffbf5af2
+pub const TAG_GRAY: u32 = 0xffb9b9b9
+
+// corner radius
+pub const R_WINDOW: f64 = 29.0
+pub const R_PANEL: f64 = 24.0
+pub const R_CONTENT: f64 = 18.0
+pub const R_CARD: f64 = 15.0
+pub const R_BUTTON: f64 = 12.0
+pub const R_CONTROL: f64 = 9.0
+pub const R_SMALL: f64 = 6.0
+pub const R_TASKBAR: f64 = 23.0
+pub const R_DIALOG: f64 = 27.0
+pub const R_PILL: f64 = 999.0
+
+// text sizes
+pub const T_TINY: f64 = 12.0
+pub const T_SMALL: f64 = 14.0
+pub const T_LABEL: f64 = 18.0
+pub const T_BODY: f64 = 21.0
+pub const T_TITLE: f64 = 22.0
+pub const T_LARGE: f64 = 32.0
+pub const T_CLOCK: f64 = 131.0
+
+// weights
+pub const REGULAR: i32 = 400
+pub const MEDIUM: i32 = 500
+pub const STRONG: i32 = 600
+pub const BOLD: i32 = 700
+
+// sizes
+pub const FRAME: f64 = 6.0
+pub const TITLE_BAR: f64 = 44.0
+pub const SIDEBAR: f64 = 230.0
+pub const SIDEBAR_PAD: f64 = 18.0
+pub const ICON_S: f64 = 22.0
+pub const ICON_M: f64 = 27.0
+pub const ICON_L: f64 = 32.0
+
+// motion, in milliseconds
+pub const FAST: u32 = 120
+pub const NORMAL: u32 = 200
+pub const SLOW: u32 = 320
+
+// pointer shapes
+pub const HAND: u32 = 4
+pub const BEAM: u32 = 9

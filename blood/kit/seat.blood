@@ -1,0 +1,346 @@
+/// Pointer, touch, keyboard and clipboard.
+namespace kit
+
+pub const LEFT: u32 = 0x110
+pub const RIGHT: u32 = 0x111
+pub const MIDDLE: u32 = 0x112
+
+// Keysyms worth naming.
+pub const KEY_BACKSPACE: u32 = 0xff08
+pub const KEY_TAB: u32 = 0xff09
+pub const KEY_ENTER: u32 = 0xff0d
+pub const KEY_ESCAPE: u32 = 0xff1b
+pub const KEY_HOME: u32 = 0xff50
+pub const KEY_LEFT: u32 = 0xff51
+pub const KEY_UP: u32 = 0xff52
+pub const KEY_RIGHT: u32 = 0xff53
+pub const KEY_DOWN: u32 = 0xff54
+pub const KEY_PAGE_UP: u32 = 0xff55
+pub const KEY_PAGE_DOWN: u32 = 0xff56
+pub const KEY_END: u32 = 0xff57
+pub const KEY_DELETE: u32 = 0xffff
+
+fn Ui.on_seat(mut u: Ui, caps: u32) {
+    if caps & 1 != 0 && u.seat.pointer == 0 {
+        u.seat.pointer = u.make(.Pointer, 0)
+        u.q(u.wl_seat, WL_SEAT_GET_POINTER, [u.seat.pointer])
+        if u.shapes != 0 {
+            u.seat.shape = u.make(.Dead, 0)
+            u.q(u.shapes, WP_CURSOR_SHAPE_MANAGER_V1_GET_POINTER, [u.seat.shape, u.seat.pointer])
+        }
+    }
+    if caps & 2 != 0 && u.seat.keyboard == 0 {
+        u.seat.keyboard = u.make(.Keyboard, 0)
+        u.q(u.wl_seat, WL_SEAT_GET_KEYBOARD, [u.seat.keyboard])
+    }
+    if caps & 4 != 0 && u.seat.touch == 0 {
+        u.seat.touch = u.make(.Touch, 0)
+        u.q(u.wl_seat, WL_SEAT_GET_TOUCH, [u.seat.touch])
+    }
+}
+fn Ui.win_of(u: Ui, surface: u32) -> u32 {
+    for s in u.surfs { if s.wl == surface { return s.id } }
+    0
+}
+fn Ui.put(mut u: Ui, win: u32, move e: In) {
+    let .Some(i) = u.find(win) else { return }
+    let n = u.surfs[i].queue.len()
+    // Only the newest position matters.
+    if e.act is .Move && n > 0 && u.surfs[i].queue[n - 1].act is .Move { u.surfs[i].queue.truncate(n - 1) }
+    u.surfs[i].queue.push(move e)
+}
+fn Ui.press(mut u: Ui, win: u32, button: u32, down: bool, ms: u32) {
+    if down {
+        let near = std.f64.hypot(u.seat.x - u.seat.last_at.0, u.seat.y - u.seat.last_at.1) < 5.0
+        u.seat.clicks = if near && ms.wrapping_sub(u.seat.last_ms) < 400 && u.seat.clicks < 3 { u.seat.clicks + 1 } else { 1 }
+        u.seat.last_ms = ms
+        u.seat.last_at = (u.seat.x, u.seat.y)
+    }
+    u.put(win, In { act: if down { .Down } else { .Up }, x: u.seat.x, y: u.seat.y, code: button, count: u.seat.clicks })
+}
+
+fn Ui.on_pointer(mut u: Ui, op: u32, mut r: Reader) {
+    if op == WL_POINTER_E_ENTER {
+        u.seat.entered = r.u()
+        u.seat.over = u.win_of(r.u())
+        u.seat.x = r.f()
+        u.seat.y = r.f()
+        u.seat.cursor = 0
+        u.put(u.seat.over, In { act: .Move, x: u.seat.x, y: u.seat.y })
+    } else if op == WL_POINTER_E_LEAVE {
+        u.put(u.seat.over, In { act: .Leave, x: -1.0, y: -1.0 })
+        u.seat.over = 0
+    } else if op == WL_POINTER_E_MOTION {
+        let _ = r.u()
+        u.seat.x = r.f()
+        u.seat.y = r.f()
+        u.put(u.seat.over, In { act: .Move, x: u.seat.x, y: u.seat.y })
+    } else if op == WL_POINTER_E_BUTTON {
+        u.seat.serial = r.u()
+        let ms = r.u()
+        let button = r.u()
+        u.press(u.seat.over, button, r.u() == 1, ms)
+    } else if op == WL_POINTER_E_AXIS {
+        let _ = r.u()
+        if r.u() == 0 { u.seat.ay += r.f() } else { u.seat.ax += r.f() }
+    } else if op == WL_POINTER_E_AXIS_VALUE120 {
+        if r.u() == 0 { u.seat.steps += r.i() } else { u.seat.steps_x += r.i() }
+    } else if op == WL_POINTER_E_FRAME && (u.seat.ax != 0.0 || u.seat.ay != 0.0) {
+        let notch = u.seat.steps != 0 || u.seat.steps_x != 0
+        // A wheel step moves three rows or so.
+        let dx = if notch { u.seat.steps_x.to_f64() * 0.8 } else { u.seat.ax }
+        let dy = if notch { u.seat.steps.to_f64() * 0.8 } else { u.seat.ay }
+        u.put(u.seat.over, In { act: .Scroll, x: u.seat.x, y: u.seat.y, dx, dy, notch })
+        u.seat.ax = 0.0
+        u.seat.ay = 0.0
+        u.seat.steps = 0
+        u.seat.steps_x = 0
+    }
+}
+
+/// One finger acts as the pointer, and scrolls once it slides.
+fn Ui.on_touch(mut u: Ui, op: u32, mut r: Reader) {
+    if op == WL_TOUCH_E_DOWN {
+        u.seat.serial = r.u()
+        let ms = r.u()
+        let win = u.win_of(r.u())
+        let finger = r.i()
+        if u.seat.finger >= 0 { return }
+        u.seat.finger = finger
+        u.seat.finger_win = win
+        u.seat.x = r.f()
+        u.seat.y = r.f()
+        u.seat.finger_from = (u.seat.x, u.seat.y)
+        u.seat.finger_slid = false
+        u.put(win, In { act: .Move, x: u.seat.x, y: u.seat.y })
+        u.press(win, LEFT, true, ms)
+    } else if op == WL_TOUCH_E_MOTION {
+        let _ = r.u()
+        if r.i() != u.seat.finger { return }
+        let x = r.f()
+        let y = r.f()
+        let far = std.f64.hypot(x - u.seat.finger_from.0, y - u.seat.finger_from.1) > 8.0
+        if far && !u.seat.finger_slid {
+            u.seat.finger_slid = true
+            // Not a tap after all, unless what is under it can be dragged.
+            u.put(u.seat.finger_win, In { act: .Scroll, x: u.seat.finger_from.0, y: u.seat.finger_from.1, code: 1 })
+        }
+        if u.seat.finger_slid { u.put(u.seat.finger_win, In { act: .Scroll, x: u.seat.finger_from.0, y: u.seat.finger_from.1, dx: u.seat.x - x, dy: u.seat.y - y, code: 1 }) }
+        u.seat.x = x
+        u.seat.y = y
+        u.put(u.seat.finger_win, In { act: .Move, x, y })
+    } else if op == WL_TOUCH_E_UP || op == WL_TOUCH_E_CANCEL {
+        let ms: u32 = 0
+        if op == WL_TOUCH_E_UP {
+            u.seat.serial = r.u()
+            ms = r.u()
+            if r.i() != u.seat.finger { return }
+        }
+        u.seat.finger = -1
+        u.press(u.seat.finger_win, LEFT, false, ms)
+        u.put(u.seat.finger_win, In { act: .Leave, x: -1.0, y: -1.0 })
+    }
+}
+
+fn Ui.on_keyboard(mut u: Ui, op: u32, mut r: Reader) needs { Sys, std.Unsafe } {
+    if op == WL_KEYBOARD_E_KEYMAP {
+        let format = r.u()
+        let n = r.u().to_u64()
+        let fd = u.take_fd()
+        if fd < 0 { return }
+        let text: Vec<u8> = []
+        if format == 1 && n > 1 {
+            let p = C.mmap(0, n, 1, 2, fd, 0)
+            if p != 0xffffffffffffffff {
+                text = bytes_at(p, n - 1)
+                let _ = C.munmap(p, n)
+            }
+        }
+        let _ = C.close(fd)
+        if text.is_empty() { return }
+        text.push_byte(0)
+        if u.seat.xkb == 0 {
+            u.seat.xkb = Xkb.context_new(0)
+            let locale = env(c"LC_ALL")
+            if locale.is_empty() { locale = env(c"LC_CTYPE") }
+            if locale.is_empty() { locale = env(c"LANG") }
+            if locale.is_empty() { locale = "C" }
+            provide { std.mem.Arena } { try {
+                let table = Xkb.compose_table(u.seat.xkb, std.ffi.CStr.from_str(locale)?, 0)
+                if table != 0 { u.seat.compose = Xkb.compose_state(table, 0) }
+            } catch { std.Malformed { .. } => log("bad locale $locale") } }
+        }
+        let map = Xkb.keymap_from_string(u.seat.xkb, text, 1, 0)
+        if map == 0 { return }
+        if u.seat.map != 0 {
+            Xkb.state_unref(u.seat.state)
+            Xkb.keymap_unref(u.seat.map)
+        }
+        u.seat.map = map
+        u.seat.state = Xkb.state_new(map)
+    } else if op == WL_KEYBOARD_E_ENTER {
+        u.seat.serial = r.u()
+        u.seat.keys = u.win_of(r.u())
+        u.put(u.seat.keys, In { act: .Active, code: 1 })
+    } else if op == WL_KEYBOARD_E_LEAVE {
+        u.seat.repeat_at = 0
+        u.put(u.seat.keys, In { act: .Active })
+        u.seat.keys = 0
+    } else if op == WL_KEYBOARD_E_KEY {
+        u.seat.serial = r.u()
+        let _ = r.u()
+        let code = r.u() + 8
+        let down = r.u() == 1
+        if !down {
+            if code == u.seat.held { u.seat.repeat_at = 0 }
+            return
+        }
+        if u.seat.state == 0 { return }
+        u.type_key(code, false)
+        if u.seat.rate > 0 && Xkb.keymap_repeats(u.seat.map, code) != 0 {
+            u.seat.held = code
+            u.seat.repeat_at = now_ns() + u.seat.delay.to_u64() * 1000000
+        }
+    } else if op == WL_KEYBOARD_E_MODIFIERS {
+        let _ = r.u()
+        let down = r.u()
+        let latched = r.u()
+        let locked = r.u()
+        if u.seat.state != 0 { let _ = Xkb.state_update_mask(u.seat.state, down, latched, locked, 0, 0, r.u()) }
+    } else if op == WL_KEYBOARD_E_REPEAT_INFO {
+        u.seat.rate = r.u()
+        u.seat.delay = r.u()
+    }
+}
+fn Ui.repeat_key(mut u: Ui, now: u64) needs { Sys, std.Unsafe } {
+    u.seat.repeat_at = now + 1000000000 / u.seat.rate.to_u64()
+    u.type_key(u.seat.held, true)
+}
+fn Ui.type_key(mut u: Ui, code: u32, again: bool) needs { Sys, std.Unsafe } {
+    let st = u.seat.state
+    let sym = Xkb.state_sym(st, code)
+    // Effective modifiers.
+    let ctrl = Xkb.state_mod(st, c"Control", 8) > 0
+    let alt = Xkb.state_mod(st, c"Mod1", 8) > 0
+    let shift = Xkb.state_mod(st, c"Shift", 8) > 0
+    let text = ""
+    if u.seat.compose != 0 && Xkb.compose_feed(u.seat.compose, sym) == 1 {
+        let now = Xkb.compose_status(u.seat.compose)
+        // Composing: wait for the rest.
+        if now == 1 { return }
+        if now == 2 {
+            sym = Xkb.compose_sym(u.seat.compose)
+            let buf = zalloc(64)
+            let _ = Xkb.compose_text(u.seat.compose, buf, 64)
+            text = str_at(buf)
+            C.free(buf)
+        }
+        if now >= 2 { Xkb.compose_reset(u.seat.compose) }
+        if now == 3 { return }
+    }
+    if text.is_empty() {
+        let ch = Xkb.sym_to_char(sym)
+        if ch >= 32 && ch != 127 {
+            let b = std.bytes.Bytes.new()
+            let _ = b.push_scalar(ch)
+            text = std.text.from_utf8_lossy(b)
+        }
+    }
+    // The keypad's keys act like the main ones.
+    if sym == 0xff8d { sym = KEY_ENTER }
+    if sym == 0xfe20 { sym = KEY_TAB }
+    if sym >= 0xff95 && sym <= 0xff9c { sym = [KEY_HOME, KEY_LEFT, KEY_UP, KEY_RIGHT, KEY_DOWN, KEY_PAGE_UP, KEY_PAGE_DOWN, KEY_END][(sym - 0xff95).to_u64()] }
+    if sym == 0xff9f { sym = KEY_DELETE }
+    if ctrl || alt { text = "" }
+    u.put(u.seat.keys, In { act: .Key, x: u.seat.x, y: u.seat.y, code: sym, text, ctrl, shift, alt, again })
+}
+
+// ---- clipboard ----
+
+/// Puts text on the clipboard.
+pub fn Ui.to_clipboard(mut u: Ui, text: str) {
+    if u.device == 0 || text.is_empty() { return }
+    if u.seat.source != 0 { u.end(u.seat.source, WL_DATA_SOURCE_DESTROY) }
+    u.seat.source = u.make(.Source, 0)
+    u.seat.copied = text.clone()
+    u.q(u.device, WL_DATA_DEVICE_MANAGER_CREATE_DATA_SOURCE, [u.seat.source])
+    for t in ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING"] {
+        let a = Args.new()
+        a.s(t)
+        u.send(u.seat.source, WL_DATA_SOURCE_OFFER, a)
+    }
+    u.q(u.seat.device, WL_DATA_DEVICE_SET_SELECTION, [u.seat.source, u.seat.serial])
+}
+/// Asks for the clipboard's text. It arrives like typing, as `Act.Text`, in the window being built.
+pub fn Ui.from_clipboard(mut u: Ui) needs { Sys, std.Unsafe } {
+    if u.seat.source != 0 {
+        u.put(u.cur, In { act: .Text, text: u.seat.copied.clone() })
+        return
+    }
+    if u.seat.offer == 0 || u.seat.offer_text.is_empty() || u.seat.paste >= 0 { return }
+    let p = zalloc(8)
+    // O_CLOEXEC | O_NONBLOCK
+    if C.pipe2(p, 0x80800) == 0 {
+        u.seat.paste = rd32(p).to_i32()
+        u.seat.paste_win = u.cur
+        u.seat.pasted = []
+        let a = Args.new()
+        a.s(u.seat.offer_text)
+        a.fd(rd32(p + 4).to_i32())
+        u.send(u.seat.offer, WL_DATA_OFFER_RECEIVE, a)
+    }
+    C.free(p)
+}
+fn Ui.read_paste(mut u: Ui) needs { Sys } {
+    let part: Vec<u8> = Vec.filled(65536, 0)
+    let n = C.read(u.seat.paste, mut part.items.slice_mut(0, 65536))
+    if n > 0 && u.seat.pasted.len() < 16000000 {
+        u.seat.pasted.push_bytes(part.view_of()[0..n.to_u64()])
+        return
+    }
+    let _ = C.close(u.seat.paste)
+    u.seat.paste = -1
+    let text = std.text.from_utf8_lossy(u.seat.pasted)
+    u.seat.pasted = []
+    if !text.is_empty() { u.put(u.seat.paste_win, In { act: .Text, text }) }
+}
+fn Ui.on_clipboard(mut u: Ui, id: u32, o: Obj, op: u32, mut r: Reader) needs { Sys, std.Unsafe } {
+    match o.role {
+        .Device => {
+            if op == WL_DATA_DEVICE_E_DATA_OFFER {
+                u.objs.insert(r.u(), Obj { role: .Offer, of: 0 })
+            } else if op == WL_DATA_DEVICE_E_SELECTION {
+                let now = r.u()
+                if u.seat.offer != 0 && u.seat.offer != now {
+                    u.q(u.seat.offer, WL_DATA_OFFER_DESTROY, [])
+                    let _ = u.objs.remove(u.seat.offer)
+                }
+                u.seat.offer = now
+                // 1 when it has text.
+                u.seat.offer_text = if now != 0 && u.objs.lookup(now) is .Some(x) && x.of > 0 { ["", "text/plain", "UTF8_STRING", "text/plain;charset=utf-8"][x.of.to_u64()].clone() } else { "" }
+            }
+        }
+        .Offer => if op == WL_DATA_OFFER_E_OFFER {
+            let rank: u32 = match r.s() { "text/plain;charset=utf-8" => 3, "UTF8_STRING" => 2, "text/plain" => 1, _ => 0 }
+            if rank > o.of { u.objs.insert(id, Obj { role: .Offer, of: rank }) }
+        }
+        _ => {
+            if op == WL_DATA_SOURCE_E_SEND {
+                let _ = r.s()
+                let fd = u.take_fd()
+                let b: [u8] = u.seat.copied
+                let at: u64 = 0
+                while at < b.len() {
+                    let n = C.write(fd, b[at..b.len()])
+                    if n <= 0 { break }
+                    at += n.to_u64()
+                }
+                let _ = C.close(fd)
+            } else if op == WL_DATA_SOURCE_E_CANCELLED && id == u.seat.source {
+                u.end(id, WL_DATA_SOURCE_DESTROY)
+                u.seat.source = 0
+                u.seat.copied = ""
+            }
+        }
+    }
+}

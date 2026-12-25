@@ -28,7 +28,8 @@ blood/compositor/defaults.blood: config/compositor.toml
 blood-protocol:
 	mkdir -p blood/build
 	cd blood && $(BLOOD) build scanner -o build/scanner && \
-	build/scanner compositor/protocols/*.xml > build/protocol.blood && mv build/protocol.blood compositor/protocol.blood
+	build/scanner compositor/protocols/*.xml > build/protocol.blood && mv build/protocol.blood compositor/protocol.blood && \
+	build/scanner --consts kit compositor/protocols/*.xml > build/protocol.blood && mv build/protocol.blood kit/protocol.blood
 
 launcher:
 	cmake -S apps/launcher -B apps/launcher/build -DCMAKE_BUILD_TYPE=Release

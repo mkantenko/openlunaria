@@ -1,0 +1,820 @@
+/// Building a surface: boxes, text and marks go in, are laid out, and come out as a display list.
+///
+/// Everything is measured in window units; pixels appear only in `emit`.
+namespace kit
+
+/// Size of a box that takes what is left. `-2.0` takes twice as much as `-1.0`, and so on.
+pub const FILL: f64 = -1.0
+
+@derive(Copy, Eq)
+pub enum Align { Start, Center, End, Between }
+@derive(Copy, Eq)
+pub struct Pad { l: f64 = 0.0, t: f64 = 0.0, r: f64 = 0.0, b: f64 = 0.0 }
+pub fn pad(n: f64) -> Pad { Pad { l: n, t: n, r: n, b: n } }
+pub fn pad2(x: f64, y: f64) -> Pad { Pad { l: x, t: y, r: x, b: y } }
+
+/// A container and how it looks. Width and height of 0 follow the content.
+@derive(Copy)
+pub struct Box {
+    w: f64 = 0.0
+    h: f64 = 0.0
+    min_w: f64 = 0.0
+    min_h: f64 = 0.0
+    /// 0 means no limit.
+    max_w: f64 = 0.0
+    max_h: f64 = 0.0
+    gap: f64 = 0.0
+    pad: Pad = Pad {}
+    /// Along the row or column; in a stack, across.
+    main: Align = .Start
+    /// The other way; in a stack, down.
+    cross: Align = .Start
+    /// Moved from where the layout puts it.
+    x: f64 = 0.0
+    y: f64 = 0.0
+    bg: u32 = 0
+    /// Bottom colour of a gradient; 0 means plain.
+    bg2: u32 = 0
+    /// Corner radius; large values make a capsule.
+    r: f64 = 0.0
+    line: u32 = 0
+    line_w: f64 = 1.0
+    shadow: u32 = 0
+    blur: f64 = 0.0
+    lift: f64 = 0.0
+    alpha: f64 = 1.0
+    /// Cuts the content off at the rounded edge.
+    clip: bool = false
+}
+
+/// How text looks.
+@derive(Copy)
+pub struct Font {
+    size: f64 = 18.0
+    weight: i32 = 500
+    /// 0 uses `Ui.ink`.
+    color: u32 = 0
+    mono: bool = false
+    /// Most lines to break it into; 0 is any number. One line is cut with an ellipsis.
+    lines: u32 = 1
+    align: Align = .Start
+    /// Line height; 0 follows the size.
+    line: f64 = 0.0
+    spacing: f64 = 0.0
+    /// 0 is as wide as the text.
+    w: f64 = 0.0
+}
+
+@derive(Copy, Eq)
+pub enum Dir { Row, Col, Stack }
+
+@derive(Copy)
+pub struct Node {
+    id: u64
+    dir: Dir
+    b: Box
+    parent: u32
+    first: u32 = 0
+    last: u32 = 0
+    after: u32 = 0
+    kids: u32 = 0
+    /// 1-based index into `texts`.
+    text: u32 = 0
+    mark: u32 = 0
+    scroll: bool = false
+    sense: bool = false
+    focus: bool = false
+    grab: bool = false
+    watch: bool = false
+    cursor: u32 = 0
+    x: f64 = 0.0
+    y: f64 = 0.0
+    w: f64 = 0.0
+    h: f64 = 0.0
+}
+pub struct Words { text: str, font: Font, lines: Vec<str> }
+
+/// A drawing inside a box, measured from its corner.
+@derive(Copy)
+pub struct Mark { shape: Shape, at: Area, after: u32 = 0, r: f64 = 0.0, w: f64 = 0.0, c0: u32 = 0, c1: u32 = 0, id: u64 = 0, p: Ends = Ends {} }
+
+/// What the user is doing to the box being built.
+@derive(Copy)
+pub struct Touch {
+    hover: bool = false
+    down: bool = false
+    clicked: bool = false
+    /// Clicks in a row, on the press.
+    pressed: u32 = 0
+    right: bool = false
+    released: bool = false
+    /// The keyboard goes here.
+    focus: bool = false
+    /// The pointer, from the box's corner.
+    x: f64 = 0.0
+    y: f64 = 0.0
+    w: f64 = 0.0
+    h: f64 = 0.0
+}
+
+// ---- passes ----
+
+fn Ui.begin(mut u: Ui, i: u64) needs { Sys } {
+    u.si = i
+    u.cur = u.surfs[i].id
+    u.now = now_ns()
+    u.last_input = false
+    u.rounds = 0
+    u.moving = false
+    u.start_pass()
+}
+fn Ui.start_pass(mut u: Ui) {
+    let i = u.si
+    u.surfs[i].dirty = false
+    u.surfs[i].pass += 1
+    u.input = In {}
+    u.last_input = false
+    if !u.surfs[i].queue.is_empty() && u.surfs[i].ready {
+        u.input = std.mem.replace(mut u.surfs[i].queue[0], In {})
+        u.surfs[i].queue.drop_front(1)
+        u.last_input = true
+    }
+    u.nodes.clear()
+    u.marks.clear()
+    u.texts.clear()
+    u.stack.clear()
+    u.again = false
+    u.clicked = 0
+    u.wheel = 0
+    u.key = 0
+    u.cursor = 1
+    u.ink = TEXT
+    u.dark = false
+    u.steer()
+    u.nodes.push(Node { id: 0x9e3779b97f4a7c15, dir: .Stack, b: Box { w: u.surfs[i].w, h: u.surfs[i].h }, parent: 0 })
+    u.stack.push(0)
+}
+/// Finds out what the input is for, from where things were last time.
+fn Ui.steer(mut u: Ui) {
+    let i = u.si
+    let act = u.input.act
+    if act is .None { return }
+    if act is .Active {
+        // The window lost or gained the keyboard; nothing else to do.
+        return
+    }
+    if act is .Key {
+        if u.input.code == KEY_TAB && !u.input.ctrl && !u.input.alt { u.move_focus(if u.input.shift { -1 } else { 1 }) }
+        return
+    }
+    if act is .Text { return }
+    let hot: u64 = 0
+    let grab = false
+    let focus = false
+    for h in u.surfs[i].hits { if h.at.has(u.input.x, u.input.y) {
+        if h.scroll { u.wheel = h.id } else {
+            hot = h.id
+            grab = h.grab
+            focus = h.focus
+        }
+    } }
+    u.hot = hot
+    if act is .Down {
+        u.ring = false
+        if u.input.code == LEFT {
+            u.active = hot
+            u.surfs[i].focus = if focus { hot } else { 0 }
+        }
+    } else if act is .Up && u.input.code == LEFT {
+        if u.active != 0 && u.active == hot { u.clicked = hot }
+    } else if act is .Scroll && u.input.code == 1 && u.wheel != 0 && !grab { u.active = 0 }
+}
+fn Ui.move_focus(mut u: Ui, by: i64) {
+    let i = u.si
+    let all = [h.id for h in u.surfs[i].hits if h.focus]
+    if all.is_empty() { return }
+    let n = all.len().to_i64()
+    let at: i64 = if by > 0 { -1 } else { n }
+    for k in 0..all.len() { if all[k] == u.surfs[i].focus { at = k.to_i64() } }
+    at = (at + by + n) % n
+    u.surfs[i].focus = all[at.to_u64()]
+    u.ring = true
+}
+
+/// Ends a pass. True when another one is needed before anything is shown.
+fn Ui.finish(mut u: Ui) -> bool needs { Sys, std.Unsafe } {
+    let i = u.si
+    if u.input.act is .Up { u.active = 0 }
+    u.show_menu()
+    u.lay_out()
+    let had_input = u.last_input
+    let pass = u.surfs[i].pass
+    // Remember where everything was, for the next pass.
+    u.surfs[i].hits.clear()
+    for n in 0..u.nodes.len() {
+        let v = u.nodes[n]
+        if !(v.sense || v.scroll || v.watch) { continue }
+        let at = Area { x: v.x, y: v.y, w: v.w, h: v.h }
+        let seen = at
+        let up = v.parent
+        while up != 0 {
+            let p = u.nodes[up.to_u64()]
+            if p.b.clip { seen = seen.clip(Area { x: p.x, y: p.y, w: p.w, h: p.h }) }
+            up = p.parent
+        }
+        let m = u.mem_of(v.id)
+        if v.watch && m.at != at { u.again = true }
+        m.at = at
+        m.seen = pass
+        u.surfs[i].mem.insert(v.id, m)
+        if v.sense || v.scroll { u.surfs[i].hits.push(Hit { id: v.id, at: seen, focus: v.focus, scroll: v.scroll, grab: v.grab }) }
+    }
+    u.rounds = if had_input { 0 } else { u.rounds + 1 }
+    if had_input || !u.surfs[i].queue.is_empty() || u.again && u.rounds < 4 {
+        u.start_pass()
+        return true
+    }
+    // Forget what is gone.
+    let gone = [k for k in u.surfs[i].mem.keys_view() if u.surfs[i].mem.lookup(k) is .Some(m) && m.seen + 8 < pass]
+    for k in gone { let _ = u.surfs[i].mem.remove(k) }
+    if u.seat.over == u.cur { u.show_cursor() }
+    if !u.fit_content() {
+        let ops = u.emit()
+        u.surfs[i].moving = u.moving
+        u.show(i, move ops)
+    }
+    if !u.surfs[i].keep && !u.surfs[i].moving && u.surfs[i].queue.is_empty() { u.drop_large() }
+    if u.fonts.runs.len() > 3000 || u.pics.len() > 300 { u.sweep() }
+    u.cur = 0
+    false
+}
+/// Resizes a layer that follows its content. True when it has to wait for the new size.
+fn Ui.fit_content(mut u: Ui) -> bool {
+    let i = u.si
+    if !u.surfs[i].hug_w && !u.surfs[i].hug_h { return false }
+    let w = if u.surfs[i].hug_w { u.nodes[0].w.ceil().to_i32() } else { u.surfs[i].asked.0 }
+    let h = if u.surfs[i].hug_h { u.nodes[0].h.ceil().to_i32() } else { u.surfs[i].asked.1 }
+    if (w, h) == u.surfs[i].asked && u.surfs[i].ready { return false }
+    if (w, h) != u.surfs[i].asked {
+        u.surfs[i].asked = (w, h)
+        u.q(u.surfs[i].shell, ZWLR_LAYER_SURFACE_V1_SET_SIZE, [w.to_u32(), h.to_u32()])
+        u.q(u.surfs[i].wl, WL_SURFACE_COMMIT, [])
+    }
+    !u.surfs[i].ready || u.surfs[i].w != w.to_f64() || u.surfs[i].h != h.to_f64()
+}
+fn Ui.show_cursor(mut u: Ui) {
+    if u.cursor == u.seat.cursor || u.seat.shape == 0 { return }
+    u.seat.cursor = u.cursor
+    u.q(u.seat.shape, WP_CURSOR_SHAPE_DEVICE_V1_SET_SHAPE, [u.seat.entered, u.cursor])
+}
+/// Drops text and pictures that nothing on screen uses.
+fn Ui.sweep(mut u: Ui) {
+    let used: Set<u64> = Set.new()
+    for s in u.surfs { for o in s.ops { if o.id != 0 { used.insert(o.id) } } }
+    let runs = [k for k in u.fonts.runs.keys_view() if !used.contains(k)]
+    for k in runs { let _ = u.fonts.runs.remove(k) }
+    let pics = [k for k in u.pics.keys_view() if !used.contains(k) && u.pics.get_view(k) is .Some(p) && !p.own]
+    for k in pics { let _ = u.pics.remove(k) }
+}
+/// Lets go of large pictures, such as wallpapers, that no surface with `keep` shows. Icons stay for next time.
+fn Ui.drop_large(mut u: Ui) {
+    let used: Set<u64> = Set.new()
+    for s in u.surfs { if s.keep { for o in s.ops { if o.shape is .Image { used.insert(o.id) } } } }
+    let large = [k for k in u.pics.keys_view() if !used.contains(k) && u.pics.get_view(k) is .Some(p) && !p.own && p.px.len() > 65536]
+    for k in large { let _ = u.pics.remove(k) }
+}
+
+// ---- building ----
+
+fn Ui.mem_of(u: Ui, id: u64) -> Mem { u.surfs[u.si].mem.lookup(id) ?? Mem {} }
+fn Ui.set_mem(mut u: Ui, id: u64, m: Mem) {
+    let kept = m
+    kept.seen = u.surfs[u.si].pass
+    u.surfs[u.si].mem.insert(id, kept)
+}
+/// An id below the box being built, for `key`.
+pub fn Ui.id(u: Ui, key: str) -> u64 { std.hash.xxh64(key, u.nodes[u.top().to_u64()].id) }
+fn Ui.top(u: Ui) -> u32 { u.stack[u.stack.len() - 1] }
+/// Names the next box, so it keeps its state when its neighbours come and go.
+pub fn Ui.keyed(mut u: Ui, key: str) { u.key = u.id(key) }
+
+fn Ui.add(mut u: Ui, dir: Dir, b: Box) -> u32 {
+    let up = u.top()
+    let n = u.nodes.len().to_u32()
+    let p = up.to_u64()
+    let id = if u.key != 0 { u.key } else { (u.nodes[p].id ^ (u.nodes[p].kids.to_u64() + 1)).wrapping_mul(0x9fb21c651e98df25).rotate_left(23) }
+    u.key = 0
+    u.nodes.push(Node { id, dir, b, parent: up })
+    if u.nodes[p].last == 0 { u.nodes[p].first = n } else { u.nodes[u.nodes[p].last.to_u64()].after = n }
+    u.nodes[p].last = n
+    u.nodes[p].kids += 1
+    n
+}
+/// Opens a box by hand; `shut` closes it. The block forms below do both.
+pub fn Ui.open(mut u: Ui, dir: Dir, b: Box) { u.stack.push(u.add(dir, b)) }
+pub fn Ui.shut(mut u: Ui) { if u.stack.len() > 1 { u.stack.truncate(u.stack.len() - 1) } }
+pub fn Ui.row(mut u: Ui, b: Box, body: (mut Ui) -> ()) {
+    u.open(.Row, b)
+    body(mut u)
+    u.shut()
+}
+pub fn Ui.col(mut u: Ui, b: Box, body: (mut Ui) -> ()) {
+    u.open(.Col, b)
+    body(mut u)
+    u.shut()
+}
+/// Children on top of each other.
+pub fn Ui.stack_of(mut u: Ui, b: Box, body: (mut Ui) -> ()) {
+    u.open(.Stack, b)
+    body(mut u)
+    u.shut()
+}
+/// An empty box: a spacer, a line, a plain shape.
+pub fn Ui.space(mut u: Ui, b: Box) { let _ = u.add(.Stack, b) }
+/// Pushes what follows to the far end of the row or column.
+pub fn Ui.spring(mut u: Ui) {
+    let along = u.nodes[u.top().to_u64()].dir is .Row
+    u.space(if along { Box { w: FILL } } else { Box { h: FILL } })
+}
+
+/// Changes the look of the box being built.
+pub fn Ui.look(mut u: Ui, bg: u32, bg2: u32) {
+    let t = u.top().to_u64()
+    u.nodes[t].b.bg = bg
+    u.nodes[t].b.bg2 = bg2
+}
+pub fn Ui.outline(mut u: Ui, color: u32, w: f64) {
+    let t = u.top().to_u64()
+    u.nodes[t].b.line = color
+    u.nodes[t].b.line_w = w
+}
+pub fn Ui.shift(mut u: Ui, x: f64, y: f64) {
+    let t = u.top().to_u64()
+    u.nodes[t].b.x = x
+    u.nodes[t].b.y = y
+}
+pub fn Ui.dim(mut u: Ui, alpha: f64) { u.nodes[u.top().to_u64()].b.alpha = alpha }
+
+/// Where the box being built was last time; empty the first time.
+pub fn Ui.place(mut u: Ui) -> Area {
+    let t = u.top().to_u64()
+    u.nodes[t].watch = true
+    u.mem_of(u.nodes[t].id).at
+}
+/// Makes the box being built react to the pointer.
+pub fn Ui.touch(mut u: Ui) -> Touch { u.touch_as(false, false) }
+/// `focus`: the keyboard can go here. `grab`: sliding a finger drags it instead of scrolling.
+pub fn Ui.touch_as(mut u: Ui, focus: bool, grab: bool) -> Touch {
+    let t = u.top().to_u64()
+    u.nodes[t].sense = true
+    u.nodes[t].focus = focus
+    u.nodes[t].grab = grab
+    let id = u.nodes[t].id
+    let at = u.mem_of(id).at
+    let has = u.surfs[u.si].focus == id
+    let typed = has && u.input.act is .Key && !u.input.again && (u.input.code == KEY_ENTER || u.input.code == 32) && !u.input.ctrl && !u.input.alt
+    Touch {
+        hover: u.hot == id && (u.active == 0 || u.active == id)
+        down: u.active == id && (u.hot == id || grab)
+        clicked: u.clicked == id || typed
+        pressed: if u.input.act is .Down && u.input.code == LEFT && u.active == id { u.input.count } else { 0 }
+        right: u.input.act is .Down && u.input.code == RIGHT && u.hot == id
+        released: u.input.act is .Up && u.input.code == LEFT && u.active == id
+        focus: has
+        x: u.pointer().0 - at.x
+        y: u.pointer().1 - at.y
+        w: at.w
+        h: at.h
+    }
+}
+fn Ui.pointer(u: Ui) -> (f64, f64) { if u.input.act is .Move || u.input.act is .Down || u.input.act is .Up { (u.input.x, u.input.y) } else { (u.seat.x, u.seat.y) } }
+/// Gives the keyboard to the box being built.
+pub fn Ui.take_focus(mut u: Ui) {
+    let id = u.nodes[u.top().to_u64()].id
+    if u.surfs[u.si].focus != id {
+        u.surfs[u.si].focus = id
+        u.again = true
+    }
+}
+pub fn Ui.drop_focus(mut u: Ui) { u.surfs[u.si].focus = 0 }
+/// True once for a key press nobody has used yet, and uses it up.
+pub fn Ui.pressed(mut u: Ui, code: u32, ctrl: bool) -> bool {
+    if !(u.input.act is .Key) || u.input.code != code || u.input.ctrl != ctrl { return false }
+    u.input.act = .None
+    true
+}
+/// Text typed in this pass, for programs that handle the keyboard themselves.
+pub fn Ui.typed(u: Ui) -> str { if u.input.act is .Key || u.input.act is .Text { u.input.text.clone() } else { "" } }
+/// Pointer shape while over the box being built, one of the `WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_` values.
+pub fn Ui.point(mut u: Ui, shape: u32) {
+    let id = u.nodes[u.top().to_u64()].id
+    if u.active == id || u.active == 0 && u.hot == id { u.cursor = shape }
+}
+
+pub fn Ui.text(mut u: Ui, text: str, font: Font) {
+    let f = font
+    if f.color == 0 { f.color = u.ink }
+    let n = u.add(.Stack, Box { w: f.w })
+    u.texts.push(Words { text: text.clone(), font: f, lines: [] })
+    u.nodes[n.to_u64()].text = u.texts.len().to_u32()
+}
+/// Width of a line of text.
+pub fn Ui.measure(mut u: Ui, text: str, font: Font) -> f64 needs { Sys, std.Unsafe } {
+    let k = u.surfs[u.si].scale
+    let run = u.fonts.shape(text, type_of(font, k))
+    u.fonts.width(run) / k
+}
+
+fn Ui.mark(mut u: Ui, m: Mark) {
+    let t = u.top().to_u64()
+    let add = m
+    add.after = u.nodes[t].mark
+    u.marks.push(add)
+    u.nodes[t].mark = u.marks.len().to_u32()
+}
+/// Drawings inside the box being built, behind its children. The last one drawn is on top.
+pub fn Ui.draw_rect(mut u: Ui, at: Area, r: f64, top: u32, bottom: u32) { u.mark(Mark { shape: .Fill, at, r, c0: top, c1: bottom }) }
+pub fn Ui.draw_line(mut u: Ui, x0: f64, y0: f64, x1: f64, y1: f64, w: f64, color: u32) {
+    u.mark(Mark { shape: .Line, at: Area { x: x0.min(x1), y: y0.min(y1), w: (x1 - x0).abs(), h: (y1 - y0).abs() }.grow(w / 2.0 + 1.0), w, c0: color, c1: color, p: Ends { a: x0, b: y0, c: x1, d: y1 } })
+}
+/// Part of a ring, from angle `from` clockwise to `to`; 0 is twelve o'clock.
+pub fn Ui.draw_arc(mut u: Ui, x: f64, y: f64, r: f64, w: f64, from: f64, to: f64, top: u32, bottom: u32) {
+    u.mark(Mark { shape: .Arc, at: Area { x: x - r, y: y - r, w: 2.0 * r, h: 2.0 * r }.grow(w / 2.0 + 1.0), r, w, c0: top, c1: bottom, p: Ends { a: x, b: y, c: from, d: to } })
+}
+
+/// A picture from a file, or from `add_image` and `set_pixels` as "mem:NAME". `tint` recolours it; 0 leaves it alone.
+pub fn Ui.image(mut u: Ui, path: str, b: Box, fit: Fit, tint: u32) { u.image_turned(path, b, fit, tint, 0) }
+fn Ui.image_turned(mut u: Ui, path: str, b: Box, fit: Fit, tint: u32, turns: i32) {
+    let n = u.add(.Stack, b)
+    let id = std.hash.xxh64(path, (tint.to_u64() << 8) | ((turns & 3).to_u64() << 1) | (if fit is .Cover { 1u64 } else { 0u64 }))
+    u.texts.push(Words { text: path.clone(), font: Font { color: tint, lines: if fit is .Cover { 1 } else { 0 }, weight: turns }, lines: [] })
+    u.marks.push(Mark { shape: .Image, at: Area {}, id, w: u.texts.len().to_f64() })
+    u.nodes[n.to_u64()].mark = u.marks.len().to_u32()
+}
+/// Keeps pixels under a name for `image`, which scales them. Straight RGBA. Replacing them repaints where they show.
+pub fn Ui.add_image(mut u: Ui, name: str, move im: image.Image) {
+    u.drop_image(name)
+    u.versions += 1
+    u.raws.insert(name.clone(), Raw { im: move im, version: u.versions })
+}
+/// Keeps finished pixels under a name: premultiplied, and drawn one to one in the middle of the box.
+pub fn Ui.set_pixels(mut u: Ui, name: str, w: i32, h: i32, move px: Vec<u32>) {
+    if w <= 0 || h <= 0 || px.len() != w.to_u64() * h.to_u64() { return }
+    u.drop_image(name)
+    u.versions += 1
+    u.raws.insert(name.clone(), Raw { im: image.Image { w: 0, h: 0, pixels: [] }, version: u.versions, exact: true })
+    u.pics.insert(u.versions, Pic { w, h, px: move px, from: std.hash.xxh64("mem:$name", 0), own: true })
+}
+/// Forgets the pixels under a name.
+pub fn Ui.drop_image(mut u: Ui, name: str) {
+    let _ = u.raws.remove(name)
+    let from = std.hash.xxh64("mem:$name", 0)
+    let old = [k for k in u.pics.keys_view() if u.pics.get_view(k) is .Some(p) && p.from == from]
+    if old.is_empty() { return }
+    for s in mut u.surfs { for o in s.ops { if o.shape is .Image && old.contains(o.id) { s.dirty = true } } }
+    for k in old { let _ = u.pics.remove(k) }
+}
+/// One of our own icons, by file name without the ending.
+pub fn Ui.icon(mut u: Ui, name: str, size: f64, color: u32) { u.icon_turned(name, size, color, 0) }
+/// The same after `turns` quarter turns clockwise.
+pub fn Ui.icon_turned(mut u: Ui, name: str, size: f64, color: u32, turns: i32) {
+    let path = "${u.fonts.assets}/icons/ui/$name.svg"
+    u.image_turned(path, Box { w: size, h: size }, .Contain, if color == 0 { u.ink } else { color }, turns)
+}
+/// The folder with fonts, icons and wallpapers.
+pub fn Ui.assets(u: Ui) -> str { u.fonts.assets.clone() }
+
+// ---- motion ----
+
+/// Follows `target`, taking `ms` to get there. Use it for any size, position, opacity or mix of colours.
+pub fn Ui.ease(mut u: Ui, key: str, target: f64, ms: u32) -> f64 {
+    let id = u.id(key)
+    let m = u.mem_of(id)
+    if m.start == 0 {
+        m = Mem { from: target, to: target, start: 1 }
+    } else if m.to != target {
+        m.from = eased(m, u.now, ms)
+        m.to = target
+        m.start = u.now
+    }
+    let v = eased(m, u.now, ms)
+    if v != target { u.moving = true }
+    u.set_mem(id, m)
+    v
+}
+/// Like `ease`, but starts at `from` when it first appears.
+pub fn Ui.enter(mut u: Ui, key: str, from: f64, to: f64, ms: u32) -> f64 {
+    let id = u.id(key)
+    if u.mem_of(id).start == 0 { u.set_mem(id, Mem { from, to, start: u.now }) }
+    u.ease(key, to, ms)
+}
+/// Cubic, slowing down.
+fn eased(m: Mem, now: u64, ms: u32) -> f64 {
+    if ms == 0 || now >= m.start + ms.to_u64() * 1000000 { return m.to }
+    let t = 1.0 - (now - m.start).to_f64() / (ms.to_f64() * 1000000.0)
+    m.from + (m.to - m.from) * (1.0 - t * t * t)
+}
+
+// ---- layout ----
+
+fn type_of(f: Font, k: f64) -> Type { Type { family: if f.mono { .Mono } else { .Sans }, size: f.size * k, weight: f.weight, spacing: f.spacing * k } }
+fn line_height(f: Font) -> f64 { if f.line > 0.0 { f.line } else { (f.size * 1.302).ceil() } }
+
+fn limit(v: f64, lo: f64, hi: f64) -> f64 { (if hi > 0.0 { v.min(hi) } else { v }).max(lo) }
+
+fn Ui.lay_out(mut u: Ui) needs { Sys, std.Unsafe } {
+    let k = u.surfs[u.si].scale
+    let count = u.nodes.len()
+    if u.surfs[u.si].hug_w { u.nodes[0].b.w = 0.0 }
+    if u.surfs[u.si].hug_h { u.nodes[0].b.h = 0.0 }
+    // Natural widths, inside out: children always come after their parent.
+    for r in 0..count {
+        let i = count - 1 - r
+        u.nodes[i].w = u.natural(i, true, k)
+    }
+    u.nodes[0].x = 0.0
+    u.nodes[0].y = 0.0
+    // Real widths, outside in.
+    for i in 0..count { u.share_out(i, true) }
+    for t in 0..count { if u.nodes[t].text != 0 {
+        let v = u.nodes[t].text.to_u64() - 1
+        let f = u.texts[v].font
+        let text = u.texts[v].text.clone()
+        u.texts[v].lines = if f.lines == 1 { [u.fonts.cut(text, type_of(f, k), u.nodes[t].w * k)] } else { u.fonts.wrap(text, type_of(f, k), u.nodes[t].w * k, f.lines) }
+    } }
+    for r in 0..count {
+        let i = count - 1 - r
+        u.nodes[i].h = u.natural(i, false, k)
+    }
+    for i in 0..count { u.share_out(i, false) }
+}
+/// Size along one axis that a box would like.
+fn Ui.natural(mut u: Ui, i: u64, wide: bool, k: f64) -> f64 needs { Sys, std.Unsafe } {
+    let v = u.nodes[i]
+    let want = if wide { v.b.w } else { v.b.h }
+    let lo = if wide { v.b.min_w } else { v.b.min_h }
+    let hi = if wide { v.b.max_w } else { v.b.max_h }
+    if want > 0.0 { return limit(want, lo, hi) }
+    let room = if wide { v.b.pad.l + v.b.pad.r } else { v.b.pad.t + v.b.pad.b }
+    if v.text != 0 {
+        let t = v.text.to_u64() - 1
+        let f = u.texts[t].font
+        if !wide { return line_height(f) * u.texts[t].lines.len().to_f64() }
+        if want < 0.0 { return 0.0 }
+        let text = u.texts[t].text.clone()
+        let best: f64 = 0.0
+        for part in text.split("\n") { best = best.max(u.fonts.width(u.fonts.shape(part, type_of(f, k))) / k) }
+        // Rounding must not cut the last letter.
+        return best + 0.02
+    }
+    // What scrolls doesn't push its frame open.
+    if v.scroll && !wide && want < 0.0 { return lo }
+    let along = v.dir is .Row && wide || v.dir is .Col && !wide
+    let sum = 0.0
+    let c = v.first
+    while c != 0 {
+        let n = u.nodes[c.to_u64()]
+        let s = if wide { n.w } else { n.h }
+        sum = if along { sum + s } else { sum.max(s) }
+        c = n.after
+    }
+    if along && v.kids > 1 { sum += v.b.gap * (v.kids - 1).to_f64() }
+    limit(sum + room, lo, hi)
+}
+/// Gives the children of a box their final size and place along one axis.
+fn Ui.share_out(mut u: Ui, i: u64, wide: bool) {
+    let v = u.nodes[i]
+    if v.first == 0 { return }
+    let start = if wide { v.x + v.b.pad.l } else { v.y + v.b.pad.t }
+    let room = if wide { v.w - v.b.pad.l - v.b.pad.r } else { v.h - v.b.pad.t - v.b.pad.b }
+    let along = v.dir is .Row && wide || v.dir is .Col && !wide
+    let lined = if along { v.b.main } else if v.dir is .Stack { if wide { v.b.main } else { v.b.cross } } else { v.b.cross }
+    if v.scroll && !wide {
+        // Content keeps its height; the frame shows part of it.
+        let sum = 0.0
+        let c = v.first
+        while c != 0 {
+            sum += u.nodes[c.to_u64()].h
+            c = u.nodes[c.to_u64()].after
+        }
+        if v.kids > 1 { sum += v.b.gap * (v.kids - 1).to_f64() }
+        let m = u.mem_of(v.id)
+        m.over = (sum - room).max(0.0)
+        m.goal = m.goal.clamp(0.0, m.over)
+        m.off = m.off.clamp(0.0, m.over)
+        u.set_mem(v.id, m)
+        start -= m.off
+        room = room.max(sum)
+    }
+    if along {
+        let used = 0.0
+        let parts = 0.0
+        let soft = 0.0
+        let c = v.first
+        while c != 0 {
+            let n = u.nodes[c.to_u64()]
+            let want = if wide { n.b.w } else { n.b.h }
+            if want < 0.0 { parts -= want } else {
+                used += if wide { n.w } else { n.h }
+                if wide && n.text != 0 { soft += n.w }
+            }
+            c = n.after
+        }
+        let gaps = v.b.gap * (v.kids - 1).to_f64()
+        let left = room - used - gaps
+        let gap = v.b.gap
+        let at = start
+        if parts == 0.0 && left > 0.0 {
+            if lined is .Center { at += left / 2.0 } else if lined is .End { at += left } else if lined is .Between && v.kids > 1 { gap += left / (v.kids - 1).to_f64() }
+        }
+        c = v.first
+        while c != 0 {
+            let q = c.to_u64()
+            let want = if wide { u.nodes[q].b.w } else { u.nodes[q].b.h }
+            let s = if wide { u.nodes[q].w } else { u.nodes[q].h }
+            if want < 0.0 {
+                s = limit(left.max(0.0) * (0.0 - want) / parts, if wide { u.nodes[q].b.min_w } else { u.nodes[q].b.min_h }, if wide { u.nodes[q].b.max_w } else { u.nodes[q].b.max_h })
+            } else if left < 0.0 && wide && u.nodes[q].text != 0 {
+                // Too narrow: text gives way.
+                s = (s + left * s / soft).max(0.0)
+            }
+            if wide {
+                u.nodes[q].w = s
+                u.nodes[q].x = at + u.nodes[q].b.x
+            } else {
+                u.nodes[q].h = s
+                u.nodes[q].y = at + u.nodes[q].b.y
+            }
+            at += s + gap
+            c = u.nodes[q].after
+        }
+        return
+    }
+    let c = v.first
+    while c != 0 {
+        let q = c.to_u64()
+        let want = if wide { u.nodes[q].b.w } else { u.nodes[q].b.h }
+        let s = if wide { u.nodes[q].w } else { u.nodes[q].h }
+        if want < 0.0 { s = limit(room, if wide { u.nodes[q].b.min_w } else { u.nodes[q].b.min_h }, if wide { u.nodes[q].b.max_w } else { u.nodes[q].b.max_h }) } else if want == 0.0 && wide { s = s.min(room.max(0.0)) }
+        let at = start + (if lined is .Center { (room - s) / 2.0 } else if lined is .End { room - s } else { 0.0 })
+        if wide {
+            u.nodes[q].w = s
+            u.nodes[q].x = at + u.nodes[q].b.x
+        } else {
+            u.nodes[q].h = s
+            u.nodes[q].y = at + u.nodes[q].b.y
+        }
+        c = u.nodes[q].after
+    }
+}
+
+// ---- the display list ----
+
+@derive(Copy)
+priv struct Cut { clip: Rect, round: Area = Area {}, round_r: f64 = 0.0, alpha: f64 = 1.0 }
+
+fn Ui.emit(mut u: Ui) -> Vec<Op> needs { Sys, std.Unsafe } {
+    let k = u.surfs[u.si].scale
+    let out: Vec<Op> = []
+    let cuts: Vec<Cut> = []
+    let full = Rect { w: (u.surfs[u.si].w * k).round().to_i32(), h: (u.surfs[u.si].h * k).round().to_i32() }
+    for i in 0..u.nodes.len() {
+        let v = u.nodes[i]
+        let cut = if i == 0 { Cut { clip: full } } else { cuts[v.parent.to_u64()] }
+        let at = Area { x: v.x, y: v.y, w: v.w, h: v.h }.scaled(k).snapped()
+        let r = (v.b.r * k).min(at.w / 2.0).min(at.h / 2.0).max(0.0)
+        cut.alpha *= v.b.alpha
+        let base = Op { shape: .Fill, at, clip: cut.clip, bounds: at.outer(), round: cut.round, round_r: cut.round_r, r, k: (cut.alpha * 255.0).round().clamp(0.0, 255.0).to_u32() }
+        let seen = base.k > 0 && base.bounds.meets(cut.clip)
+        if v.b.shadow != 0 && base.k > 0 {
+            let s = base
+            s.shape = .Shadow
+            s.w = (v.b.blur * k).max(1.0)
+            s.at.y += v.b.lift * k
+            s.bounds = s.at.grow(s.w + 1.0).outer()
+            s.c0 = premul(v.b.shadow)
+            s.c1 = s.c0
+            if s.bounds.meets(cut.clip) { out.push(s) }
+        }
+        if seen {
+            if v.b.bg != 0 || v.b.bg2 != 0 {
+                let f = base
+                f.c0 = premul(v.b.bg)
+                f.c1 = if v.b.bg2 != 0 { premul(v.b.bg2) } else { f.c0 }
+                out.push(f)
+            }
+            if v.b.line != 0 {
+                let f = base
+                f.shape = .Stroke
+                f.w = (v.b.line_w * k).max(1.0).round()
+                f.c0 = premul(v.b.line)
+                f.c1 = f.c0
+                out.push(f)
+            }
+            if v.mark != 0 { u.emit_marks(mut out, base, v, k) }
+            if v.text != 0 { u.emit_text(mut out, base, v, k) }
+        }
+        if v.b.clip {
+            // Rounded corners inside rounded corners: the innermost wins.
+            cut.clip = cut.clip.clip(at.outer())
+            if r > 0.0 {
+                cut.round = at
+                cut.round_r = r
+            }
+        }
+        cuts.push(cut)
+    }
+    out
+}
+fn Ui.emit_marks(mut u: Ui, mut out: Vec<Op>, base: Op, v: Node, k: f64) needs { Sys, std.Unsafe } {
+    let from = out.len()
+    let n = v.mark
+    while n != 0 {
+        let m = u.marks[n.to_u64() - 1]
+        n = m.after
+        let f = base
+        f.shape = m.shape
+        if m.shape is .Image {
+            let words = m.w.to_u64() - 1
+            let w = base.at.w.to_i32()
+            let h = base.at.h.to_i32()
+            f.id = u.pic_id(m.id, words, w, h)
+            let .Some(p) = u.pics.get_view(f.id) else { continue }
+            f.clip = f.clip.clip(base.at.outer())
+            f.at = Area { x: base.at.x + ((w - p.w) / 2).to_f64(), y: base.at.y + ((h - p.h) / 2).to_f64(), w: p.w.to_f64(), h: p.h.to_f64() }
+            f.bounds = f.at.outer()
+            out.push(f)
+            continue
+        }
+        f.at = Area { x: v.x + m.at.x, y: v.y + m.at.y, w: m.at.w, h: m.at.h }.scaled(k)
+        if m.shape is .Fill { f.at = f.at.snapped() }
+        f.bounds = f.at.outer()
+        f.r = if m.shape is .Fill { (m.r * k).min(f.at.w / 2.0).min(f.at.h / 2.0) } else { m.r * k }
+        f.w = m.w * k
+        f.c0 = premul(m.c0)
+        f.c1 = premul(m.c1)
+        f.p = if m.shape is .Arc { Ends { a: (v.x + m.p.a) * k, b: (v.y + m.p.b) * k, c: m.p.c, d: m.p.d } } else { Ends { a: (v.x + m.p.a) * k, b: (v.y + m.p.b) * k, c: (v.x + m.p.c) * k, d: (v.y + m.p.d) * k } }
+        if f.bounds.meets(f.clip) { out.push(f) }
+    }
+    // They were chained newest first.
+    if out.len() > from + 1 {
+        let a = from
+        let b = out.len() - 1
+        while a < b {
+            let t = out[a]
+            out[a] = out[b]
+            out[b] = t
+            a += 1
+            b -= 1
+        }
+    }
+}
+/// The key in `pics` of a picture at this size, loading it if it is new.
+fn Ui.pic_id(mut u: Ui, id: u64, words: u64, w: i32, h: i32) -> u64 needs { Sys } {
+    let path = u.texts[words].text.clone()
+    let f = u.texts[words].font
+    let fit: Fit = if f.lines == 1 { .Cover } else { .Contain }
+    let key = id ^ (w.to_u64() << 40) ^ (h.to_u64() << 20)
+    let pic: Option<Pic> = .None
+    if path.starts_with("mem:") {
+        let .Some(raw) = u.raws.get_view(path[4..path.len()].clone()) else { return 0 }
+        if raw.exact { return raw.version }
+        key = key ^ raw.version.wrapping_mul(0x9e3779b97f4a7c15)
+        if u.pics.contains(key) { return key }
+        pic = prepare(raw.im, w, h, fit, f.color, f.weight)
+    } else {
+        if u.pics.contains(key) { return key }
+        if load(path, w, h) is .Some(im) { pic = prepare(im, w, h, fit, f.color, f.weight) }
+    }
+    // An empty one, so a missing file isn't tried again every frame.
+    let got = move pic ?? Pic { w: 0, h: 0, px: [] }
+    got.from = std.hash.xxh64(path, 0)
+    u.pics.insert(key, move got)
+    key
+}
+fn Ui.emit_text(mut u: Ui, mut out: Vec<Op>, base: Op, v: Node, k: f64) needs { Sys, std.Unsafe } {
+    let t = v.text.to_u64() - 1
+    let f = u.texts[t].font
+    let tall = line_height(f)
+    // DM Sans and JetBrains Mono, as parts of the size.
+    let up: f64 = if f.mono { 1.02 } else { 0.992 }
+    let down: f64 = if f.mono { 0.3 } else { 0.31 }
+    for n in 0..u.texts[t].lines.len() {
+        let text = u.texts[t].lines[n].clone()
+        if text.is_empty() { continue }
+        let run = u.fonts.shape(text, type_of(f, k))
+        let w = u.fonts.width(run)
+        let o = base
+        o.shape = .Glyphs
+        o.id = run
+        o.r = 0.0
+        let x = v.x * k + (match f.align { .Center => (v.w * k - w) / 2.0, .End => v.w * k - w, _ => 0.0 })
+        let y = ((v.y + n.to_f64() * tall + (tall - (up + down) * f.size) / 2.0 + up * f.size) * k).round()
+        o.p = Ends { a: x, b: y }
+        // Slanted and stacked letters reach a little outside their line.
+        o.at = Area { x: x - f.size * k * 0.25, y: y - f.size * k * 1.2, w: w + f.size * k * 0.5, h: f.size * k * 1.65 }
+        o.bounds = o.at.outer()
+        o.c0 = premul(f.color)
+        out.push(o)
+    }
+}

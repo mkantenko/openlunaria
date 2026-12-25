@@ -1,0 +1,512 @@
+/// The controls every Lunaria program shares. Each answers what the user did with it in this pass.
+namespace kit
+
+@derive(Copy, Eq)
+pub enum Look { Neutral, Primary, Danger, Outline }
+
+fn Ui.show_ring(mut u: Ui, t: Touch) { if t.focus && u.ring { u.outline(FOCUS, 2.0) } }
+
+/// A push button. In a dark dialog the main one takes the system blue.
+pub fn Ui.button(mut u: Ui, label: str, look: Look) -> bool { u.button_in(label, look, Box { h: 52.0, min_w: 120.0, pad: pad2(40.0, 0.0) }) }
+pub fn Ui.button_in(mut u: Ui, label: str, look: Look, b: Box) -> bool {
+    u.keyed(label)
+    let own = b
+    own.main = .Center
+    own.cross = .Center
+    if own.r == 0.0 { own.r = R_BUTTON }
+    u.open(.Row, own)
+    let t = u.touch_as(true, false)
+    let lit = u.ease("lit", if t.down { 1.0 } else if t.hover { 0.6 } else { 0.0 }, FAST)
+    let ink = if u.dark { ON_DARK_MUTED } else { TEXT }
+    match look {
+        .Primary | .Danger => {
+            let top = if look is .Danger { DANGER } else if u.dark { SYSTEM_TOP } else { ACCENT_TOP }
+            let low = if look is .Danger { shade(DANGER, 0.9) } else if u.dark { SYSTEM_BOTTOM } else { ACCENT_BOTTOM }
+            let k = if t.down { 0.93 } else { 1.0 + lit * 0.08 }
+            u.look(shade(top, k), shade(low, k))
+            ink = WHITE
+        }
+        .Neutral => u.look(if u.dark { fade(WHITE, 0.10 + lit * 0.10) } else { fade(TEXT, 0.15 + lit * 0.05) }, 0)
+        .Outline => {
+            u.look(fade(WHITE, lit * 0.1), 0)
+            u.outline(ink, 2.0)
+        }
+    }
+    u.show_ring(t)
+    u.text(label, Font { size: T_BODY, color: ink })
+    u.shut()
+    t.clicked
+}
+
+/// A round button with one of our icons.
+pub fn Ui.icon_button(mut u: Ui, icon: str, size: f64) -> bool { u.icon_button_in(icon, size, false) }
+/// `on` fills it with the accent.
+pub fn Ui.icon_button_in(mut u: Ui, icon: str, size: f64, on: bool) -> bool {
+    u.keyed(icon)
+    u.open(.Row, Box { w: size + 16.0, h: size + 16.0, r: R_PILL, main: .Center, cross: .Center })
+    let t = u.touch_as(true, false)
+    let lit = u.ease("lit", if t.down { 1.0 } else if t.hover { 0.7 } else { 0.0 }, FAST)
+    u.look(if on { ACCENT } else { fade(if u.dark { WHITE } else { TEXT }, lit * 0.14) }, 0)
+    u.show_ring(t)
+    u.icon(icon, size, if on { WHITE } else { 0 })
+    u.shut()
+    t.clicked
+}
+
+/// A switch; true when it was flipped.
+pub fn Ui.toggle(mut u: Ui, key: str, mut on: bool) -> bool {
+    u.keyed(key)
+    u.open(.Stack, Box { w: 67.0, h: 30.0, r: R_PILL, line: 0x14ffffff })
+    let t = u.touch_as(true, false)
+    if t.clicked { on = !on }
+    let k = u.ease("on", if on { 1.0 } else { 0.0 }, FAST)
+    let wide = u.ease("wide", if t.down { 0.715 } else { 0.6 }, FAST) * 67.0
+    u.look(mix(0xff363636, 0xff609fff, k), mix(0xff1b1b1b, 0xff476cff, k))
+    u.show_ring(t)
+    u.draw_rect(Area { x: 4.0 + k * (59.0 - wide), y: 4.0, w: wide, h: 22.0 }, 11.0, WHITE, WHITE)
+    u.shut()
+    t.clicked
+}
+
+/// A slider from 0 to 1; true on every move while it is dragged, and for wheel and arrow keys.
+pub fn Ui.slider(mut u: Ui, key: str, mut value: f64, w: f64) -> bool {
+    u.keyed(key)
+    u.open(.Stack, Box { w, h: 25.0 })
+    let t = u.touch_as(true, true)
+    let was = value
+    if t.down && t.w > 25.0 { value = ((t.x - 12.5) / (t.w - 25.0)).clamp(0.0, 1.0) }
+    if t.focus {
+        if u.pressed(KEY_LEFT, false) || u.pressed(KEY_DOWN, false) { value = (value - 0.05).max(0.0) }
+        if u.pressed(KEY_RIGHT, false) || u.pressed(KEY_UP, false) { value = (value + 0.05).min(1.0) }
+    }
+    if t.hover && u.input.act is .Scroll && u.wheel == 0 { value = (value - u.input.dy / 96.0 * 0.05).clamp(0.0, 1.0) }
+    let wide = u.place().w
+    let x = value.clamp(0.0, 1.0) * (wide - 25.0).max(0.0)
+    u.draw_rect(Area { y: 5.0, w: wide, h: 15.0 }, 7.5, if u.dark { GLASS_TRACK } else { NEUTRAL }, if u.dark { GLASS_TRACK } else { NEUTRAL })
+    u.draw_rect(Area { y: 5.0, w: x + 25.0, h: 15.0 }, 7.5, ACCENT_TOP, ACCENT_BOTTOM)
+    u.draw_rect(Area { x, w: 25.0, h: 25.0 }, 12.5, if t.focus && u.ring { FOCUS } else { KNOB_LINE }, if t.focus && u.ring { FOCUS } else { KNOB_LINE })
+    u.draw_rect(Area { x: x + 4.0, y: 4.0, w: 17.0, h: 17.0 }, 8.5, ACCENT_TOP, ACCENT_BOTTOM)
+    u.shut()
+    value != was
+}
+
+/// A thin bar showing how far something is. True when `value` was changed by clicking or dragging.
+pub fn Ui.progress(mut u: Ui, key: str, mut value: f64, w: f64, color: u32) -> bool {
+    u.keyed(key)
+    u.open(.Stack, Box { w, h: 14.0 })
+    let t = u.touch_as(false, true)
+    let was = value
+    if t.down && t.w > 0.0 { value = (t.x / t.w).clamp(0.0, 1.0) }
+    let wide = u.place().w
+    let tall = u.ease("tall", if t.hover || t.down { 7.0 } else { 5.0 }, FAST)
+    u.draw_rect(Area { y: 7.0 - tall / 2.0, w: wide, h: tall }, tall / 2.0, fade(color, 0.25), fade(color, 0.25))
+    u.draw_rect(Area { y: 7.0 - tall / 2.0, w: wide * value.clamp(0.0, 1.0), h: tall }, tall / 2.0, color, color)
+    u.shut()
+    value != was
+}
+
+/// Tabs in a soft capsule; true when another one was chosen.
+pub fn Ui.tabs(mut u: Ui, key: str, names: Vec<str>, mut now: u64) -> bool {
+    let was = now
+    u.keyed(key)
+    u.open(.Row, Box { h: 44.0, r: R_PILL, bg: if u.dark { fade(WHITE, 0.1) } else { SOFT }, pad: pad(4.0), gap: 2.0 })
+    for i in 0..names.len() {
+        u.keyed(names[i])
+        u.open(.Row, Box { h: FILL, r: R_PILL, pad: pad2(24.0, 0.0), cross: .Center })
+        let t = u.touch_as(true, false)
+        if t.clicked { now = i }
+        let k = u.ease("on", if now == i { 1.0 } else { 0.0 }, FAST)
+        u.look(fade(if u.dark { GLASS_TILE } else { SURFACE }, k), 0)
+        u.show_ring(t)
+        let ink = if u.dark { mix(ON_DARK_MUTED, ON_DARK, k) } else { mix(TEXT_MUTED, TEXT, k) }
+        u.text(names[i], Font { weight: if now == i { STRONG } else { MEDIUM }, color: ink })
+        u.shut()
+    }
+    u.shut()
+    now != was
+}
+
+/// A white card, or a glass tile on dark.
+pub fn Ui.card(mut u: Ui, b: Box, body: (mut Ui) -> ()) {
+    u.open_card(b)
+    body(mut u)
+    u.shut()
+}
+pub fn Ui.open_card(mut u: Ui, b: Box) {
+    let own = b
+    if u.dark {
+        if own.bg == 0 { own.bg = GLASS_TILE }
+        if own.line == 0 { own.line = GLASS_TILE_LINE }
+        if own.r == 0.0 { own.r = R_BUTTON }
+    } else {
+        if own.bg == 0 { own.bg = SURFACE }
+        if own.r == 0.0 { own.r = R_CARD }
+        own.shadow = 0x1c000000
+        own.blur = 5.0
+        own.lift = 1.0
+    }
+    u.open(.Col, own)
+}
+
+/// A row with an icon, a title and a line below it. `body` fills the right end.
+pub fn Ui.item(mut u: Ui, title: str, note: str, icon: str, chosen: bool, body: (mut Ui) -> ()) -> bool {
+    u.keyed(title)
+    u.open(.Row, Box { w: FILL, min_h: 56.0, r: R_CARD, pad: pad2(15.0, 8.0), gap: 12.0, cross: .Center, shadow: if u.dark || chosen { 0 } else { 0x1c000000 }, blur: 5.0, lift: 1.0 })
+    let t = u.touch_as(true, false)
+    let lit = u.ease("lit", if t.hover { 1.0 } else { 0.0 }, FAST)
+    let plain = if u.dark { fade(WHITE, 0.08 + lit * 0.08) } else { mix(SURFACE, 0xffeef2f7, lit) }
+    u.look(if chosen { ACCENT } else { plain }, 0)
+    u.show_ring(t)
+    let ink = if chosen { WHITE } else { u.ink }
+    if !icon.is_empty() { u.any_icon(icon, 24.0, ink) }
+    u.open(.Col, Box { w: FILL })
+    u.text(title, Font { color: ink, w: FILL })
+    if !note.is_empty() { u.text(note, Font { size: T_SMALL, color: fade(ink, 0.6), w: FILL }) }
+    u.shut()
+    body(mut u)
+    u.shut()
+    t.clicked
+}
+/// One of our icons by name, or any picture by its path.
+pub fn Ui.any_icon(mut u: Ui, icon: str, size: f64, color: u32) {
+    if icon.starts_with("/") || icon.starts_with("mem:") { u.image(icon, Box { w: size, h: size }, .Contain, 0) } else { u.icon(icon, size, color) }
+}
+
+/// A sidebar row. `dot` shows a coloured tag instead of the icon.
+pub fn Ui.side_item(mut u: Ui, text: str, icon: str, dot: u32, chosen: bool) -> bool {
+    u.keyed(text)
+    u.open(.Row, Box { w: FILL, h: 40.0, r: R_CONTROL, pad: pad2(9.0, 0.0), gap: 12.0, cross: .Center })
+    let t = u.touch_as(true, false)
+    let lit = u.ease("lit", if t.hover { 1.0 } else { 0.0 }, FAST)
+    u.look(if chosen { ACCENT } else { fade(SOFT, lit) }, 0)
+    if chosen { u.outline(0x4dffffff, 1.0) }
+    u.show_ring(t)
+    let ink = if chosen { WHITE } else { u.ink }
+    if dot != 0 {
+        u.open(.Stack, Box { w: ICON_M, h: ICON_M, main: .Center, cross: .Center })
+        u.space(Box { w: 16.0, h: 16.0, r: 8.0, bg: dot })
+        u.shut()
+    } else if !icon.is_empty() { u.any_icon(icon, ICON_M, ink) }
+    u.text(text, Font { size: T_BODY, color: ink, w: FILL })
+    u.shut()
+    t.clicked
+}
+pub fn Ui.side_header(mut u: Ui, text: str) {
+    u.open(.Row, Box { w: FILL, h: 36.0, pad: Pad { l: 9.0, b: 2.0 }, cross: .End })
+    u.text(text, Font { color: TEXT_MUTED })
+    u.shut()
+}
+
+// ---- scrolling ----
+
+/// A box whose content scrolls up and down.
+pub fn Ui.scroll(mut u: Ui, key: str, b: Box, body: (mut Ui) -> ()) {
+    let _ = u.open_scroll(key, b)
+    body(mut u)
+    u.shut_scroll()
+}
+fn Ui.open_scroll(mut u: Ui, key: str, b: Box) -> Mem {
+    let own = b
+    own.clip = true
+    if own.h == 0.0 { own.h = FILL }
+    u.keyed(key)
+    u.open(.Col, own)
+    let t = u.top().to_u64()
+    u.nodes[t].scroll = true
+    let id = u.nodes[t].id
+    let m = u.mem_of(id)
+    if u.input.act is .Scroll && u.wheel == id {
+        // A finger moves the content itself; a wheel step glides.
+        if u.input.notch { m.goal = (m.goal + u.input.dy).clamp(0.0, m.over) } else {
+            m.off = (m.off + u.input.dy).clamp(0.0, m.over)
+            m.goal = m.off
+        }
+        m.start = u.now
+    }
+    if m.off != m.goal {
+        let gap = m.goal - m.off
+        if gap.abs() < 0.5 { m.off = m.goal } else if u.input.act is .None {
+            m.off += gap * 0.28
+            u.moving = true
+        } else { u.moving = true }
+    }
+    u.set_mem(id, m)
+    m
+}
+/// Closes the box and lays a scroll bar over its edge.
+fn Ui.shut_scroll(mut u: Ui) {
+    let v = u.nodes[u.top().to_u64()]
+    let m = u.mem_of(v.id)
+    u.shut()
+    if m.over < 1.0 || m.at.h < 40.0 { return }
+    let shown = m.at.h
+    let tall = (shown * shown / (shown + m.over)).max(28.0)
+    // It belongs to the window rather than to the box, whose layout it must not disturb.
+    let key = "bar${v.id}"
+    let back = u.stack.clone()
+    u.stack.truncate(1)
+    let y = m.at.y + 2.0 + (shown - 4.0 - tall) * m.off / m.over
+    u.keyed(key)
+    u.open(.Stack, Box { w: 10.0, h: tall, x: m.at.x + m.at.w - 11.0, y })
+    let t = u.touch_as(false, true)
+    let recent = u.now < m.start + 900000000
+    let k = u.ease("seen", if recent || t.hover || t.down { 1.0 } else { 0.0 }, NORMAL)
+    if recent { u.moving = true }
+    if t.pressed > 0 { u.set_mem(u.id("grip"), Mem { off: t.y, start: 1 }) }
+    if t.down && shown > tall + 4.0 {
+        let grip = u.mem_of(u.id("grip"))
+        u.set_mem(u.id("grip"), grip)
+        let to = ((u.pointer().1 - grip.off - m.at.y - 2.0) / (shown - 4.0 - tall) * m.over).clamp(0.0, m.over)
+        let now = u.mem_of(v.id)
+        now.off = to
+        now.goal = to
+        now.start = u.now
+        u.set_mem(v.id, now)
+    }
+    u.draw_rect(Area { x: 3.0, w: 6.0, h: tall }, 3.0, fade(if u.dark { WHITE } else { TEXT }, k * (if t.hover || t.down { 0.5 } else { 0.3 })), fade(if u.dark { WHITE } else { TEXT }, k * (if t.hover || t.down { 0.5 } else { 0.3 })))
+    u.shut()
+    u.stack = move back
+}
+/// Scrolls the box `key` (named inside the box being built) so that `y..y + h` of its content shows.
+pub fn Ui.reveal(mut u: Ui, key: str, y: f64, h: f64) {
+    let id = u.id(key)
+    let m = u.mem_of(id)
+    if m.at.h <= 0.0 { return }
+    if y < m.goal { m.goal = y } else if y + h > m.goal + m.at.h { m.goal = y + h - m.at.h }
+    m.goal = m.goal.clamp(0.0, m.over)
+    if m.goal != m.off { u.moving = true }
+    u.set_mem(id, m)
+}
+/// A scrolling list of `count` rows of equal height that only builds the ones in sight.
+/// `across` rows sit side by side, for grids.
+pub fn Ui.rows(mut u: Ui, key: str, b: Box, count: u64, tall: f64, across: u64, body: (mut Ui, u64) -> ()) {
+    let m = u.open_scroll(key, b)
+    let lines = (count + across - 1) / across
+    let step = tall + b.gap
+    let first = (((m.off - b.pad.t) / step).floor().max(0.0)).to_u64()
+    let last = std.num.min(lines, first + ((if m.at.h > 0.0 { m.at.h } else { 600.0 }) / step).ceil().to_u64() + 2)
+    if first > 0 { u.space(Box { h: std.num.min(first, lines).to_f64() * step - b.gap }) }
+    for n in first..std.num.max(last, first) {
+        u.keyed("line$n")
+        u.open(.Row, Box { w: FILL, h: tall, gap: b.gap })
+        for i in n * across..(n + 1) * across {
+            u.keyed("cell$i")
+            u.open(.Stack, Box { w: FILL, h: FILL })
+            if i < count { body(mut u, i) }
+            u.shut()
+        }
+        u.shut()
+    }
+    if last < lines { u.space(Box { h: (lines - last).to_f64() * step - b.gap }) }
+    u.shut_scroll()
+}
+
+// ---- menus ----
+
+pub struct Menu { items: Vec<str>, owner: u64 = 0, win: u32 = 0, x: f64 = 0.0, y: f64 = 0.0, w: f64 = 0.0, picked: i32 = -1, dark: bool = false, now: i32 = -1 }
+
+/// Opens a menu at a point of the window. The choice comes from `picked`, asked in the same box with the same key.
+/// An item "-" is a line.
+pub fn Ui.open_menu(mut u: Ui, key: str, move items: Vec<str>, x: f64, y: f64) {
+    u.menu = Menu { items: move items, owner: u.id(key), win: u.cur, x, y, dark: u.dark }
+    u.again = true
+}
+/// The item chosen from that menu, once; -1 otherwise.
+pub fn Ui.picked(mut u: Ui, key: str) -> i32 {
+    if u.menu.picked < 0 || u.menu.owner != u.id(key) { return -1 }
+    let n = u.menu.picked
+    u.menu = Menu { items: [] }
+    u.again = true
+    n
+}
+fn Ui.show_menu(mut u: Ui) {
+    if u.menu.items.is_empty() || u.menu.win != u.cur || u.menu.picked >= 0 { return }
+    u.stack.truncate(1)
+    u.dark = u.menu.dark
+    u.ink = if u.dark { ON_DARK } else { TEXT }
+    u.keyed("menu-back")
+    u.open(.Stack, Box { w: FILL, h: FILL })
+    let _ = u.touch()
+    let gone = u.input.act is .Down && u.active == u.nodes[u.top().to_u64()].id || u.pressed(KEY_ESCAPE, false)
+    let n = u.menu.items.len().to_i32()
+    if u.pressed(KEY_DOWN, false) { u.menu.now = if u.menu.now + 1 >= n { 0 } else { u.menu.now + 1 } }
+    if u.pressed(KEY_UP, false) { u.menu.now = if u.menu.now <= 0 { n - 1 } else { u.menu.now - 1 } }
+    u.shut()
+    // Kept inside the window, from its size last time.
+    let at = u.mem_of(u.id("menu")).at
+    let x = u.menu.x.min(u.surfs[u.si].w - at.w - 8.0).max(8.0)
+    let y = u.menu.y.min(u.surfs[u.si].h - at.h - 8.0).max(8.0)
+    u.keyed("menu")
+    u.open(.Col, Box { x, y, min_w: u.menu.w.max(180.0), pad: pad(6.0), r: R_BUTTON, bg: if u.dark { 0xf0202226 } else { 0xfffdfeff }, line: if u.dark { GLASS_TILE_LINE } else { DIVIDER }, shadow: 0x40000000, blur: 18.0, lift: 4.0 })
+    let _ = u.place()
+    u.dim(u.enter("in", 0.0, 1.0, FAST))
+    for i in 0..u.menu.items.len() {
+        if u.menu.items[i] == "-" {
+            u.space(Box { w: FILL, h: 1.0, bg: if u.dark { GLASS_TILE_LINE } else { DIVIDER } })
+            continue
+        }
+        u.keyed("item$i")
+        u.open(.Row, Box { w: FILL, h: 38.0, r: R_SMALL + 2.0, pad: pad2(12.0, 0.0), cross: .Center })
+        let t = u.touch()
+        if t.hover && u.input.act is .Move { u.menu.now = i.to_i32() }
+        let on = u.menu.now == i.to_i32()
+        if t.clicked || on && u.pressed(KEY_ENTER, false) {
+            u.menu.picked = i.to_i32()
+            u.again = true
+        }
+        if on { u.look(ACCENT, 0) }
+        u.text(u.menu.items[i].clone(), Font { size: 16.0, color: if on { WHITE } else { u.ink } })
+        u.shut()
+    }
+    u.shut()
+    if gone { u.menu = Menu { items: [] } }
+}
+/// A button that opens a menu to choose one of `names`; true when the choice changed.
+pub fn Ui.choice(mut u: Ui, key: str, names: Vec<str>, mut now: u64, w: f64) -> bool {
+    u.keyed(key)
+    u.open(.Row, Box { w, h: 40.0, r: R_CONTROL, pad: pad2(14.0, 0.0), gap: 10.0, cross: .Center })
+    let t = u.touch_as(true, false)
+    let lit = u.ease("lit", if t.hover { 1.0 } else { 0.0 }, FAST)
+    u.look(fade(if u.dark { WHITE } else { TEXT }, 0.1 + lit * 0.05), 0)
+    u.show_ring(t)
+    let at = u.place()
+    if t.clicked {
+        u.open_menu("list", names.clone(), at.x, at.y + at.h + 4.0)
+        u.menu.w = at.w
+        u.menu.now = now.to_i32()
+    }
+    let n = u.picked("list")
+    let was = now
+    if n >= 0 { now = n.to_u64() }
+    u.text(if now < names.len() { names[now] } else { "" }, Font { w: if w == 0.0 { 0.0 } else { FILL } })
+    // A small arrow pointing down.
+    u.open(.Stack, Box { w: 12.0, h: 8.0 })
+    u.draw_line(2.0, 1.5, 6.0, 6.0, 2.0, u.ink)
+    u.draw_line(6.0, 6.0, 10.0, 1.5, 2.0, u.ink)
+    u.shut()
+    u.shut()
+    now != was
+}
+
+// ---- windows and dialogs ----
+
+/// The standard app window: a glass frame around a sidebar and a panel, or just a panel.
+///
+/// ```
+/// u.window_frame({ mut u =>
+///     u.sidebar({ mut u => .. })
+///     u.panel({ mut u =>
+///         u.title_bar({ mut u => u.bar_title("Files", .Start) })
+///         ..
+///     })
+/// })
+/// ```
+pub fn Ui.window_frame(mut u: Ui, body: (mut Ui) -> ()) {
+    let win = u.cur
+    let big = u.surfs[u.si].maximized
+    u.keyed("frame")
+    u.open(.Row, Box { w: FILL, h: FILL, r: if big { 0.0 } else { R_WINDOW }, bg: WINDOW_GLASS, pad: pad(FRAME), gap: FRAME, clip: !big })
+    u.drag_area(win)
+    body(mut u)
+    u.shut()
+    if !big { u.resize_edges(win) }
+}
+pub fn Ui.sidebar(mut u: Ui, body: (mut Ui) -> ()) {
+    u.keyed("side")
+    u.open(.Col, Box { w: SIDEBAR, h: FILL, r: R_PANEL, bg: PANEL, pad: pad(SIDEBAR_PAD - 9.0) })
+    u.drag_area(u.cur)
+    body(mut u)
+    u.shut()
+}
+pub fn Ui.panel(mut u: Ui, body: (mut Ui) -> ()) {
+    u.keyed("panel")
+    u.open(.Col, Box { w: FILL, h: FILL, r: R_CONTENT, bg: PANEL, clip: true })
+    body(mut u)
+    u.shut()
+}
+/// The row at the top of a panel, with the window buttons at its end.
+pub fn Ui.title_bar(mut u: Ui, body: (mut Ui) -> ()) {
+    u.keyed("bar")
+    u.open(.Row, Box { w: FILL, h: TITLE_BAR + 2.0 * FRAME, pad: pad(FRAME), gap: 20.0, cross: .Center })
+    u.drag_area(u.cur)
+    body(mut u)
+    u.window_buttons(u.cur)
+    u.shut()
+}
+/// The title takes the room that is left; centre it in windows without a sidebar.
+pub fn Ui.bar_title(mut u: Ui, text: str, align: Align) { u.text(text, Font { size: T_TITLE, weight: STRONG, w: FILL, align }) }
+/// Icons in a white capsule.
+pub fn Ui.pill(mut u: Ui, body: (mut Ui) -> ()) {
+    u.open(.Row, Box { h: TITLE_BAR, r: R_PILL, bg: if u.dark { GLASS_TILE } else { SURFACE }, pad: pad2(4.0, 0.0), gap: 6.0, cross: .Center })
+    body(mut u)
+    u.shut()
+}
+/// Moves the window when the box being built is dragged; a double click maximizes.
+pub fn Ui.drag_area(mut u: Ui, win: u32) {
+    let t = u.touch()
+    if t.pressed == 2 {
+        u.toggle_maximized(win)
+        u.active = 0
+    } else if t.pressed == 1 { u.drag_window(win) }
+}
+pub fn Ui.window_buttons(mut u: Ui, win: u32) {
+    u.open(.Row, Box { h: TITLE_BAR, r: R_PILL, bg: SURFACE, pad: pad2(4.0, 0.0), gap: 15.0, cross: .Center })
+    if u.window_button("window-minimize", false) { u.minimize(win) }
+    if u.window_button("window-maximize", false) { u.toggle_maximized(win) }
+    if u.window_button("window-close", true) { u.events.push(Event.Close { win }) }
+    u.shut()
+}
+fn Ui.window_button(mut u: Ui, icon: str, close: bool) -> bool {
+    u.keyed(icon)
+    u.open(.Row, Box { w: 36.0, h: 36.0, r: R_PILL, main: .Center, cross: .Center })
+    let t = u.touch()
+    let lit = u.ease("lit", if t.hover { 1.0 } else { 0.0 }, FAST)
+    u.look(if close { fade(shade(DANGER, if t.down { 0.9 } else { 1.0 }), lit) } else { fade(TEXT, lit * (if t.down { 0.18 } else { 0.1 })) }, 0)
+    u.icon(icon, ICON_S, if close { mix(TEXT, WHITE, lit) } else { TEXT })
+    u.shut()
+    t.clicked
+}
+fn Ui.resize_edges(mut u: Ui, win: u32) {
+    let w = u.surfs[u.si].w
+    let h = u.surfs[u.si].h
+    let n: f64 = 5.0
+    // Edges, then corners on top of them. Bits: 1 top, 2 bottom, 4 left, 8 right.
+    u.edge(win, 1, 27, Area { x: n, w: w - 2.0 * n, h: n })
+    u.edge(win, 2, 27, Area { x: n, y: h - n, w: w - 2.0 * n, h: n })
+    u.edge(win, 4, 26, Area { y: n, w: n, h: h - 2.0 * n })
+    u.edge(win, 8, 26, Area { x: w - n, y: n, w: n, h: h - 2.0 * n })
+    u.edge(win, 5, 29, Area { w: 14.0, h: 14.0 })
+    u.edge(win, 9, 28, Area { x: w - 14.0, w: 14.0, h: 14.0 })
+    u.edge(win, 6, 28, Area { y: h - 14.0, w: 14.0, h: 14.0 })
+    u.edge(win, 10, 29, Area { x: w - 14.0, y: h - 14.0, w: 14.0, h: 14.0 })
+}
+fn Ui.edge(mut u: Ui, win: u32, bits: u32, shape: u32, at: Area) {
+    u.keyed("edge$bits")
+    u.open(.Stack, Box { x: at.x, y: at.y, w: at.w, h: at.h })
+    let t = u.touch()
+    u.point(shape)
+    if t.pressed > 0 { u.resize_window(win, bits) }
+    u.shut()
+}
+
+/// A dialog over the whole window. Clicking beside it or Escape answers true: close it.
+pub fn Ui.dialog(mut u: Ui, title: str, message: str, w: f64, body: (mut Ui) -> ()) -> bool {
+    let back = u.stack.clone()
+    u.stack.truncate(1)
+    u.keyed("dialog$title")
+    u.open(.Stack, Box { w: FILL, h: FILL, main: .Center, cross: .Center })
+    let k = u.enter("in", 0.0, 1.0, NORMAL)
+    u.look(fade(BLACK, 0.25 * k), 0)
+    let t = u.touch()
+    let out = t.clicked && u.clicked == u.nodes[u.top().to_u64()].id || u.pressed(KEY_ESCAPE, false)
+    u.open(.Col, Box { w, r: if u.dark { R_DIALOG } else { R_TASKBAR }, bg: if u.dark { 0xf01a1c20 } else { PANEL }, line: if u.dark { GLASS_LINE } else { 0 }, pad: pad(if u.dark { 24.0 } else { 19.0 }), gap: if u.dark { 18.0 } else { 14.0 }, shadow: 0x40000000, blur: 30.0, lift: 6.0, y: (1.0 - k) * 12.0, alpha: k })
+    let _ = u.touch()
+    let side: Align = if u.dark { .Center } else { .Start }
+    if !title.is_empty() { u.text(title, Font { size: if u.dark { 27.0 } else { 32.0 }, weight: if u.dark { BOLD } else { STRONG }, w: FILL, align: side, lines: 3 }) }
+    if !message.is_empty() { u.text(message, Font { size: if u.dark { T_LABEL } else { T_BODY }, color: if u.dark { ON_DARK_MUTED } else { TEXT_MUTED }, w: FILL, align: side, lines: 0 }) }
+    body(mut u)
+    u.shut()
+    u.shut()
+    u.stack = move back
+    out
+}
