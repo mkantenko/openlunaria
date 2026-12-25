@@ -2,7 +2,7 @@
 Type=Application
 Name=Terminal
 Comment=Command line
-Exec=lunaria-app terminal
-Icon=/home/miley/.local/share/lunaria/assets/icons/apps/terminal.png
+Exec=lunaria-terminal
+Icon=lunaria-terminal
 Categories=System;TerminalEmulator;
 StartupWMClass=lunaria-terminal

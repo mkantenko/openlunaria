@@ -1,0 +1,8 @@
+namespace weather
+
+pub fn main() -> u8 needs { std.sys.Host } { provide { std.Unsafe } { provide { kit.Sys } { provide { app.C } { run() } } } }
+fn run() -> u8 needs { app.Sys, std.Unsafe } {
+    if kit.drew_pictures() { return 0 }
+    weather()
+    0
+}

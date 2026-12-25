@@ -7,9 +7,6 @@ export QT_QPA_PLATFORM="wayland;xcb"
 export MOZ_ENABLE_WAYLAND=1
 export ELECTRON_OZONE_PLATFORM_HINT=auto
 export PATH="$HOME/.local/bin:$PATH"
-export LUNARIA_UI_DIR="$HOME/.local/share/lunaria/ui"
-export LUNARIA_APPS_DIR="$HOME/.local/share/lunaria/apps"
-export QML_IMPORT_PATH="$LUNARIA_UI_DIR${QML_IMPORT_PATH:+:$QML_IMPORT_PATH}"
 
 lunaria-comp "$@"
 status=$?

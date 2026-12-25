@@ -31,7 +31,9 @@ priv fn apply_rule(mut c: Comp, o: u32) needs { Sys, std.Unsafe } {
     c.outputs.items[i].scale = natural_scale(m, mm)
     c.outputs.items[i].transform = 0
     let placed = false
+    c.outputs.items[i].ruled = false
     if rule_index(c, o) is .Some(k) {
+        c.outputs.items[i].ruled = true
         c.outputs.items[i].enabled = c.cfg.outputs[k].enabled || c.outputs.all().len() == 1
         c.outputs.items[i].transform = c.cfg.outputs[k].transform
         if c.cfg.outputs[k].scale > 0.0 { c.outputs.items[i].scale = c.cfg.outputs[k].scale }
@@ -132,10 +134,16 @@ pub fn change_mode(mut c: Comp, o: u32, m: Mode) needs { Sys, std.Unsafe } {
 /// The settings file changed: monitors take their new settings.
 pub fn reapply_rules(mut c: Comp) needs { Sys, std.Unsafe } {
     for o in c.outputs.all() {
-        if rule_index(c, o) is .None { continue }
         let i = ix(o)
-        let was = c.outputs.items[i].mode
+        // Without a block now or before, changes made by other programs stay.
+        let gone = rule_index(c, o) is .None
+        if gone && !c.outputs.items[i].ruled { continue }
         let on = c.outputs.items[i].enabled
+        let was = c.outputs.items[i].mode
+        if gone {
+            for m in c.outputs.items[i].modes { if m.preferred { c.outputs.items[i].mode = m } }
+            c.outputs.items[i].enabled = true
+        }
         apply_rule(mut c, o)
         let m = c.outputs.items[i].mode
         c.outputs.items[i].mode = was

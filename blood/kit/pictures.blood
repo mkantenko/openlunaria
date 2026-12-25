@@ -1,0 +1,206 @@
+/// Pictures that take long to make are never made while the user waits: a second process of the same
+/// program decodes and scales them, and leaves the finished pixels in `~/.cache/lunaria`, where
+/// every later start finds them.
+namespace kit
+
+/// The argument a program is started with to make pictures; its input has one line for each.
+const HELPER: str = "--draw-pictures"
+/// Tag of the descriptors that tell when a helper is done; programs never see it.
+const W_PICTURES: u32 = 0xfffffff1
+const HELPERS: u64 = 4
+/// Larger files, and others once a frame has spent this many nanoseconds, are left to a helper.
+const SMALL: u64 = 16384
+const BUDGET: u64 = 3000000
+/// "LPX1", width, height, 1 when nothing shows through, then when the source was changed and its size.
+const MAGIC: u32 = 0x3158504c
+const HEAD: u64 = 32
+/// Pixels from this many bytes on are used right where the store has them.
+const MAPPED: u64 = 65536
+
+pub struct Wish { key: u64, path: str, w: i32, h: i32, fit: Fit, tint: u32 = 0, turns: i32 = 0 }
+pub struct Helper { child: Child, keys: Vec<u64> }
+
+/// When a file was last changed, in nanoseconds, and its size; zeros when there is none.
+pub fn stamp(path: str) -> (u64, u64) needs { Sys, std.Unsafe } {
+    let st = zalloc(256)
+    let ok = provide { std.mem.Arena } { try { C.stat(std.ffi.CStr.from_str(path)?, st) == 0 } catch { std.Malformed { .. } => false } }
+    let out = if ok { (rd64(st + 88) * 1000000000 + rd64(st + 96), rd64(st + 48)) } else { (0u64, 0u64) }
+    C.free(st)
+    out
+}
+fn store_dir() -> str needs { Sys } {
+    let base = env(c"XDG_CACHE_HOME")
+    if base.is_empty() { base = "${env(c"HOME")}/.cache" }
+    "$base/lunaria"
+}
+fn store_file(key: u64) -> str needs { Sys } {
+    let b = std.bytes.Bytes.new()
+    b.push_hex(key, 16, .Lower)
+    "${store_dir()}/pictures/${std.text.from_utf8_lossy(b)}"
+}
+/// The finished pixels of a file as it is now.
+fn stored(key: u64, of: (u64, u64)) -> Option<Pic> needs { Sys, std.Unsafe } {
+    let fd = open_path(store_file(key), 0)
+    if fd < 0 { return .None }
+    defer { let _ = C.close(fd) }
+    let p = zalloc(HEAD)
+    defer { C.free(p) }
+    if C.pread(fd, p, HEAD, 0) != HEAD.to_i64() || rd32(p) != MAGIC || (rd64(p + 16), rd64(p + 24)) != of { return .None }
+    let (w, h) = (rd32(p + 4).to_i32(), rd32(p + 8).to_i32())
+    if w <= 0 || h <= 0 || w > 16384 || h > 16384 { return .Some(Pic {}) }
+    let solid = rd32(p + 12) == 1
+    let n = w.to_u64() * h.to_u64() * 4
+    if n >= MAPPED {
+        // These files are only ever replaced as a whole, so the pixels can't change or go. MAP_PRIVATE | MAP_POPULATE
+        let at = C.mmap(0, HEAD + n, 1, 0x8002, fd, 0)
+        let st = zalloc(256)
+        let whole = C.fstat(fd, st) == 0 && rd64(st + 48) >= HEAD + n
+        C.free(st)
+        if at == 0xffffffffffffffff { return .None }
+        if !whole {
+            let _ = C.munmap(at, HEAD + n)
+            return .None
+        }
+        return .Some(Pic { w, h, at: at + HEAD, map: HEAD + n, solid })
+    }
+    let at = C.malloc(n)
+    if C.pread(fd, at, n, HEAD.to_i64()) != n.to_i64() {
+        C.free(at)
+        return .None
+    }
+    .Some(Pic { w, h, at, solid })
+}
+/// Whether the store has them, without reading them.
+fn is_stored(key: u64, of: (u64, u64)) -> bool needs { Sys, std.Unsafe } {
+    let fd = open_path(store_file(key), 0)
+    if fd < 0 { return false }
+    let p = zalloc(HEAD)
+    let ok = C.pread(fd, p, HEAD, 0) == HEAD.to_i64() && rd32(p) == MAGIC && (rd64(p + 16), rd64(p + 24)) == of
+    C.free(p)
+    let _ = C.close(fd)
+    ok
+}
+fn store(key: u64, of: (u64, u64), pic: Pic) needs { Sys, std.Unsafe } {
+    let to = store_file(key)
+    let part = "$to.${C.getpid()}"
+    // O_WRONLY | O_CREAT | O_TRUNC
+    let fd = provide { std.mem.Arena } { try { C.create(std.ffi.CStr.from_str(part)?, 0x80241, 0x180) } catch { std.Malformed { .. } => -1 } }
+    if fd < 0 { return }
+    let p = zalloc(HEAD)
+    wr32(p, MAGIC)
+    wr32(p + 4, pic.w.to_u32())
+    wr32(p + 8, pic.h.to_u32())
+    wr32(p + 12, if pic.solid { 1 } else { 0 })
+    wr64(p + 16, of.0)
+    wr64(p + 24, of.1)
+    let n = (pic.w * pic.h).to_u64() * 4
+    let ok = C.write_at(fd, p, HEAD) == HEAD.to_i64() && (n == 0 || C.write_at(fd, pic.at, n) == n.to_i64())
+    C.free(p)
+    let _ = C.close(fd)
+    provide { std.mem.Arena } { try { let _ = if ok { C.rename(std.ffi.CStr.from_str(part)?, std.ffi.CStr.from_str(to)?) } else { C.unlink(std.ffi.CStr.from_str(part)?) } } catch { std.Malformed { .. } => () } }
+}
+/// Puts a small file into the store, whole or not at all.
+fn store_bytes(to: str, all: [u8]) needs { Sys, std.Unsafe } {
+    make_store()
+    let part = "$to.${C.getpid()}"
+    provide { std.mem.Arena } { try {
+        let fd = C.create(std.ffi.CStr.from_str(part)?, 0x80241, 0x180)
+        if fd < 0 { return }
+        let ok = C.write(fd, all) == all.len().to_i64()
+        let _ = C.close(fd)
+        let _ = if ok { C.rename(std.ffi.CStr.from_str(part)?, std.ffi.CStr.from_str(to)?) } else { C.unlink(std.ffi.CStr.from_str(part)?) }
+    } catch { std.Malformed { .. } => () } }
+}
+fn make_store() needs { Sys } {
+    provide { std.mem.Arena } { try { for d in [store_dir(), "${store_dir()}/pictures", "${store_dir()}/glyphs"] { let _ = C.mkdir(std.ffi.CStr.from_str(d)?, 0x1c0) } } catch { std.Malformed { .. } => () } }
+}
+fn make_picture(w: Wish) -> Pic needs { Sys } {
+    if load(w.path, w.w, w.h) is .Some(im) { if prepare(im, w.w, w.h, w.fit, w.tint, w.turns) is .Some(p) { return p } }
+    // An empty one, so a broken file isn't tried again and again.
+    Pic {}
+}
+
+/// The picture, unless making it would take too long: then it is ordered and comes in a later frame.
+fn Ui.fetch(mut u: Ui, move w: Wish) -> Option<Pic> needs { Sys, std.Unsafe } {
+    let of = stamp(w.path)
+    if of.1 == 0 { return .Some(Pic {}) }
+    let known = u.asked.lookup(w.key)
+    if known is .Some(false) { return .None }
+    let small = of.1 <= SMALL && u.loaded < BUDGET
+    if stored(w.key, of) is .Some(p) { return .Some(p) }
+    if !small && known.is_none() && !w.path.contains("\n") {
+        u.asked.insert(w.key, false)
+        u.wishes.push(move w)
+        return .None
+    }
+    let p = make_picture(w)
+    make_store()
+    store(w.key, of, p)
+    .Some(p)
+}
+/// Has a picture made for later, if it isn't there yet.
+pub fn Ui.prefetch(mut u: Ui, path: str, w: i32, h: i32) needs { Sys, std.Unsafe } {
+    let of = stamp(path)
+    let key = pic_key(std.hash.xxh64(path, 0), w, h, 0)
+    if of.1 == 0 || path.contains("\n") || u.asked.contains(key) || is_stored(key, of) { return }
+    u.asked.insert(key, false)
+    u.wishes.push(Wish { key, path: path.clone(), w, h, fit: .Contain })
+    u.start_helpers()
+}
+fn pic_key(id: u64, w: i32, h: i32, tint: u32) -> u64 { id ^ (w.to_u64() << 40) ^ (h.to_u64() << 20) ^ tint.to_u64().wrapping_mul(0x9e3779b97f4a7c15) }
+
+fn Ui.start_helpers(mut u: Ui) needs { Sys, std.Unsafe } {
+    while !u.wishes.is_empty() && u.helpers.len() < HELPERS {
+        // Shared out, so that the first ones of a full screen are there soon.
+        let n = std.num.clamp((u.wishes.len() + HELPERS - 1) / HELPERS, 1, 16)
+        let list = ""
+        let keys: Vec<u64> = []
+        for w in u.wishes.view_of()[0..std.num.min(n, u.wishes.len())] {
+            list = "$list${w.key} ${w.w} ${w.h} ${if w.fit is .Cover { "1" } else { "0" }} ${w.tint} ${w.turns} ${w.path}\n"
+            keys.push(w.key)
+        }
+        u.wishes.drop_front(keys.len())
+        let child = start(["/proc/self/exe", HELPER], list)
+        if child.pid == 0 {
+            for k in keys { u.asked.insert(k, true) }
+            u.redraw_all()
+            return
+        }
+        u.watch(child.out, W_PICTURES, 1)
+        u.helpers.push(Helper { child, keys })
+    }
+}
+/// Some helper has finished: what waited for its pictures is drawn again.
+fn Ui.helped(mut u: Ui) needs { Sys, std.Unsafe } {
+    let i: u64 = 0
+    while i < u.helpers.len() {
+        let c = u.helpers[i].child
+        let rest: Vec<u8> = []
+        if drain(c.out, mut rest) {
+            i += 1
+            continue
+        }
+        u.unwatch(c.out)
+        let _ = finish(c)
+        for k in u.helpers[i].keys { u.asked.insert(k, true) }
+        let _ = try u.helpers.remove(i)
+        for s in mut u.surfs { if s.lacks { s.dirty = true } }
+    }
+    u.start_helpers()
+}
+/// Call this first in `main`, and leave when it is true: this process was started to make pictures.
+pub fn drew_pictures() -> bool needs { Sys, std.Unsafe } {
+    let args = std.text.from_utf8_lossy(read_file("/proc/self/cmdline") ?? []).split("\0")
+    if args.len() < 2 || args[1] != HELPER { return false }
+    make_store()
+    let all: Vec<u8> = []
+    let _ = drain(0, mut all)
+    for line in std.text.from_utf8_lossy(all).lines() {
+        let p = std.text.splitn(line, " ", 7)
+        if p.len() < 7 { continue }
+        let n = [std.num.parse_u64(p[i]) ?? 0 for i in 0u64..6]
+        let w = Wish { key: n[0], path: p[6].clone(), w: n[1].to_i32(), h: n[2].to_i32(), fit: if n[3] == 1 { .Cover } else { .Contain }, tint: n[4].to_u32(), turns: n[5].to_i32() }
+        store(w.key, stamp(w.path), make_picture(w))
+    }
+    true
+}

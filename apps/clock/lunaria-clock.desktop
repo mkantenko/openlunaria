@@ -2,7 +2,7 @@
 Type=Application
 Name=Clock
 Comment=Lunaria clock
-Exec=lunaria-app clock
-Icon=clock
+Exec=lunaria-clock
+Icon=lunaria-clock
 Categories=Utility;Clock;
 StartupWMClass=lunaria-clock

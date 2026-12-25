@@ -4,13 +4,13 @@ All files were exported offline from the Figma file (`zzlV3Y71DCsapKzcppOEkP`); 
 
 ## Tinting UI icons
 
-`assets/icons/ui/*.svg` are single-colour (black) vectors. Tint them in QML with `LIcon` (Lunaria.Ui):
+`assets/icons/ui/*.svg` are single-colour (black) vectors. The kit draws them in any colour; the name is the file name without `.svg`:
 
-```qml
-LIcon { name: "material-symbols-wifi-rounded"; size: 22; color: Theme.colors.onDark }
+```blood
+u.icon("material-symbols-wifi-rounded", 22.0, kit.WHITE)
 ```
 
-`LIcon` draws the SVG into a hidden `Image` and paints it through `MultiEffect` (`brightness: 1`, `colorization: 1`, `colorizationColor: color`). A transparent `color` shows the image untouched (use that for coloured app-icon PNGs). `name` resolves to `assets/icons/ui/<name>.svg` via `Theme.icon(name)`. Qt's software scene graph cannot run MultiEffect: previews need `QT_QUICK_BACKEND=rhi QSG_RHI_BACKEND=opengl`.
+Coloured pictures, such as the app icons, are drawn as they are by `Ui.image` when the colour is 0.
 
 Known quirks: `folder-recents.svg` and `material-symbols-folder-outline-rounded.svg` are hand-drawn (the Figma export doubles "inside" strokes). Other stroke-based icons (lucide, window controls) are centre-stroked and render correctly.
 

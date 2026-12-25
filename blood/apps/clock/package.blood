@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+/// Clock: alarms, timers, stopwatch and world time: `lunaria-clock`.
+Package {
+    name: "clock"
+    version: "0.1.0"
+    entry: "clock.main"
+    ffi: .Some { value: Ffi {} }
+    deps: [Dep { name: "app", allow_ffi: true }, Dep { name: "kit", allow_ffi: true }]
+}

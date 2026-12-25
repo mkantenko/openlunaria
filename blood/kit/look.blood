@@ -1,0 +1,186 @@
+/// How the user wants the desktop to look, shared by the shell and every app: the file
+/// `~/.config/lunaria/look.json`, written by Settings. A change shows up everywhere at once.
+namespace kit
+
+@derive(std.Json, Eq)
+pub struct Style {
+    dark: bool = false
+    /// 0 is Lunaria's own blue.
+    accent: u32 = 0
+    /// A picture; "" is the one that comes with Lunaria.
+    wallpaper: str = ""
+    /// The wallpaper is dark, so the lock screen writes on it in white.
+    pale: bool = false
+    /// The lock screen's clock: "classic", "stacked", "text" or "one", and where it is, as parts
+    /// of the room there is for it.
+    clock: str = "classic"
+    clock_font: str = "sans"
+    clock_x: f64 = 0.0
+    clock_y: f64 = 0.0
+    /// What the taskbar shows.
+    percent: bool = true
+    date: bool = true
+    twelve: bool = false
+    media: bool = true
+    /// Only urgent notifications pop up.
+    quiet: bool = false
+}
+/// The usual colour of what is written on the wallpaper.
+pub const NAVY: u32 = 0xff0c243b
+/// Tag of the descriptor that tells about changes; programs never see it.
+const W_STYLE: u32 = 0xfffffff0
+
+pub fn style_dir() -> str needs { Sys } {
+    let base = env(c"XDG_CONFIG_HOME")
+    if base.is_empty() { base = "${env(c"HOME")}/.config" }
+    "$base/lunaria"
+}
+/// The saved look; the usual one when there is none.
+pub fn read_style() -> Style needs { Sys } {
+    let fd = open_path("${style_dir()}/look.json", 0)
+    if fd < 0 { return Style {} }
+    let all: Vec<u8> = []
+    let _ = drain(fd, mut all)
+    let _ = C.close(fd)
+    if all.is_empty() { return Style {} }
+    try { std.json.decode<Style>(std.text.from_utf8_lossy(all))? } catch { std.json.Bad { .. } => {
+        log("look.json can't be read; using the usual look")
+        Style {}
+    } }
+}
+/// Saves a look for the whole desktop; every program notices by itself.
+pub fn save_style(st: Style) -> bool needs { Sys, std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(style_dir())?
+        std.sys.Fs.write_atomic("${style_dir()}/look.json", std.json.encode(st))?
+        true
+    } catch { std.sys.IoError { .. } => {
+        log("can't save the look")
+        false
+    } }
+}
+fn Ui.follow_style(mut u: Ui) needs { Sys, std.Unsafe } {
+    u.style = read_style()
+    // IN_NONBLOCK | IN_CLOEXEC; IN_CLOSE_WRITE | IN_MOVED_TO on the folder, as the file is replaced.
+    let fd = C.inotify_init1(0x80800)
+    if fd < 0 { return }
+    provide { std.mem.Arena } { try { let _ = C.inotify_add_watch(fd, std.ffi.CStr.from_str(style_dir())?, 0x88) } catch { std.Malformed { .. } => log("bad folder name") } }
+    u.watch(fd, W_STYLE, 1)
+    u.style_fd = fd
+}
+fn Ui.style_changed(mut u: Ui) needs { Sys } {
+    let news: Vec<u8> = []
+    let _ = drain(u.style_fd, mut news)
+    let now = read_style()
+    if now == u.style { return }
+    u.style = move now
+    // Tinted pictures are kept in their old colours.
+    u.pics = Map.new()
+    u.redraw_all()
+    u.events.push(Event.Restyled)
+}
+
+/// Whether white is hard to read on a colour: less than 2.6 times as bright.
+priv fn pale(c: u32) -> bool {
+    let sum: f64 = 0.0
+    for (shift, k) in [(16u32, 0.2126f64), (8u32, 0.7152f64), (0u32, 0.0722f64)] {
+        let v = (c >> shift & 255).to_f64() / 255.0
+        sum += k * v * v
+    }
+    sum > 0.36
+}
+
+/// `c` as this user wants it: accents in their colour, and light windows dark in the dark look.
+/// The rest of a colour's meaning is in its lightness, so greys turn over and colours stay.
+pub fn tone(c: u32, accent: u32, dark: bool) -> u32 {
+    let a = c & 0xff000000
+    let rgb = c & 0xffffff
+    if rgb == 0xfffffd { return a | if accent != 0 && pale(accent) { 0x0a1a2c } else { 0xffffff } }
+    if accent != 0 {
+        let own = accent | 0xff000000
+        match rgb {
+            0x007fff | 0x009dff | 0x006fff => return a | (own & 0xffffff)
+            0x60a5ff | 0x609fff | 0x21aaff => return a | (mix(own, 0xffffffff, 0.22) & 0xffffff)
+            0x4781ff | 0x476cff => return a | (mix(own, 0xff000000, 0.04) & 0xffffff)
+            _ => {}
+        }
+    }
+    // White on something coloured stays white; surfaces are a shade below it.
+    if !dark || a == 0 || rgb == 0xffffff { return c }
+    let (r, g, b) = (rgb >> 16, rgb >> 8 & 255, rgb & 255)
+    let hi = std.num.max(std.num.max(r, g), b)
+    let lo = std.num.min(std.num.min(r, g), b)
+    if hi - lo > 26 { return c }
+    match rgb {
+        0xfefefe => a | 0x2a2d33
+        0xf5f8fb => a | 0x191b1f
+        0xf6fbff => a | 0x101215
+        _ => if hi < 0x70 { a | (255 - lo * 5 / 8) * 0x10101 } else if lo > 0xd0 { a | (0x22 + (255 - hi) / 2) * 0x10101 } else { c }
+    }
+}
+fn Ui.tone(u: Ui, c: u32, own: bool) -> u32 { tone(c, u.style.accent, u.style.dark && !u.dark && !own) }
+test "the dark look turns greys over and keeps colours" {
+    assert tone(TEXT, 0, true) & 0xff > 0xe0 && tone(PANEL, 0, true) & 0xff < 0x30
+    assert tone(DANGER, 0, true) == DANGER && tone(WHITE, 0, true) == WHITE && tone(TEXT, 0, false) == TEXT
+    assert tone(ACCENT, 0xff30d158, false) == 0xff30d158
+    assert tone(ON_ACCENT, 0, true) == WHITE && tone(ON_ACCENT, 0xff30d158, true) != WHITE
+}
+
+// ---- the lock screen's clock ----
+
+priv fn number_word(n: u64) -> str {
+    let small = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen"]
+    if n < 20 { return small[n].clone() }
+    let tens = ["twenty", "thirty", "forty", "fifty"][std.num.min(n / 10 - 2, 3)]
+    if n % 10 == 0 { tens.clone() } else { "$tens-${small[n % 10]}" }
+}
+/// "four thirty-five", in two lines.
+priv fn time_words(h: u64, m: u64) -> (str, str) {
+    let hour = number_word(if h % 12 == 0 { 12 } else { h % 12 })
+    (hour, if m == 0 { "o’clock" } else if m < 10 { "oh ${number_word(m)}" } else { number_word(m) })
+}
+test "times are said the usual way" {
+    assert time_words(0, 0) == ("twelve", "o’clock") && time_words(16, 35) == ("four", "thirty-five") && time_words(9, 5) == ("nine", "oh five")
+}
+/// "14:05", or "2:05" for those who count to twelve.
+pub fn clock_text(h: u64, m: u64, twelve: bool) -> str {
+    let hour = if !twelve { h } else if h % 12 == 0 { 12 } else { h % 12 }
+    "${if hour < 10 && !twelve { "0" } else { "" }}$hour:${if m < 10 { "0" } else { "" }}$m"
+}
+/// The clock in the look `st`, placed in a room of `w` by `h`; everything is `k` times its real size.
+/// The box stays open for the caller, who may want to have it dragged.
+pub fn Ui.open_big_clock(mut u: Ui, st: Style, w: f64, h: f64, k: f64, hour: u64, min: u64, date: str) {
+    let ink = if st.pale { WHITE } else { NAVY }
+    let family: Family = if st.clock_font == "mono" { .Mono } else if st.clock_font == "display" { .Display } else { .Sans }
+    let time = clock_text(hour, min, st.twelve)
+    let at = u.mem_of(u.id("big-clock")).at
+    let mid: Align = if st.clock == "one" || st.clock == "stacked" { .Center } else { .Start }
+    u.keyed("big-clock")
+    u.open(.Col, Box { x: (w - at.w).max(0.0) * st.clock_x, y: (h - at.h).max(0.0) * st.clock_y, cross: mid })
+    let _ = u.place()
+    let small = Font { size: 33.0 * k, weight: STRONG, color: fade(ink, if st.pale { 0.8 } else { 0.4 }), line: 41.0 * k }
+    let big = Font { size: T_CLOCK * k, weight: STRONG, family, color: fade(ink, if st.pale { 0.95 } else { 0.8 }), line: 135.0 * k, spacing: -2.6 * k }
+    match st.clock {
+        "stacked" => {
+            big.line = 118.0 * k
+            for half in time.split(":") { u.text(half, big) }
+            u.text(date, small)
+        }
+        "text" => {
+            let (a, b) = time_words(hour, min)
+            u.text(date, small)
+            big.size = 92.0 * k
+            big.line = 92.0 * k
+            u.text(a, big)
+            u.text(b, big)
+        }
+        "one" => {
+            u.text((std.text.split_once(date, ",") ?? std.text.Pair { before: date.clone(), after: "" }).before, small)
+            u.text(time, big)
+        }
+        _ => {
+            u.text(date, small)
+            u.text(time, big)
+        }
+    }
+}

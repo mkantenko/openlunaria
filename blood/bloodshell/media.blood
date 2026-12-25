@@ -24,10 +24,10 @@ pub fn Player.position_at(p: Player, now: u64) -> i64 {
     if p.length > 0 { std.num.min(v, p.length) } else { v }
 }
 
-/// The player to show: one that plays, else the first.
+/// The player to show: one that plays, else the first that has something to play.
 pub fn Session.player(s: Session) -> Option<u64> {
     for i in 0..s.players.len() { if s.players[i].playing { return .Some(i) } }
-    if s.players.is_empty() { .None } else { .Some(0) }
+    s.players.find_index({ p => !p.title.is_empty() })
 }
 fn Session.start_media(mut s: Session) needs { Sys, std.Unsafe } {
     s.bus.listen("sender='${dbus.BUS}',member='NameOwnerChanged',arg0namespace='$MPRIS'")

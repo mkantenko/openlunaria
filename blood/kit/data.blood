@@ -1,0 +1,266 @@
+/// The clipboard, and dragging things between windows.
+namespace kit
+
+/// One form of something copied or dragged; `kind` is its MIME type.
+pub struct Clip { kind: str, text: str }
+/// A list of files, one `file://` address per line.
+pub const FILES: str = "text/uri-list"
+
+/// What is dragged over the box being built.
+pub struct Drop {
+    over: bool = false
+    /// Let go here, just now: `text` is what it was.
+    done: bool = false
+    /// The user wants a copy rather than the thing itself.
+    copy: bool = false
+    text: str = ""
+}
+
+/// Puts text on the clipboard.
+pub fn Ui.to_clipboard(mut u: Ui, text: str) {
+    if text.is_empty() { return }
+    u.copy_as([Clip { kind: "text/plain;charset=utf-8", text: text.clone() }, Clip { kind: "text/plain", text: text.clone() }, Clip { kind: "UTF8_STRING", text: text.clone() }])
+}
+/// Puts something on the clipboard in several forms.
+pub fn Ui.copy_as(mut u: Ui, move clips: Vec<Clip>) {
+    if u.device == 0 { return }
+    if u.seat.source != 0 { u.end(u.seat.source, WL_DATA_SOURCE_DESTROY) }
+    u.seat.source = u.offer_up(clips)
+    u.seat.copied = move clips
+    u.q(u.seat.device, WL_DATA_DEVICE_SET_SELECTION, [u.seat.source, u.seat.serial])
+}
+fn Ui.offer_up(mut u: Ui, clips: Vec<Clip>) -> u32 {
+    let id = u.make(.Source, 0)
+    u.q(u.device, WL_DATA_DEVICE_MANAGER_CREATE_DATA_SOURCE, [id])
+    for c in clips {
+        let a = Args.new()
+        a.s(c.kind)
+        u.send(id, WL_DATA_SOURCE_OFFER, a)
+    }
+    id
+}
+fn text_of(clips: Vec<Clip>, kind: str) -> str {
+    for c in clips { if c.kind == kind { return c.text.clone() } }
+    ""
+}
+/// Whether the clipboard can be read as `kind`.
+pub fn Ui.clipboard_has(u: Ui, kind: str) -> bool {
+    if u.seat.source != 0 { return u.seat.copied.any({ c => c.kind == kind }) }
+    u.offer_has(u.seat.offer, kind)
+}
+fn Ui.offer_has(u: Ui, offer: u32, kind: str) -> bool { if u.seat.offers.get_view(offer) is .Some(all) { all.contains(kind) } else { false } }
+/// Asks for the clipboard's text. It arrives like typing, as `Act.Text`, in the window being built.
+pub fn Ui.from_clipboard(mut u: Ui) needs { Sys, std.Unsafe } {
+    for kind in ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"] { if u.clipboard_has(kind) {
+        u.fetch_clip(kind, "")
+        return
+    } }
+}
+/// Asks for the clipboard as `kind`; `pasted` answers with it.
+pub fn Ui.from_clipboard_as(mut u: Ui, kind: str) needs { Sys, std.Unsafe } { if u.clipboard_has(kind) { u.fetch_clip(kind, kind) } }
+/// What `from_clipboard_as` brought, once.
+pub fn Ui.pasted(mut u: Ui, kind: str) -> Option<str> {
+    if !(u.input.act is .Paste) || u.input.kind != kind { return .None }
+    u.input.act = .None
+    .Some(u.input.text.clone())
+}
+fn Ui.fetch_clip(mut u: Ui, kind: str, name: str) needs { Sys, std.Unsafe } {
+    if u.seat.source != 0 { u.put(u.cur, In { act: if name.is_empty() { .Text } else { .Paste }, text: text_of(u.seat.copied, kind), kind: name.clone() }) } else { u.receive(u.seat.offer, kind, name, u.cur) }
+}
+/// Has an offer written into a pipe that `read_paste` reads.
+fn Ui.receive(mut u: Ui, offer: u32, kind: str, name: str, win: u32) needs { Sys, std.Unsafe } {
+    if u.seat.paste >= 0 { return }
+    let p = zalloc(8)
+    // O_CLOEXEC | O_NONBLOCK
+    if C.pipe2(p, 0x80800) == 0 {
+        u.seat.paste = rd32(p).to_i32()
+        u.seat.paste_win = win
+        u.seat.paste_kind = name.clone()
+        u.seat.pasted = []
+        let a = Args.new()
+        a.s(kind)
+        a.fd(rd32(p + 4).to_i32())
+        u.send(offer, WL_DATA_OFFER_RECEIVE, a)
+    }
+    C.free(p)
+}
+fn Ui.read_paste(mut u: Ui) needs { Sys } {
+    let part: Vec<u8> = Vec.filled(65536, 0)
+    let n = C.read(u.seat.paste, mut part.items.slice_mut(0, 65536))
+    if n > 0 && u.seat.pasted.len() < 16000000 {
+        u.seat.pasted.push_bytes(part.view_of()[0..n.to_u64()])
+        return
+    }
+    let _ = C.close(u.seat.paste)
+    u.seat.paste = -1
+    let text = std.text.from_utf8_lossy(u.seat.pasted)
+    u.seat.pasted = []
+    if u.seat.paste_kind == "drop" {
+        u.q(u.seat.drag, WL_DATA_OFFER_FINISH, [])
+        u.drop_text(text)
+    } else if !text.is_empty() { u.put(u.seat.paste_win, In { act: if u.seat.paste_kind.is_empty() { .Text } else { .Paste }, text, kind: u.seat.paste_kind.clone() }) }
+}
+
+// ---- dragging ----
+
+/// Hands what the user holds in the box being built to the desktop, to be dropped anywhere. A label
+/// with `icon` follows the pointer.
+pub fn Ui.carry(mut u: Ui, move clips: Vec<Clip>, label: str, icon: str) needs { Sys } {
+    if u.device == 0 || u.seat.carry != 0 { return }
+    let id = u.offer_up(clips)
+    u.q(id, WL_DATA_SOURCE_SET_ACTIONS, [WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY | WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE])
+    let from = u.surfs[u.si].wl
+    let i = u.add_surface(.Carried)
+    u.surfs[i].scale = u.surfs[u.si].scale
+    u.surfs[i].zoom = u.surfs[u.si].zoom
+    u.sized(i, u.outer(i, 280), u.outer(i, 72))
+    u.seat.carry = id
+    u.seat.carried = move clips
+    u.seat.carry_win = u.surfs[i].id
+    u.seat.carry_label = label.clone()
+    u.seat.carry_icon = icon.clone()
+    u.q(u.seat.device, WL_DATA_DEVICE_START_DRAG, [id, from, u.surfs[i].wl, u.seat.serial])
+    u.active = 0
+    u.hot = 0
+}
+fn Ui.show_carried(mut u: Ui) needs { Sys, std.Unsafe } {
+    while true {
+        let (label, icon) = (u.seat.carry_label.clone(), u.seat.carry_icon.clone())
+        u.open(.Row, Box { x: 12.0, y: 12.0, max_w: 260.0, h: 48.0, r: R_BUTTON, bg: 0xf2ffffff, pad: Pad { l: 8.0, r: 14.0 }, gap: 10.0, cross: .Center, shadow: 0x40000000, blur: 10.0, lift: 2.0 })
+        u.any_icon(icon, 32.0, TEXT)
+        u.text(label, Font { size: 15.0, color: TEXT })
+        u.shut()
+        if !u.finish() { return }
+    }
+}
+fn Ui.end_carry(mut u: Ui) needs { Sys } {
+    u.end(u.seat.carry, WL_DATA_SOURCE_DESTROY)
+    u.seat.carry = 0
+    u.seat.carried = []
+    u.close(u.seat.carry_win)
+}
+/// Lets things of a type be dropped on the box being built.
+pub fn Ui.drops(mut u: Ui, kind: str) -> Drop {
+    if u.seat.drag == 0 || u.seat.drag_win != u.cur || !u.offer_has(u.seat.drag, kind) { return Drop {} }
+    let t = u.top().to_u64()
+    u.nodes[t].drop = true
+    if u.seat.drag_over != u.nodes[t].id { return Drop {} }
+    u.seat.drag_kind = kind.clone()
+    let done = u.input.act is .Drop
+    Drop { over: !done, done, copy: u.seat.drag_copy, text: if done { u.input.text.clone() } else { "" } }
+}
+/// Finds the box under what is being dragged and tells the desktop whether it takes it.
+fn Ui.aim_drop(mut u: Ui) needs { Sys } {
+    if u.seat.drag == 0 || u.seat.drag_win != u.cur { return }
+    if u.input.act is .Drop {
+        u.forget_drag()
+        u.again = true
+        return
+    }
+    // It has been let go, and is on its way.
+    if u.seat.paste >= 0 && u.seat.paste_kind == "drop" { return }
+    let over: u64 = 0
+    for h in u.surfs[u.si].hits { if h.drop && h.at.has(u.seat.drag_at.0, u.seat.drag_at.1) { over = h.id } }
+    if over == u.seat.drag_over { return }
+    u.seat.drag_over = over
+    u.again = true
+}
+/// After a pass that knows what the box takes.
+fn Ui.answer_drag(mut u: Ui) needs { Sys } {
+    if u.seat.drag == 0 || u.seat.drag_win != u.cur || u.seat.paste_kind == "drop" && u.seat.paste >= 0 { return }
+    let yes = u.seat.drag_over != 0
+    // Moves, unless Ctrl is held.
+    let ctrl = u.seat.state != 0 && Xkb.state_mod(u.seat.state, c"Control", 8) > 0
+    let say: u32 = if !yes { 1 } else if ctrl { 2 } else { 3 }
+    if say == u.seat.drag_told { return }
+    u.seat.drag_told = say
+    let a = Args.new()
+    a.u(u.seat.drag_serial)
+    if yes { a.s(u.seat.drag_kind) } else { a.u(0) }
+    u.send(u.seat.drag, WL_DATA_OFFER_ACCEPT, a)
+    u.q(u.seat.drag, WL_DATA_OFFER_SET_ACTIONS, if yes { [3, if ctrl { 1 } else { 2 }] } else { [0, 0] })
+}
+fn Ui.drop_text(mut u: Ui, text: str) { u.put(u.seat.drag_win, In { act: .Drop, x: u.seat.drag_at.0, y: u.seat.drag_at.1, text: text.clone(), kind: u.seat.drag_kind.clone() }) }
+fn Ui.forget_drag(mut u: Ui) {
+    if u.seat.drag != 0 { u.end_offer(u.seat.drag) }
+    u.seat.drag = 0
+    u.seat.drag_over = 0
+    u.redraw(u.seat.drag_win)
+}
+fn Ui.end_offer(mut u: Ui, id: u32) {
+    if !u.seat.offers.contains(id) { return }
+    u.q(id, WL_DATA_OFFER_DESTROY, [])
+    let _ = u.objs.remove(id)
+    let _ = u.seat.offers.remove(id)
+}
+
+fn Ui.on_data(mut u: Ui, id: u32, o: Obj, op: u32, mut r: Reader) needs { Sys, std.Unsafe } {
+    match o.role {
+        .Device => match op {
+            WL_DATA_DEVICE_E_DATA_OFFER => {
+                let new = r.u()
+                u.objs.insert(new, Obj { role: .Offer, of: 0 })
+                u.seat.offers.insert(new, [])
+            }
+            WL_DATA_DEVICE_E_SELECTION => {
+                let now = r.u()
+                if u.seat.offer != 0 && u.seat.offer != now { u.end_offer(u.seat.offer) }
+                u.seat.offer = now
+            }
+            WL_DATA_DEVICE_E_ENTER => {
+                u.seat.drag_serial = r.u()
+                u.seat.drag_win = u.win_of(r.u())
+                let x = u.inner(u.seat.drag_win, r.f())
+                u.seat.drag_at = (x, u.inner(u.seat.drag_win, r.f()))
+                u.seat.drag = r.u()
+                u.seat.drag_over = 0
+                u.seat.drag_told = 0
+                u.redraw(u.seat.drag_win)
+            }
+            WL_DATA_DEVICE_E_MOTION => {
+                let _ = r.u()
+                let x = u.inner(u.seat.drag_win, r.f())
+                u.seat.drag_at = (x, u.inner(u.seat.drag_win, r.f()))
+                u.redraw(u.seat.drag_win)
+            }
+            WL_DATA_DEVICE_E_LEAVE => u.forget_drag()
+            WL_DATA_DEVICE_E_DROP => {
+                if u.seat.drag_over == 0 { u.forget_drag() } else if u.seat.carry != 0 {
+                    // From one of our own windows: no need to send it around.
+                    u.drop_text(text_of(u.seat.carried, u.seat.drag_kind))
+                    u.q(u.seat.drag, WL_DATA_OFFER_FINISH, [])
+                } else { u.receive(u.seat.drag, u.seat.drag_kind, "drop", u.seat.drag_win) }
+            }
+            _ => {}
+        }
+        .Offer => {
+            if op == WL_DATA_OFFER_E_OFFER {
+                let kind = r.s()
+                let all = u.seat.offers.remove(id) ?? []
+                all.push(kind)
+                u.seat.offers.insert(id, move all)
+            } else if op == WL_DATA_OFFER_E_ACTION { u.seat.drag_copy = r.u() == 1 }
+        }
+        _ => {
+            if op == WL_DATA_SOURCE_E_SEND {
+                let kind = r.s()
+                let text = text_of(if id == u.seat.carry { u.seat.carried } else { u.seat.copied }, kind)
+                let fd = u.take_fd()
+                let b: [u8] = text
+                let at: u64 = 0
+                while at < b.len() {
+                    let n = C.write(fd, b[at..b.len()])
+                    if n <= 0 { break }
+                    at += n.to_u64()
+                }
+                let _ = C.close(fd)
+            } else if id == u.seat.carry {
+                if op == WL_DATA_SOURCE_E_CANCELLED || op == WL_DATA_SOURCE_E_DND_FINISHED { u.end_carry() }
+            } else if op == WL_DATA_SOURCE_E_CANCELLED && id == u.seat.source {
+                u.end(id, WL_DATA_SOURCE_DESTROY)
+                u.seat.source = 0
+                u.seat.copied = []
+            }
+        }
+    }
+}

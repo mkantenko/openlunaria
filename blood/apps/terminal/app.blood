@@ -1,0 +1,493 @@
+/// The terminal: a shell behind a pseudo-terminal, its screen drawn with the toolkit.
+///
+/// `lunaria-terminal [--dir FOLDER] [-e PROGRAM ARGUMENTS..]`
+namespace terminal
+
+priv const PTY: u32 = 1
+priv const HOLD: u32 = 2
+priv const SIZE: f64 = 16.0
+priv const PAD_X: f64 = 12.0
+priv const PAD_Y: f64 = 9.0
+
+/// A place in the text: a row counted from the first ever, and a column.
+@derive(Copy, Eq)
+priv struct Spot { row: i64 = 0, x: i32 = 0 }
+
+priv struct Term {
+    s: Screen
+    fd: i32
+    pid: i32
+    /// Waits until the program reads it.
+    out: std.bytes.Bytes
+    size: f64 = SIZE
+    /// Rows scrolled back, in parts.
+    back: f64 = 0.0
+    from: Spot = Spot {}
+    to: Spot = Spot {}
+    /// Where the pointer last told the program it is.
+    told: (i32, i32)
+    button: i32 = -1
+    /// The size the program knows.
+    sent: (i32, i32)
+    /// Part of a wheel step still to come.
+    rest: f64 = 0.0
+    /// A word or a line was selected by clicking; moving on doesn't change it.
+    words: bool = false
+    active: bool = false
+    title: str = ""
+    palette: Vec<u32>
+}
+
+priv fn palette() -> Vec<u32> {
+    let p: Vec<u32> = [
+        0xff3a3f47, 0xffff6b61, 0xff4cd97b, 0xffffd34d, 0xff5aa2ff, 0xffcf83f0, 0xff3ecbd8, 0xffd8dde3
+        0xff79818c, 0xffff8e86, 0xff83eaa4, 0xffffe388, 0xff8bbeff, 0xffdfa8f5, 0xff86e4ed, 0xffffffff
+    ]
+    for i in 0..216u32 {
+        let level: [u32; 6] = [0, 95, 135, 175, 215, 255]
+        p.push(0xff000000 | (level[(i / 36).to_u64()] << 16) | (level[(i / 6 % 6).to_u64()] << 8) | level[(i % 6).to_u64()])
+    }
+    for i in 0..24u32 { p.push(0xff000000 | (8 + i * 10) * 0x10101) }
+    p
+}
+
+pub fn terminal(args: Vec<str>) -> u8 needs { app.Sys, std.Unsafe } {
+    let dir = app.env("HOME")
+    let argv: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "--dir" && i + 1 < args.len() {
+            dir = args[i + 1].clone()
+            i += 1
+        } else if args[i] == "-e" {
+            for k in i + 1..args.len() { argv.push(args[k].clone()) }
+            break
+        }
+        i += 1
+    }
+    if argv.is_empty() { argv.push(if app.env("SHELL").is_empty() { "/bin/sh" } else { app.env("SHELL") }) }
+    let u = kit.Ui.new("lunaria-terminal")
+    let win = u.window(kit.Window { title: "Console", w: 791, h: 477, min_w: 320, min_h: 200 })
+    let (fd, pid) = open_shell(argv, dir)
+    if fd < 0 { return 1 }
+    let t = Term { s: Screen.new(80, 24), fd, pid, out: std.bytes.Bytes.new(), told: (-1, -1), sent: (0, 0), palette: palette() }
+    u.watch(fd, PTY, 1)
+    while true { match move u.next() {
+        .Draw { .. } => t.draw(mut u)
+        .Fd { ready, .. } => {
+            if ready & 2 != 0 { t.write(mut u) }
+            if ready & 5 != 0 && !t.read(mut u) { return 0 }
+            if !t.s.hold { u.redraw(win) } else { u.timer(HOLD, kit.now_ns() + 100 * app.MS) }
+        }
+        // A program that never ends its frame.
+        .Timer { .. } => {
+            t.s.hold = false
+            u.redraw(win)
+        }
+        .Close { .. } | .Quit => {
+            // SIGHUP to everything in the terminal comes from closing it.
+            let _ = kit.C.close(fd)
+            return 0
+        }
+        _ => {}
+    } }
+    0
+}
+
+/// Starts a program in a new pseudo-terminal; answers our end and the process.
+priv fn open_shell(argv: Vec<str>, dir: str) -> (i32, i32) needs { app.Sys, std.Unsafe } {
+    // O_RDWR | O_NOCTTY | O_CLOEXEC
+    let fd = app.C.posix_openpt(0x80102)
+    if fd < 0 || app.C.grantpt(fd) != 0 || app.C.unlockpt(fd) != 0 {
+        kit.log("can't open a pseudo-terminal")
+        return (-1, 0)
+    }
+    let path = kit.str_at(app.C.ptsname(fd))
+    let acts = kit.zalloc(256)
+    let _ = kit.C.spawn_actions_init(acts)
+    provide { std.mem.Arena } { try {
+        // The first terminal a new session opens becomes its own.
+        let _ = kit.C.spawn_actions_open(acts, 0, std.ffi.CStr.from_str(path)?, 2, 0)
+        let _ = app.C.chdir(std.ffi.CStr.from_str(dir)?)
+    } catch { std.Malformed { .. } => kit.log("bad folder $dir") } }
+    let _ = kit.C.spawn_actions_dup(acts, 0, 1)
+    let _ = kit.C.spawn_actions_dup(acts, 0, 2)
+    let _ = app.C.setenv(c"TERM", c"xterm-256color", 1)
+    let _ = app.C.setenv(c"COLORTERM", c"truecolor", 1)
+    let _ = app.C.setenv(c"TERM_PROGRAM", c"lunaria-terminal", 1)
+    // POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSIGMASK
+    let pid = kit.spawn(argv, acts, 0x88)
+    let _ = kit.C.spawn_actions_destroy(acts)
+    kit.C.free(acts)
+    if pid == 0 { kit.log("can't start ${argv[0]}") }
+    // O_NONBLOCK
+    let _ = kit.C.fcntl(fd, 4, 0x800)
+    (if pid == 0 { -1 } else { fd }, pid)
+}
+/// Takes what the program printed; false when it has ended.
+priv fn Term.read(mut t: Term, mut u: kit.Ui) -> bool needs { app.Sys, std.Unsafe } {
+    let part: Vec<u8> = Vec.filled(65536, 0)
+    // Not everything at once, so a flood of output doesn't freeze the window.
+    for k in 0..8u32 {
+        let n = kit.C.read(t.fd, mut part.items.slice_mut(0, 65536))
+        if n <= 0 {
+            if n == 0 || k == 0 && t.ended() { return false }
+            break
+        }
+        t.s.feed(part.view_of()[0..n.to_u64()])
+        if n < 4096 { break }
+    }
+    if !t.s.reply.is_empty() { t.say(mut u, std.mem.replace(mut t.s.reply, "")) }
+    if !t.s.copied.is_empty() { u.to_clipboard(std.mem.replace(mut t.s.copied, "")) }
+    true
+}
+/// Whether the program is gone; reading fails with EIO then, as it does with EAGAIN when there is nothing.
+priv fn Term.ended(t: Term) -> bool needs { app.Sys, std.Unsafe } {
+    let st = kit.zalloc(8)
+    // WNOHANG
+    let got = kit.C.waitpid(t.pid, st, 1)
+    kit.C.free(st)
+    got != 0
+}
+/// Sends keys or an answer to the program.
+priv fn Term.say(mut t: Term, mut u: kit.Ui, text: str) needs { app.Sys } {
+    t.out.push_str(text)
+    t.write(mut u)
+}
+priv fn Term.write(mut t: Term, mut u: kit.Ui) needs { app.Sys } {
+    if t.out.len() > 0 {
+        let n = kit.C.write(t.fd, t.out)
+        if n > 0 {
+            let left = std.bytes.Bytes.new()
+            left.push_bytes(t.out.view_of()[n.to_u64()..t.out.len()])
+            t.out = move left
+        }
+    }
+    u.watch(t.fd, PTY, if t.out.len() > 0 { 3 } else { 1 })
+}
+
+// ---- the window ----
+
+priv fn Term.color(t: Term, c: u32, none: u32) -> u32 { if c == 0 { none } else if c >> 24 == 1 { t.palette[(c & 255).to_u64()] } else { c } }
+
+priv fn Term.draw(mut t: Term, mut u: kit.Ui) needs { app.Sys, std.Unsafe } {
+    let win = u.cur
+    if t.title != t.s.title {
+        t.title = t.s.title.clone()
+        u.title(win, if t.title.is_empty() { "Console" } else { t.title })
+    }
+    if t.active != u.is_active(win) {
+        t.active = !t.active
+        if t.s.focus { t.say(mut u, if t.active { "\x1b[I" } else { "\x1b[O" }) }
+    }
+    u.window_frame({ mut u => u.col(kit.Box { w: kit.FILL, h: kit.FILL }, { mut u =>
+        u.title_bar({ mut u =>
+            u.space(kit.Box { w: 100.0 })
+            u.bar_title(if t.title.is_empty() { "Console" } else { t.title }, .Center)
+        })
+        u.keyed("body")
+        u.open(.Stack, kit.Box { w: kit.FILL, h: kit.FILL, r: kit.R_PANEL, bg: 0xe61e1e1e, clip: true, own: true })
+        t.body(mut u)
+        u.shut()
+    }) })
+}
+
+priv fn Term.body(mut t: Term, mut u: kit.Ui) needs { app.Sys, std.Unsafe } {
+    let font = kit.Font { family: .Mono, size: t.size, weight: kit.REGULAR, color: kit.WHITE }
+    let cw = u.measure("MMMMMMMMMM", font) / 10.0
+    // A little less than the font's own height, so that lines and boxes touch.
+    let ch = (t.size * 1.32).floor()
+    let touch = u.touch()
+    u.point(kit.BEAM)
+    let drop = u.drops(kit.FILES)
+    if drop.over { u.outline(kit.ACCENT, 2.0) }
+    if drop.done {
+        // Their names, quoted for a shell.
+        let names = ""
+        for p in app.paths_in(drop.text) { names.push("'${p.replace("'", "'\\''")}' ") }
+        t.insert(mut u, names)
+    }
+    let at = u.place()
+    if at.w > 0.0 {
+        let w = kit.imax(((at.w - 2.0 * PAD_X) / cw).floor().to_i32(), 2)
+        let h = kit.imax(((at.h - 2.0 * PAD_Y) / ch).floor().to_i32(), 1)
+        if w != t.s.w || h != t.s.h {
+            t.s.resize(w, h)
+            t.from = Spot {}
+            t.to = Spot {}
+            t.back = 0.0
+        }
+        if (w, h) != t.sent {
+            t.sent = (w, h)
+            let ws = kit.zalloc(8)
+            kit.wr16(ws, h.to_u16())
+            kit.wr16(ws + 2, w.to_u16())
+            // TIOCSWINSZ
+            let _ = app.C.ioctl(t.fd, 0x5414, ws)
+            kit.C.free(ws)
+        }
+    }
+    t.keys(mut u)
+    t.pointer(mut u, touch, cw, ch)
+    let past = t.s.old.len().to_f64()
+    t.back = t.back.clamp(0.0, if t.s.alt { 0.0 } else { past })
+    // What is shown, from the top: `first` may be cut by `cut`.
+    let start = past - t.back
+    let first = start.floor()
+    let cut = (start - first) * ch
+    let (a, z) = if t.from.row < t.to.row || t.from.row == t.to.row && t.from.x < t.to.x { (t.from, t.to) } else { (t.to, t.from) }
+    let some = a != z
+    let rows = t.s.h.to_u64() + (if cut > 0.0 { 1 } else { 0 })
+    for r in 0..rows {
+        let n = first.to_i64() + r.to_i64()
+        if n >= t.s.total() { break }
+        u.keyed("r$r")
+        u.open(.Stack, kit.Box { x: PAD_X, y: PAD_Y + r.to_f64() * ch - cut, w: t.s.w.to_f64() * cw + 40.0, h: ch })
+        let id = n + t.s.dropped
+        // Selected columns of this row.
+        let (s0, s1) = if !some || id < a.row || id > z.row { (0i32, 0i32) } else { (if id == a.row { a.x } else { 0 }, if id == z.row { z.x } else { t.s.w }) }
+        let here = t.s.cursor && t.back == 0.0 && n == t.s.old.len().to_i64() + t.s.y.to_i64()
+        t.row(mut u, n, font, cw, ch, (s0, s1), if here { t.s.x } else { -1 })
+        u.shut()
+    }
+    if t.back > 0.0 && at.h > 40.0 {
+        let tall = (at.h * t.s.h.to_f64() / t.s.total().to_f64()).max(24.0)
+        u.space(kit.Box { x: at.w - 9.0, y: 4.0 + (at.h - 8.0 - tall) * start / past.max(1.0), w: 5.0, h: tall, r: 2.5, bg: 0x59ffffff })
+    }
+    if touch.right && t.s.mouse == 0 { u.open_menu("menu", ["Copy", "Paste", "-", "Clear", "New Window"], at.x + touch.x, at.y + touch.y) }
+    match u.picked("menu") {
+        0 => t.copy_out(mut u)
+        1 => u.from_clipboard()
+        3 => {
+            t.s.dropped += t.s.old.len().to_i64()
+            t.s.old = []
+            t.say(mut u, "\x0c")
+        }
+        4 => t.another()
+        _ => ()
+    }
+}
+
+/// One row: backgrounds first, then runs of text that look the same.
+priv fn Term.row(t: Term, mut u: kit.Ui, n: i64, font: kit.Font, cw: f64, ch: f64, sel: (i32, i32), cursor: i32) {
+    let past = t.s.old.len().to_i64()
+    let r = if n < past { t.s.old.get_view(n.to_u64()) } else { t.s.rows.get_view((n - past).to_u64()) }
+    let .Some(r) = r else { return }
+    let wide = r.cells.len().to_i32()
+    let solid = cursor >= 0 && t.active && (t.s.shape <= 2)
+    if sel.1 > sel.0 { u.draw_rect(kit.Area { x: sel.0.to_f64() * cw, w: (sel.1 - sel.0).to_f64() * cw, h: ch }, 0.0, 0x80609fff, 0x80609fff) }
+    let x: i32 = 0
+    while x < wide {
+        let c = r.cells[x.to_u64()]
+        // A run ends where the look changes, and around everything that may not be one column wide.
+        let end = x + 1
+        let plain = is_plain(c.ch)
+        while end < wide && plain && end != cursor && x != cursor {
+            let d = r.cells[end.to_u64()]
+            if d.fg != c.fg || d.bg != c.bg || d.at != c.at || !is_plain(d.ch) { break }
+            end += 1
+        }
+        while end < wide && r.cells[end.to_u64()].at & TAIL != 0 { end += 1 }
+        let on = solid && x == cursor
+        let flip = (c.at & INVERSE != 0) != on
+        let fg = t.color(c.fg, kit.WHITE)
+        if c.at & BOLD != 0 && c.fg >> 24 == 1 && c.fg & 255 < 8 { fg = t.palette[((c.fg & 255) + 8).to_u64()] }
+        let bg = t.color(c.bg, 0)
+        if flip {
+            let back = if bg == 0 { 0xff1e1e1e } else { bg }
+            bg = fg
+            fg = back
+        }
+        if c.at & DIM != 0 { fg = kit.fade(fg, 0.6) }
+        let area = kit.Area { x: x.to_f64() * cw, w: (end - x).to_f64() * cw, h: ch }
+        if bg != 0 && !(sel.0 <= x && end <= sel.1) { u.draw_rect(area, 0.0, bg, bg) }
+        if c.at & UNDER != 0 { u.draw_rect(kit.Area { x: area.x, y: ch - 2.0, w: area.w, h: 1.0 }, 0.0, fg, fg) }
+        if c.at & STRUCK != 0 { u.draw_rect(kit.Area { x: area.x, y: (ch * 0.55).floor(), w: area.w, h: 1.0 }, 0.0, fg, fg) }
+        if c.at & HIDDEN == 0 {
+            let text = row_text(r, x, end)
+            if !text.is_empty() {
+                let f = font
+                f.color = fg
+                f.line = ch
+                if c.at & BOLD != 0 { f.weight = kit.BOLD }
+                u.text_at(area.x, 0.0, text, f)
+            }
+        }
+        x = end
+    }
+    if cursor < 0 || solid { return }
+    let at = kit.Area { x: cursor.to_f64() * cw, w: cw, h: ch }
+    let ink = kit.WHITE
+    if !t.active {
+        for side in [kit.Area { x: at.x, w: cw, h: 1.0 }, kit.Area { x: at.x, y: ch - 1.0, w: cw, h: 1.0 }, kit.Area { x: at.x, w: 1.0, h: ch }, kit.Area { x: at.x + cw - 1.0, w: 1.0, h: ch }] { u.draw_rect(side, 0.0, ink, ink) }
+    } else if t.s.shape <= 4 { u.draw_rect(kit.Area { x: at.x, y: ch - 2.0, w: cw, h: 2.0 }, 0.0, ink, ink) } else { u.draw_rect(kit.Area { x: at.x, w: 2.0, h: ch }, 0.0, ink, ink) }
+}
+/// Characters that JetBrains Mono has, each one column wide.
+priv fn is_plain(ch: u32) -> bool { ch < 0x300 || ch >= 0x370 && ch < 0x530 || ch >= 0x2500 && ch < 0x25a0 }
+
+// ---- input ----
+
+priv fn Term.another(t: Term) needs { app.Sys, std.Unsafe } { kit.launch([app.program("terminal"), "--dir", t.folder()], "") }
+/// The folder the shell is in.
+priv fn Term.folder(t: Term) -> str needs { app.Sys } { (try std.sys.Fs.read_link("/proc/${t.pid}/cwd")).ok() ?? app.env("HOME") }
+
+/// Types text for the user.
+priv fn Term.insert(mut t: Term, mut u: kit.Ui, raw: str) needs { app.Sys, std.Unsafe } {
+    let text = raw.replace("\r\n", "\r").replace("\n", "\r").replace("\x1b", "")
+    t.say(mut u, if t.s.brackets { "\x1b[200~$text\x1b[201~" } else { text })
+}
+
+priv fn Term.keys(mut t: Term, mut u: kit.Ui) needs { app.Sys, std.Unsafe } {
+    let act = u.input.act
+    if act is .Text {
+        let text = u.input.text.clone()
+        u.input.act = .None
+        t.insert(mut u, text)
+        return
+    }
+    if !(act is .Key) { return }
+    let code = u.input.code
+    let (ctrl, shift, alt) = (u.input.ctrl, u.input.shift, u.input.alt)
+    let text = u.input.text.clone()
+    u.input.act = .None
+    if ctrl && shift {
+        match code {
+            'C' | 'c' => t.copy_out(mut u)
+            'V' | 'v' => u.from_clipboard()
+            'N' | 'n' => t.another()
+            _ => ()
+        }
+        if code == 'C' || code == 'V' || code == 'N' || code == 'c' || code == 'v' || code == 'n' { return }
+    }
+    if ctrl && (code == '+' || code == '=' || code == '-' || code == '0') {
+        t.size = if code == '0' { SIZE } else if code == '-' { (t.size - 1.0).max(8.0) } else { (t.size + 1.0).min(40.0) }
+        return
+    }
+    if shift && (code == kit.KEY_PAGE_UP || code == kit.KEY_PAGE_DOWN) {
+        let page = (t.s.h - 1).to_f64()
+        t.back = (t.back + (if code == kit.KEY_PAGE_UP { page } else { 0.0 - page })).max(0.0)
+        return
+    }
+    let seq = key_bytes(code, ctrl, shift, alt, text, t.s.app_keys)
+    if seq.is_empty() { return }
+    t.back = 0.0
+    t.from = Spot {}
+    t.to = Spot {}
+    t.say(mut u, seq)
+}
+/// What a key sends, as xterm does.
+priv fn key_bytes(code: u32, ctrl: bool, shift: bool, alt: bool, text: str, app: bool) -> str {
+    let m: u32 = 1 + (if shift { 1u32 } else { 0 }) + (if alt { 2u32 } else { 0 }) + (if ctrl { 4u32 } else { 0 })
+    let esc = if alt { "\x1b" } else { "" }
+    // Arrows, Home, End, F1 to F4 end in a letter; the rest are numbers.
+    let letter = match code { 0xff52 => "A", 0xff54 => "B", 0xff53 => "C", 0xff51 => "D", 0xff50 => "H", 0xff57 => "F", 0xffbe => "P", 0xffbf => "Q", 0xffc0 => "R", 0xffc1 => "S", _ => "" }
+    if !letter.is_empty() {
+        if m > 1 { return "\x1b[1;$m$letter" }
+        return if app || code >= 0xffbe { "\x1bO$letter" } else { "\x1b[$letter" }
+    }
+    let number: u32 = match code { 0xff63 => 2, 0xffff => 3, 0xff55 => 5, 0xff56 => 6, 0xffc2 => 15, 0xffc3 => 17, 0xffc4 => 18, 0xffc5 => 19, 0xffc6 => 20, 0xffc7 => 21, 0xffc8 => 23, 0xffc9 => 24, _ => 0 }
+    if number > 0 { return if m > 1 { "\x1b[$number;$m~" } else { "\x1b[$number~" } }
+    match code {
+        0xff0d => return "$esc\r"
+        0xff08 => return if ctrl { "$esc\x08" } else { "$esc\x7f" }
+        0xff09 => return if shift { "\x1b[Z" } else { "$esc\t" }
+        0xff1b => return "$esc\x1b"
+        _ => ()
+    }
+    if !text.is_empty() { return "$esc$text" }
+    if code < 32 || code > 126 { return "" }
+    let b = std.bytes.Bytes.new()
+    b.push_str(esc)
+    let c = code.to_u8()
+    if ctrl {
+        if c == ' ' || c == '2' || c == '@' { c = 0 } else if c >= '3' && c <= '7' { c = c - '3' + 27 } else if c == '8' || c == '?' { c = 127 } else if c == '/' { c = 31 } else if c >= '@' { c = c & 31 }
+    }
+    b.push_byte(c)
+    std.text.from_utf8_lossy(b)
+}
+
+priv fn Term.pointer(mut t: Term, mut u: kit.Ui, p: kit.Touch, cw: f64, ch: f64) needs { app.Sys, std.Unsafe } {
+    let past = t.s.old.len().to_f64()
+    let x = ((p.x - PAD_X) / cw).floor().clamp(0.0, t.s.w.to_f64()).to_i32()
+    let y = ((p.y - PAD_Y) / ch).floor().clamp(0.0, (t.s.h - 1).to_f64()).to_i32()
+    let act = u.input.act
+    let (code, shift) = (u.input.code, u.input.shift)
+    if act is .Scroll && p.hover && u.input.dy != 0.0 {
+        let dy = u.input.dy
+        if t.s.mouse > 0 && !shift || t.s.alt {
+            // Whole steps for the program.
+            t.rest += dy / (if u.input.notch { 32.0 } else { ch })
+            let n = t.rest.trunc()
+            t.rest -= n
+            for _ in 0..n.abs().to_u32() { if t.s.mouse > 0 { t.tell(mut u, if n < 0.0 { 64 } else { 65 }, x, y, true) } else { t.say(mut u, key_bytes(if n < 0.0 { kit.KEY_UP } else { kit.KEY_DOWN }, false, false, false, "", t.s.app_keys)) } }
+        } else { t.back = (t.back - (if u.input.notch { (dy / 32.0).round() } else { dy / ch })).clamp(0.0, past) }
+        u.input.act = .None
+        return
+    }
+    if t.s.mouse > 0 && !shift {
+        let b: i32 = if code == 0x112 { 1 } else if code == 0x111 { 2 } else { 0 }
+        if act is .Down && p.hover {
+            t.button = b
+            t.tell(mut u, b, x, y, true)
+        } else if act is .Up && t.button >= 0 {
+            t.button = -1
+            t.tell(mut u, b, x, y, false)
+        } else if act is .Move && (x, y) != t.told && (t.s.mouse == 1003 && p.hover || t.s.mouse == 1002 && t.button >= 0) { t.tell(mut u, 32 + (if t.button >= 0 { t.button } else { 3 }), x, y, true) }
+        return
+    }
+    let at = Spot { row: (past - t.back + (p.y - PAD_Y) / ch).floor().clamp(0.0, (t.s.total() - 1).to_f64()).to_i64() + t.s.dropped, x: ((p.x - PAD_X) / cw).round().clamp(0.0, t.s.w.to_f64()).to_i32() }
+    if p.pressed == 1 {
+        t.from = at
+        t.to = at
+    } else if p.pressed == 2 {
+        let line = at.row - t.s.dropped
+        let (a, z) = (x, x)
+        while a > 0 && t.in_word(line, a - 1) { a -= 1 }
+        while z < t.s.w && t.in_word(line, z) { z += 1 }
+        t.from = Spot { row: at.row, x: a }
+        t.to = Spot { row: at.row, x: z }
+        t.words = true
+    } else if p.pressed == 3 {
+        t.from = Spot { row: at.row, x: 0 }
+        t.to = Spot { row: at.row, x: t.s.w }
+        t.words = true
+    } else if p.down && act is .Move && !t.words { t.to = at }
+    if !p.down { t.words = false }
+}
+priv fn Term.in_word(t: Term, row: i64, x: i32) -> bool {
+    let s = t.s.text_of(row, x, x + 1)
+    if s.is_empty() || s == " " { return false }
+    !"'\"()[]{}<>|;,`".contains(s)
+}
+/// Reports the mouse to the program.
+priv fn Term.tell(mut t: Term, mut u: kit.Ui, b: i32, x: i32, y: i32, down: bool) needs { app.Sys } {
+    t.told = (x, y)
+    let (x, y) = (kit.imin(x, t.s.w - 1) + 1, y + 1)
+    if t.s.sgr {
+        t.say(mut u, "\x1b[<$b;$x;$y${if down { "M" } else { "m" }}")
+    } else if x < 95 && y < 95 {
+        let m = std.bytes.Bytes.new()
+        m.push_str("\x1b[M")
+        for v in [if down { b } else { 3 }, x, y] { m.push_byte((v + 32).to_u8()) }
+        t.say(mut u, std.text.from_utf8_lossy(m))
+    }
+}
+/// Copies the selection; lines that were only broken for the width stay whole.
+priv fn Term.copy_out(t: Term, mut u: kit.Ui) {
+    let (a, z) = if t.from.row < t.to.row || t.from.row == t.to.row && t.from.x < t.to.x { (t.from, t.to) } else { (t.to, t.from) }
+    let out = ""
+    for row in a.row..z.row + 1 {
+        let n = row - t.s.dropped
+        out.push(t.s.text_of(n, if row == a.row { a.x } else { 0 }, if row == z.row { z.x } else { t.s.w }))
+        if row < z.row && !t.s.wraps(n) { out.push("\n") }
+    }
+    u.to_clipboard(out)
+}
+
+test "keys send what programs expect" {
+    assert key_bytes(kit.KEY_UP, false, false, false, "", false) == "\x1b[A"
+    assert key_bytes(kit.KEY_UP, false, false, false, "", true) == "\x1bOA"
+    assert key_bytes(kit.KEY_RIGHT, true, false, false, "", false) == "\x1b[1;5C"
+    assert key_bytes('c', true, false, false, "", false) == "\x03"
+    assert key_bytes('b', false, false, true, "", false) == "\x1bb"
+}

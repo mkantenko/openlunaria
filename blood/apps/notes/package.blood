@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+/// Notes: `lunaria-notes`.
+Package {
+    name: "notes"
+    version: "0.1.0"
+    entry: "notes.main"
+    ffi: .Some { value: Ffi {} }
+    deps: [Dep { name: "app", allow_ffi: true }, Dep { name: "kit", allow_ffi: true }]
+}

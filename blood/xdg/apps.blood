@@ -13,6 +13,8 @@ pub struct Entry {
     /// Not meant for menus.
     pub hidden: bool = false
     pub categories: Vec<str>, pub keywords: Vec<str>
+    /// Types of files it opens.
+    pub mimes: Vec<str>
     /// The app id its windows have, when it isn't `id`.
     pub window_class: str = ""
 }
@@ -45,7 +47,7 @@ struct User { lang: str, desktop: str }
 
 /// Reads one desktop file; `.None` when it isn't an application or is not for this desktop.
 priv fn parse(id: str, text: str, user: User) -> Option<Entry> needs { std.sys.Fs, std.sys.Env } {
-    let e = Entry { id: id.clone(), categories: [], keywords: [] }
+    let e = Entry { id: id.clone(), categories: [], keywords: [], mimes: [] }
     let here = false
     let app = false
     let best_name: u64 = 0
@@ -79,6 +81,7 @@ priv fn parse(id: str, text: str, user: User) -> Option<Entry> needs { std.sys.F
             "Terminal" => e.terminal = value == "true"
             "NoDisplay" => if value == "true" { e.hidden = true }
             "Hidden" => if value == "true" { return .None }
+            "MimeType" => e.mimes = items(value)
             "Categories" => e.categories = items(value)
             "StartupWMClass" => e.window_class = value
             "Type" => app = value == "Application"
@@ -119,23 +122,34 @@ pub fn app(id: str) -> Option<Entry> needs { std.sys.Fs, std.sys.Env } {
     .None
 }
 
-priv fn collect(dir: str, prefix: str, mut seen: Set<str>, mut out: Vec<Entry>) needs { std.sys.Fs, std.sys.Env } {
+/// A desktop file and the id it stands for.
+pub struct AppFile { pub path: str, pub id: str }
+
+priv fn collect(dir: str, prefix: str, mut seen: Set<str>, mut out: Vec<AppFile>) needs { std.sys.Fs, std.sys.Env } {
     for f in list(dir) {
         if f.name.starts_with(".") { continue }
         if f.name.ends_with(".desktop") {
             let id = "$prefix${std.text.strip_suffix(f.name, ".desktop") ?? ""}"
             // The first folder wins, even when its file only says the app is gone.
             if !seen.insert(id.clone()) { continue }
-            if load("$dir/${f.name}", id) is .Some(e) { out.push(e) }
+            out.push(AppFile { path: "$dir/${f.name}", id })
         } else if f.kind is .Dir && prefix.len() < 40 { collect("$dir/${f.name}", "$prefix${f.name}-", mut seen, mut out) }
     }
 }
+/// The desktop files that count.
+pub fn app_files() -> Vec<AppFile> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<AppFile> = []
+    let seen: Set<str> = Set.new()
+    for d in data_dirs() { collect("$d/applications", "", mut seen, mut out) }
+    out
+}
+pub fn read_app(f: AppFile) -> Option<Entry> needs { std.sys.Fs, std.sys.Env } { load(f.path, f.id) }
+pub fn sort_apps(mut list: Vec<Entry>) { list.sort_by({ (a: Entry, b: Entry) -> Ordering => std.text.cmp(a.name.lower(), b.name.lower()) }) }
 /// Every installed application by name, hidden ones included.
 pub fn apps() -> Vec<Entry> needs { std.sys.Fs, std.sys.Env } {
     let out: Vec<Entry> = []
-    let seen: Set<str> = Set.new()
-    for d in data_dirs() { collect("$d/applications", "", mut seen, mut out) }
-    out.sort_by({ (a: Entry, b: Entry) -> Ordering => std.text.cmp(a.name.lower(), b.name.lower()) })
+    for f in app_files() { if read_app(f) is .Some(e) { out.push(e) } }
+    sort_apps(mut out)
     out
 }
 
@@ -143,14 +157,20 @@ pub fn apps() -> Vec<Entry> needs { std.sys.Fs, std.sys.Env } {
 pub fn app_of_window(app_id: str) -> Option<Entry> needs { std.sys.Fs, std.sys.Env } {
     if app_id.is_empty() { return .None }
     for id in [app_id.clone(), app_id.lower()] { if app(id) is .Some(e) { return .Some(e) } }
+    let all = apps()
+    if window_app(all, app_id) is .Some(i) { .Some(all[i].clone()) } else { .None }
+}
+/// The same among applications that were read before: a place in `all`.
+pub fn window_app(all: Vec<Entry>, app_id: str) -> Option<u64> {
     let want = app_id.lower()
-    let near: Option<Entry> = .None
-    for e in move apps() {
-        if e.window_class.lower() == want || e.id.lower() == want { return .Some(e) }
-        // `org.kde.konsole` for windows that say `konsole`.
-        if near.is_none() && e.id.lower().ends_with(".$want") { near = .Some(e) }
-    }
-    near
+    if want.is_empty() { return .None }
+    if all.find_index({ e => e.id == app_id }) is .Some(i) { return .Some(i) }
+    if all.find_index({ e => e.window_class.lower() == want || e.id.lower() == want }) is .Some(i) { return .Some(i) }
+    // `org.kde.konsole` for windows that say `konsole`.
+    if all.find_index({ e => e.id.lower().ends_with(".$want") }) is .Some(i) { return .Some(i) }
+    // Notifications may only have the name on the label; ours come first among the many "Files".
+    if all.find_index({ e => e.name.lower() == want && e.id.starts_with("lunaria-") }) is .Some(i) { return .Some(i) }
+    all.find_index({ e => e.name.lower() == want })
 }
 
 /// Places in `list` that match what was typed: names that start with it first, then other matches.
@@ -171,7 +191,7 @@ pub fn search(list: Vec<Entry>, typed: str) -> Vec<u64> {
 pub fn Entry.command(e: Entry, files: Vec<str>) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
     let out: Vec<str> = []
     if e.terminal {
-        for t in ["konsole", "kgx", "foot", "alacritty", "kitty", "xterm"] {
+        for t in ["lunaria-terminal", "konsole", "kgx", "foot", "alacritty", "kitty", "xterm"] {
             if runnable(t) {
                 out.push(t.clone())
                 out.push(if t == "kgx" { "--" } else { "-e" })

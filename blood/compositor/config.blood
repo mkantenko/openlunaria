@@ -19,7 +19,8 @@ pub struct Config {
     border: bool = false
     border_width: i32 = 2
     border_color: Rgba
-    radius: i32 = 29
+    /// Corners of windows that don't round their own.
+    radius: i32 = 12
     shadow_radius: f64 = 68.0
     shadow_spread: f64 = 2.0
     shadow_offset: f64 = 0.0
@@ -91,11 +92,26 @@ pub fn color(text: str) -> Rgba {
 }
 pub fn premul(r: f32, g: f32, b: f32, a: f32) -> Rgba { Rgba { r: r * a, g: g * a, b: b * a, a } }
 
+/// The body of an app window in both looks; docs/design-tokens.md has the light one.
+priv const TITLE_LIGHT: str = "#CCF6FBFF"
+priv const TITLE_DARK: str = "#CC101215"
+/// Only the part of `look.json` that matters here.
+@derive(std.Json)
+priv struct Look { dark: bool = false }
+
+/// Whether the desktop has its dark look.
+pub fn looks_dark() -> bool needs { Sys, std.Unsafe } {
+    let dir = std.text.strip_suffix(config_path(), "/compositor.toml") ?? ""
+    let text = read_file("$dir/look.json") ?? ""
+    if text.is_empty() { return false }
+    try { std.json.decode<Look>(text)?.dark } catch { std.json.Bad { .. } => false }
+}
+
 pub fn Config.new() -> Config {
     let shade = color("#21000000")
     Config {
         border_color: color("#007FFF"), shadow_color: shade, outer_color: shade
-        title_color: color("#CCF6FBFF"), title_text: color("#1C1C1C")
+        title_color: color(TITLE_LIGHT), title_text: color("#1C1C1C")
         layer_rules: [], window_rules: [], outputs: [], spawn: []
     }
 }
@@ -138,7 +154,7 @@ pub fn parse_config(text: str, mut binds: Vec<(str, str)>) -> Config fails { tom
     c.border_width = iclamp(int(bo, "width", 2), 0, 64)
     c.border_color = shade(bo, "color", c.border_color)
     let d = table(doc, "decoration")
-    c.radius = iclamp(int(d, "radius", c.radius), 0, 200)
+    c.radius = iclamp(int(d, "radius", c.radius), 0, 12)
     c.shadow_radius = num(d, "shadow_radius", c.shadow_radius).clamp(0.0, 300.0)
     c.shadow_spread = num(d, "shadow_spread", c.shadow_spread).clamp(-100.0, 100.0)
     c.shadow_offset = num(d, "shadow_offset_y", c.shadow_offset).clamp(-300.0, 300.0)
@@ -296,6 +312,12 @@ pub fn load_config(mut c: Comp) needs { Sys, std.Unsafe } {
         }
     }
     c.cfg_mtime = file_mtime(path)
+    c.dark = looks_dark()
+    // Titlebars go with the look, unless someone chose colours of their own.
+    if c.dark && c.cfg.title_color == color(TITLE_LIGHT) {
+        c.cfg.title_color = color(TITLE_DARK)
+        c.cfg.title_text = color("#EDEDED")
+    }
     c.binds = []
     for (keys, action) in raw {
         if parse_bind(keys, action) is .Some(b) { c.binds.push(b) } else { log("ignoring bind \"$keys\" = \"$action\"") }

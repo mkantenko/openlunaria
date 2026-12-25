@@ -1,0 +1,301 @@
+/// Files on disk: what a folder holds, what kind of things they are, tags, recent files and the trash.
+namespace app
+
+@derive(Copy, Eq)
+pub enum Sort { Name, Changed, Size, Kind }
+@derive(Copy, Eq)
+pub enum What { Folder, Picture, Video, Audio, Text, Document, Archive, Package, Other }
+
+pub struct Entry {
+    path: str
+    name: str
+    kind: What
+    len: u64 = 0
+    /// Seconds since 1970.
+    changed: i64 = 0
+    tags: Vec<str>
+    /// What it is sorted by.
+    key: str = ""
+    /// Where a thing in the trash came from.
+    from: str = ""
+}
+
+/// The things in a folder, unsorted; `.None` when it can't be opened.
+pub fn read_folder(dir: str, hidden: bool) -> Option<Vec<Entry>> needs { Sys, std.Unsafe } {
+    let list: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return .None }
+    let out: Vec<Entry> = []
+    for e in list {
+        if e.name.starts_with(".") && !hidden { continue }
+        out.push(entry(join(dir, e.name)))
+    }
+    .Some(out)
+}
+pub fn entry(path: str) -> Entry needs { Sys, std.Unsafe } {
+    let e = Entry { path: path.clone(), name: name_of(path), kind: .Other, tags: [] }
+    try {
+        let s = std.sys.Fs.stat(path)?
+        e.len = s.len
+        e.changed = s.modified.ns / 1000000000
+        e.kind = if s.kind is .Dir { .Folder } else { kind_of(e.name) }
+        e.tags = tags_of(path)
+    } catch { std.sys.IoError { .. } => e.from = "gone" }
+    e
+}
+pub fn join(dir: str, name: str) -> str { if dir.ends_with("/") { "$dir$name" } else { "$dir/$name" } }
+/// The part after the last dot, in small letters; "" when there is none.
+pub fn ending(name: str) -> str {
+    let at = std.text.rfind(name, ".") ?? 0
+    if at == 0 { "" } else { std.text.ascii_lower_str(name[at + 1..name.len()].clone()) }
+}
+pub fn kind_of(name: str) -> What {
+    match ending(name) {
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "avif" | "heic" | "jxl" | "tif" | "tiff" | "ico" => .Picture
+        "mp4" | "mkv" | "webm" | "mov" | "avi" | "m4v" | "mpg" | "mpeg" | "ogv" | "wmv" => .Video
+        "mp3" | "flac" | "ogg" | "opus" | "wav" | "m4a" | "aac" | "wma" | "aiff" => .Audio
+        "pdf" | "doc" | "docx" | "odt" | "ods" | "odp" | "xls" | "xlsx" | "ppt" | "pptx" | "epub" | "ps" | "csv" => .Document
+        "txt" | "md" | "log" | "json" | "xml" | "toml" | "yaml" | "yml" | "conf" | "ini" | "sh" | "py" | "js" | "ts" | "c" | "h" | "cpp" | "rs" | "go" | "java" | "html" | "css" | "qml" | "blood" | "tex" | "srt" | "desktop" => .Text
+        "zip" | "tar" | "gz" | "tgz" | "xz" | "zst" | "bz2" | "7z" | "rar" | "iso" | "img" => .Archive
+        "deb" | "rpm" | "flatpak" | "flatpakref" | "appimage" | "apk" | "exe" | "msi" | "jar" => .Package
+        _ => .Other
+    }
+}
+/// "PNG picture"
+pub fn kind_name(e: Entry) -> str {
+    let end = std.text.ascii_upper_str(ending(e.name))
+    let what = match e.kind {
+        .Folder => return "Folder"
+        .Picture => "picture"
+        .Video => "video"
+        .Audio => "sound"
+        .Text => "text"
+        .Document => "document"
+        .Archive => "archive"
+        .Package => "package"
+        .Other => "file"
+    }
+    if end.is_empty() || end.len() > 10 { "${std.text.ascii_upper_str(what[0..1].clone())}${what[1..what.len()]}" } else { "$end $what" }
+}
+
+/// Orders things as people do: folders first, "photo 9" before "photo 10".
+pub fn arrange(mut all: Vec<Entry>, by: Sort, down: bool) {
+    for e in mut all {
+        let name = natural(std.text.lower(e.name))
+        e.key = match by {
+            .Name => name
+            .Changed => "${padded(std.num.max(e.changed, 0).to_u64())}$name"
+            .Size => "${padded(e.len)}$name"
+            .Kind => "${ending(e.name)}\n$name"
+        }
+    }
+    all.sort_by({ a, b => if (a.kind is .Folder) != (b.kind is .Folder) { if a.kind is .Folder { .Less } else { .Greater } } else if down { std.text.cmp(b.key, a.key) } else { std.text.cmp(a.key, b.key) } })
+}
+priv fn padded(n: u64) -> str {
+    let s = "$n"
+    "${std.text.repeat("0", 20 - s.len())}$s"
+}
+/// The same text with its numbers padded, so that comparing letters compares the numbers.
+priv fn natural(name: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < name.len() {
+        let j = i
+        let digit = std.text.is_ascii_digit(name.byte(i))
+        while j < name.len() && std.text.is_ascii_digit(name.byte(j)) == digit { j += 1 }
+        if digit && j - i < 12 { out.push(std.text.repeat("0", 12 - (j - i))) }
+        out.push(name[i..j])
+        i = j
+    }
+    out
+}
+test "numbers in names sort by value" {
+    let all = [Entry { path: "", name: n.clone(), kind: .Other, tags: [] } for n in ["b 10.txt", "b 9.txt", "A.txt"]]
+    arrange(mut all, .Name, false)
+    assert [e.name.clone() for e in all] == ["A.txt", "b 9.txt", "b 10.txt"]
+}
+
+/// A name that is free in a folder: "photo.jpg", "photo 2.jpg", and so on.
+pub fn free_name(dir: str, name: str) -> str needs { Sys } {
+    if !exists(join(dir, name)) { return name.clone() }
+    let at = std.text.rfind(name, ".") ?? 0
+    if at == 0 { at = name.len() }
+    let n: u64 = 2
+    while exists(join(dir, "${name[0..at]} $n${name[at..name.len()]}")) { n += 1 }
+    "${name[0..at]} $n${name[at..name.len()]}"
+}
+
+/// "4.2 MB"
+pub fn size_text(n: u64) -> str {
+    if n < 1000 { return if n == 1 { "1 byte" } else { "$n bytes" } }
+    let v = n.to_f64()
+    for unit in ["KB", "MB", "GB", "TB"] {
+        v /= 1000.0
+        if v < 999.5 { return "${std.text.fmt_f64_fixed(v, if v < 9.95 { 1 } else { 0 })} $unit" }
+    }
+    "${std.text.fmt_f64_fixed(v / 1000.0, 1)} PB"
+}
+/// "Today, 14:32" or "December 3, 2026"
+pub fn when_text(at: i64) -> str needs { Sys, std.Unsafe } {
+    if at == 0 { return "" }
+    let now = wall_ms() / 1000
+    let off = zone_offset("", "", at)
+    let t = civil(at, off)
+    let days = (now + zone_offset("", "", now)) / 86400 - (at + off) / 86400
+    let (h, m) = (two(t.time.hour.to_i64()), two(t.time.minute.to_i64()))
+    if days == 0 { return "Today, $h:$m" }
+    if days == 1 { return "Yesterday, $h:$m" }
+    let day: u8 = t.date.day
+    "${std.time.month_long(t.date.month)} $day, ${t.date.year}"
+}
+
+/// `file://` address of a path, spelled as other desktops do, and back.
+pub fn uri_of(path: str) -> str {
+    let s = "file://"
+    std.enc.push_percent(mut s, path, .Path)
+    std.text.replace(s, ";", "%3B")
+}
+pub fn path_of(uri: str) -> str {
+    if !uri.starts_with("file://") { return if uri.starts_with("/") { uri.clone() } else { "" } }
+    let rest = uri[7..uri.len()].clone()
+    // A computer's name may stand before the path.
+    let at = std.text.find(rest, "/") ?? 0
+    let s = ""
+    std.enc.push_percent_decode_lossy(mut s, rest[at..rest.len()].clone())
+    s
+}
+/// The paths in a list of addresses, one per line; other lines are left out.
+pub fn paths_in(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.split("\n") {
+        let p = path_of(line.trim())
+        if !p.is_empty() { out.push(p) }
+    }
+    out
+}
+test "addresses keep every character of a path" {
+    let odd = "/home/a b/100% #1;ü?.txt"
+    assert uri_of(odd) == "file:///home/a%20b/100%25%20%231%3B%C3%BC%3F.txt"
+    assert paths_in("copy\n${uri_of(odd)}\r\n") == [odd]
+}
+
+pub fn tags_of(path: str) -> Vec<str> needs { Sys } {
+    let raw: Vec<u8> = Vec.filled(1024, 0)
+    let n: i64 = -1
+    provide { std.mem.Arena } { try { n = C.getxattr(std.ffi.CStr.from_str(path)?, c"user.xdg.tags", mut raw.items.slice_mut(0, 1024), 1024) } catch { std.Malformed { .. } => n = -1 } }
+    if n <= 0 { return [] }
+    [t.trim().clone() for t in std.text.from_utf8_lossy(raw.view_of()[0..n.to_u64()]).split(",") if !t.trim().is_empty()]
+}
+/// False when the disk can't keep tags.
+pub fn set_tags(path: str, tags: Vec<str>) -> bool needs { Sys } {
+    let all = ""
+    for t in tags {
+        if !all.is_empty() { all.push(",") }
+        all.push(t)
+    }
+    provide { std.mem.Arena } { try {
+        let p = std.ffi.CStr.from_str(path)?
+        if all.is_empty() { C.removexattr(p, c"user.xdg.tags") == 0 } else { C.setxattr(p, c"user.xdg.tags", all, all.len(), 0) == 0 }
+    } catch { std.Malformed { .. } => false } }
+}
+
+/// The last files any program has opened, newest first.
+pub fn recent_files(most: u64) -> Vec<Entry> needs { Sys, std.Unsafe } {
+    let all: Vec<(str, str)> = []
+    for part in read_text("${data_home()}/recently-used.xbel").split("<bookmark href=\"") {
+        let .Some(p) = (try std.text.split_once(part, "\"")).ok() else { continue }
+        let .Some(m) = (try std.text.split_once(p.after, " modified=\"")).ok() else { continue }
+        if m.after.len() < 19 { continue }
+        let path = path_of(plain_xml(p.before))
+        if !path.is_empty() { all.push((m.after[0..19].clone(), path)) }
+    }
+    all.sort_by({ a, b => std.text.cmp(b.0, a.0) })
+    let out: Vec<Entry> = []
+    for (_, path) in all {
+        if out.len() >= most { break }
+        if !exists(path) { continue }
+        let e = entry(path)
+        if !(e.kind is .Folder) { out.push(e) }
+    }
+    out
+}
+priv fn plain_xml(s: str) -> str { std.text.replace(std.text.replace(std.text.replace(s, "&apos;", "'"), "&quot;", "\""), "&amp;", "&") }
+pub fn data_home() -> str needs { std.sys.Env } {
+    let d = env("XDG_DATA_HOME")
+    if d.is_empty() { "${env("HOME")}/.local/share" } else { d }
+}
+
+pub fn trash_dir() -> str needs { std.sys.Env } { "${data_home()}/Trash" }
+pub fn read_trash() -> Vec<Entry> needs { Sys, std.Unsafe } {
+    let all = read_folder("${trash_dir()}/files", true) ?? []
+    for e in mut all {
+        for line in read_text("${trash_dir()}/info/${e.name}.trashinfo").split("\n") {
+            if line.starts_with("Path=") {
+                e.from = ""
+                std.enc.push_percent_decode_lossy(mut e.from, line[5..line.len()].clone())
+            }
+        }
+    }
+    // The original name; the trash changes it when two are the same.
+    for e in mut all { if !e.from.is_empty() { e.name = name_of(e.from) } }
+    all
+}
+/// Puts a thing from the trash back; answers where it is, "" when that failed.
+pub fn put_back(e: Entry) -> str needs { Sys } {
+    if e.from.is_empty() { return "" }
+    let dir = folder_of(e.from)
+    let to = join(dir, free_name(dir, e.name))
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.rename(e.path, to)?
+        std.sys.Fs.remove("${trash_dir()}/info/${name_of(e.path)}.trashinfo")?
+        to
+    } catch { std.sys.IoError { .. } => {
+        kit.log("can't put back ${e.from}")
+        ""
+    } }
+}
+/// Free room on the disk of a folder.
+pub fn free_room(dir: str) -> u64 needs { Sys, std.Unsafe } {
+    let st = kit.zalloc(256)
+    let ok = false
+    provide { std.mem.Arena } { try { ok = C.statvfs(std.ffi.CStr.from_str(dir)?, st) == 0 } catch { std.Malformed { .. } => ok = false } }
+    let n = if ok { kit.rd64(st + 8) * kit.rd64(st + 32) } else { 0 }
+    kit.C.free(st)
+    n
+}
+
+pub struct Place { name: str, path: str, icon: str }
+/// The user's own folders, in the language they were made in.
+pub fn own_folders() -> Vec<Place> needs { Sys } {
+    let home = env("HOME")
+    let out: Vec<Place> = [Place { name: "Home", path: home.clone(), icon: "material-symbols-home-rounded" }]
+    for kind in ["DESKTOP", "DOCUMENTS", "DOWNLOAD", "MUSIC", "PICTURES", "VIDEOS"] {
+        let path = own_folder(kind)
+        if path != home { out.push(Place { name: name_of(path), path, icon: "material-symbols-folder-outline-rounded" }) }
+    }
+    out
+}
+/// The user's folder for `kind`, such as "MUSIC"; the home folder when there is none.
+pub fn own_folder(kind: str) -> str needs { Sys } {
+    let home = env("HOME")
+    if kind.is_empty() { return home }
+    let base = env("XDG_CONFIG_HOME")
+    if base.is_empty() { base = "$home/.config" }
+    let path = "$home/${std.text.ascii_upper_str(kind[0..1].clone())}${std.text.ascii_lower_str(kind[1..kind.len()].clone())}${if kind == "DOWNLOAD" { "s" } else { "" }}"
+    for line in read_text("$base/user-dirs.dirs").split("\n") { if line.starts_with("XDG_${kind}_DIR=\"") {
+        let v = line[line.find("\"") ?? 0..line.len()].clone()
+        path = std.text.replace(std.text.replace(v, "\"", ""), "$$HOME", home).trim().clone()
+    } }
+    if path != "$home/" && exists(path) { path } else { home }
+}
+/// Sticks, cards and other disks that are mounted for the user.
+pub fn disks() -> Vec<Place> needs { Sys } {
+    let out: Vec<Place> = []
+    for line in read_text("/proc/self/mounts").split("\n") {
+        let parts = line.split(" ")
+        if parts.len() < 2 { continue }
+        // Spaces are written as \040.
+        let at = std.text.replace(parts[1].clone(), "\\040", " ")
+        if at.starts_with("/run/media/") || at.starts_with("/media/") || at.starts_with("/mnt/") { out.push(Place { name: name_of(at), path: at, icon: "streamline-usb-drive-solid" }) }
+    }
+    out
+}

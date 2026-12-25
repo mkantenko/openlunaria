@@ -1,0 +1,8 @@
+namespace music
+
+pub fn main() -> u8 needs { std.sys.Host } { provide { std.Unsafe } { provide { kit.Sys } { provide { app.C } { provide { dbus.C } { run() } } } } }
+fn run() -> u8 needs { app.Sys, dbus.C, std.Unsafe } {
+    if kit.drew_pictures() { return 0 }
+    music(std.os.args())
+    0
+}

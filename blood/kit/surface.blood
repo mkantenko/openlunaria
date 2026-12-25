@@ -30,6 +30,8 @@ pub struct Layer {
     ghost: bool = false
     /// Nothing shows through it.
     opaque: bool = false
+    /// How large it is drawn; `w` and `h` grow and shrink with it.
+    zoom: f64 = 1.0
     /// Gives the pixels back once the desktop has copied them. For things that rarely change.
     keep: bool = true
 }
@@ -42,7 +44,7 @@ fn Ui.add_surface(mut u: Ui, kind: Kind) -> u64 {
     let id = u.last_win
     let wl = u.make(.Surface, id)
     u.q(u.compositor, WL_COMPOSITOR_CREATE_SURFACE, [wl])
-    let s = Surf { id, kind, wl, shell: 0, asked: (0, 0), normal: (0, 0), next: (0, 0), drawn: (0, 0), placed: (0, 0), bufs: [], ops: [], hits: [], mem: Map.new(), queue: [] }
+    let s = Surf { id, kind, wl, shell: 0, asked: (0, 0), normal: (0, 0), next: (0, 0), drawn: (0, 0), placed: (0, 0), size: (0, 0), bufs: [], ops: [], hits: [], mem: Map.new(), queue: [] }
     if u.view != 0 && u.fractions != 0 {
         s.view = u.make(.Dead, id)
         u.q(u.view, WP_VIEWPORTER_GET_VIEWPORT, [s.view, wl])
@@ -61,14 +63,15 @@ pub fn Ui.window(mut u: Ui, w: Window) -> u32 {
     u.q(u.wm, XDG_WM_BASE_GET_XDG_SURFACE, [u.surfs[i].shell, u.surfs[i].wl])
     u.surfs[i].top = u.make(.Toplevel, id)
     u.q(u.surfs[i].shell, XDG_SURFACE_GET_TOPLEVEL, [u.surfs[i].top])
-    u.surfs[i].normal = (w.w, w.h)
+    u.set_zoom(i, DENSITY)
+    u.surfs[i].normal = (u.outer(i, w.w), u.outer(i, w.h))
     let a = Args.new()
     a.s(u.app)
     u.send(u.surfs[i].top, XDG_TOPLEVEL_SET_APP_ID, a)
     u.title(id, w.title)
-    if w.min_w > 0 { u.q(u.surfs[i].top, XDG_TOPLEVEL_SET_MIN_SIZE, [w.min_w.to_u32(), w.min_h.to_u32()]) }
+    if w.min_w > 0 { u.q(u.surfs[i].top, XDG_TOPLEVEL_SET_MIN_SIZE, [u.outer(i, w.min_w).to_u32(), u.outer(i, w.min_h).to_u32()]) }
     u.surfs[i].fixed = w.max_w > 0 && w.max_w == w.min_w && w.max_h == w.min_h
-    if w.max_w > 0 { u.q(u.surfs[i].top, XDG_TOPLEVEL_SET_MAX_SIZE, [w.max_w.to_u32(), w.max_h.to_u32()]) }
+    if w.max_w > 0 { u.q(u.surfs[i].top, XDG_TOPLEVEL_SET_MAX_SIZE, [u.outer(i, w.max_w).to_u32(), u.outer(i, w.max_h).to_u32()]) }
     u.q(u.surfs[i].wl, WL_SURFACE_COMMIT, [])
     id
 }
@@ -77,6 +80,26 @@ pub fn Ui.title(mut u: Ui, win: u32, text: str) {
     let a = Args.new()
     a.s(text)
     u.send(u.surfs[i].top, XDG_TOPLEVEL_SET_TITLE, a)
+}
+/// Draws a surface larger or smaller; only where the desktop can stretch.
+fn Ui.set_zoom(mut u: Ui, i: u64, zoom: f64) {
+    if u.surfs[i].view == 0 || zoom == u.surfs[i].zoom { return }
+    u.surfs[i].scale *= zoom / u.surfs[i].zoom
+    u.surfs[i].zoom = zoom
+}
+/// A length of ours in units of the desktop.
+fn Ui.outer(u: Ui, i: u64, n: i32) -> i32 { (n.to_f64() * u.surfs[i].zoom).round().to_i32() }
+/// The other way round, for places the desktop reports.
+fn Ui.inner(u: Ui, win: u32, v: f64) -> f64 { if u.find(win) is .Some(i) { v / u.surfs[i].zoom } else { v } }
+/// Gives a window a size of its own accord; does nothing while it fills the screen.
+pub fn Ui.resize(mut u: Ui, win: u32, wide: i32, tall: i32) {
+    let .Some(i) = u.find(win) else { return }
+    let (w, h) = (u.outer(i, wide), u.outer(i, tall))
+    if u.surfs[i].maximized { return }
+    if u.surfs[i].fixed { for op in [XDG_TOPLEVEL_SET_MIN_SIZE, XDG_TOPLEVEL_SET_MAX_SIZE] { u.q(u.surfs[i].top, op, [w.to_u32(), h.to_u32()]) } }
+    u.surfs[i].normal = (w, h)
+    u.sized(i, w, h)
+    u.surfs[i].dirty = true
 }
 pub fn Ui.minimize(mut u: Ui, win: u32) { if u.find(win) is .Some(i) { u.q(u.surfs[i].top, XDG_TOPLEVEL_SET_MINIMIZED, []) } }
 pub fn Ui.toggle_maximized(mut u: Ui, win: u32) {
@@ -105,6 +128,7 @@ pub fn Ui.layer(mut u: Ui, l: Layer) -> u32 {
     u.surfs[i].screen = l.screen
     u.surfs[i].keep = l.keep
     u.surfs[i].opaque = l.opaque
+    u.set_zoom(i, l.zoom)
     let a = Args.new()
     a.u(u.surfs[i].shell)
     a.u(u.surfs[i].wl)
@@ -129,8 +153,8 @@ pub fn Ui.set_layer(mut u: Ui, win: u32, l: Layer) {
     let at = u.surfs[i].shell
     let sides = (if l.top { 1u32 } else { 0 }) | (if l.bottom { 2u32 } else { 0 }) | (if l.left { 4u32 } else { 0 }) | (if l.right { 8u32 } else { 0 })
     let hug = u.surfs[i].hug_w || u.surfs[i].hug_h
-    let w = if u.surfs[i].hug_w { u.surfs[i].asked.0 } else { l.w }
-    let h = if u.surfs[i].hug_h { u.surfs[i].asked.1 } else { l.h }
+    let w = if u.surfs[i].hug_w { u.surfs[i].asked.0 } else { u.outer(i, l.w) }
+    let h = if u.surfs[i].hug_h { u.surfs[i].asked.1 } else { u.outer(i, l.h) }
     u.surfs[i].asked = (w, h)
     if !hug || w > 0 || h > 0 { u.q(at, ZWLR_LAYER_SURFACE_V1_SET_SIZE, [w.to_u32(), h.to_u32()]) }
     u.q(at, ZWLR_LAYER_SURFACE_V1_SET_ANCHOR, [sides])
@@ -186,6 +210,7 @@ pub fn Ui.close(mut u: Ui, win: u32) needs { Sys } {
         }
         .Layer => u.end(u.surfs[i].shell, ZWLR_LAYER_SURFACE_V1_DESTROY)
         .Lock => u.end(u.surfs[i].shell, EXT_SESSION_LOCK_SURFACE_V1_DESTROY)
+        .Carried => {}
     }
     u.end(u.surfs[i].wl, WL_SURFACE_DESTROY)
     let _ = try u.surfs.remove(i)
@@ -197,6 +222,7 @@ pub fn Ui.close(mut u: Ui, win: u32) needs { Sys } {
     }
     if u.seat.finger_win == win { u.seat.finger_win = 0 }
     u.drop_large()
+    u.tidy_at = now_ns() + 1000000000
     // `events` may still name it; the program ignores windows it doesn't know.
 }
 /// Asks for a surface to be built again.
@@ -227,6 +253,9 @@ fn Ui.on_surface(mut u: Ui, id: u32, o: Obj, op: u32, mut r: Reader) needs { Sys
                     if s == 4 { u.surfs[i].active = true }
                 }
                 if was != u.surfs[i].active { u.surfs[i].dirty = true }
+            } else if op == XDG_TOPLEVEL_E_CONFIGURE_BOUNDS && !u.surfs[i].ready && !u.surfs[i].fixed {
+                let (w, h) = (r.i(), r.i())
+                if w > 0 && h > 0 { u.surfs[i].normal = (imin(u.surfs[i].normal.0, w), imin(u.surfs[i].normal.1, h)) }
             } else if op == XDG_TOPLEVEL_E_CLOSE { u.events.push(Event.Close { win: o.of }) }
         }
         .Xdg => {
@@ -248,7 +277,7 @@ fn Ui.on_surface(mut u: Ui, id: u32, o: Obj, op: u32, mut r: Reader) needs { Sys
             u.sized(i, w, r.i())
         }
         .Fraction => {
-            let k = r.u().to_f64() / 120.0
+            let k = r.u().to_f64() / 120.0 * u.surfs[i].zoom
             if k != u.surfs[i].scale {
                 u.surfs[i].scale = k
                 u.surfs[i].dirty = true
@@ -274,10 +303,12 @@ fn Ui.on_surface(mut u: Ui, id: u32, o: Obj, op: u32, mut r: Reader) needs { Sys
     }
 }
 fn Ui.sized(mut u: Ui, i: u64, w: i32, h: i32) {
-    let s = (imax(w, 1).to_f64(), imax(h, 1).to_f64())
-    if !u.surfs[i].ready || s.0 != u.surfs[i].w || s.1 != u.surfs[i].h { u.surfs[i].dirty = true }
-    u.surfs[i].w = s.0
-    u.surfs[i].h = s.1
+    let s = (imax(w, 1), imax(h, 1))
+    // Even at the same size: the desktop waits for a commit that answers it.
+    u.surfs[i].dirty = true
+    u.surfs[i].size = s
+    u.surfs[i].w = s.0.to_f64() / u.surfs[i].zoom
+    u.surfs[i].h = s.1.to_f64() / u.surfs[i].zoom
     u.surfs[i].ready = true
     // The acknowledgement counts from the next commit.
     u.surfs[i].commit = true
@@ -287,6 +318,18 @@ fn is_flat(ops: Vec<Op>, whole: Rect) -> bool {
     if ops.is_empty() { return true }
     let o = ops[0]
     ops.len() == 1 && o.shape is .Fill && o.r == 0.0 && o.c0 == o.c1 && o.round_r == 0.0 && o.bounds.clip(o.clip).clip(whole) == whole
+}
+/// A buffer right on the stored file, when `ops` is only a picture from there that covers all of a
+/// surface which gives its buffers back. 0 for all others.
+fn Ui.stored_buffer(mut u: Ui, i: u64, ops: Vec<Op>, whole: Rect) -> u32 needs { Sys, std.Unsafe } {
+    if u.surfs[i].keep || ops.len() != 1 { return 0 }
+    let o = ops[0]
+    if !(o.shape is .Image) || o.k != 255 || o.r > 0.0 || o.round_r > 0.0 || o.bounds != whole || o.clip != whole { return 0 }
+    let .Some(p) = u.pics.get_view(o.id) else { return 0 }
+    if p.map == 0 || p.w != whole.w || p.h != whole.h { return 0 }
+    let fd = open_path(store_file(o.id), 0)
+    if fd < 0 { return 0 }
+    u.pool(fd, HEAD, whole.w, whole.h, whole.w * 4, 1, .Buffer, u.surfs[i].id)
 }
 /// Shows the display list `ops`, repainting only what differs from the last one.
 fn Ui.show(mut u: Ui, i: u64, move ops: Vec<Op>) needs { Sys, std.Unsafe } {
@@ -298,7 +341,7 @@ fn Ui.show(mut u: Ui, i: u64, move ops: Vec<Op>) needs { Sys, std.Unsafe } {
         w = 1
         h = 1
     }
-    let size = (u.surfs[i].w.to_i32(), u.surfs[i].h.to_i32())
+    let size = u.surfs[i].size
     let placed = u.surfs[i].placed == size
     let whole = Rect { w, h }
     let hurt: Vec<Rect> = []
@@ -328,24 +371,29 @@ fn Ui.show(mut u: Ui, i: u64, move ops: Vec<Op>) needs { Sys, std.Unsafe } {
     }
     let use_at = u.surfs[i].bufs.len()
     for n in 0..u.surfs[i].bufs.len() { if !u.surfs[i].bufs[n].busy && !u.surfs[i].bufs[n].gone { use_at = n } }
-    if use_at == u.surfs[i].bufs.len() {
+    let ready = if use_at == u.surfs[i].bufs.len() { u.stored_buffer(i, ops, whole) } else { 0 }
+    if ready != 0 {
+        u.surfs[i].bufs.push(Buf { id: ready, p: 0, n: 0, w, h, busy: false, stale: [] })
+    } else if use_at == u.surfs[i].bufs.len() {
         let s = u.share(w, h, w * 4, 0, .Buffer, u.surfs[i].id)
         u.surfs[i].bufs.push(Buf { id: s.id, p: s.p, n: s.n, w, h, busy: false, stale: [whole] })
     }
     for n in 0..u.surfs[i].bufs.len() { for d in hurt { add_damage(mut u.surfs[i].bufs[n].stale, d) } }
     let todo = std.mem.replace(mut u.surfs[i].bufs[use_at].stale, [])
     let cv = Canvas { p: u.surfs[i].bufs[use_at].p, w, h }
-    for part in todo { paint(cv, mut u.scratch, mut u.fonts, u.pics, ops, part) }
+    let blank = u.surfs[i].bufs[use_at].blank && todo.len() == 1
+    u.surfs[i].bufs[use_at].blank = false
+    if ready == 0 { for part in todo { paint(cv, mut u.scratch, mut u.fonts, u.pics, ops, part, blank) } }
     let wl = u.surfs[i].wl
     u.q(wl, WL_SURFACE_ATTACH, [u.surfs[i].bufs[use_at].id, 0, 0])
     for d in hurt { u.q(wl, WL_SURFACE_DAMAGE_BUFFER, [d.x.to_u32(), d.y.to_u32(), d.w.to_u32(), d.h.to_u32()]) }
     if !placed {
-        if u.surfs[i].view != 0 { u.q(u.surfs[i].view, WP_VIEWPORT_SET_DESTINATION, [u.surfs[i].w.to_u32(), u.surfs[i].h.to_u32()]) }
-        if u.surfs[i].kind is .Window { u.q(u.surfs[i].shell, XDG_SURFACE_SET_WINDOW_GEOMETRY, [0, 0, u.surfs[i].w.to_u32(), u.surfs[i].h.to_u32()]) }
+        if u.surfs[i].view != 0 { u.q(u.surfs[i].view, WP_VIEWPORT_SET_DESTINATION, [size.0.to_u32(), size.1.to_u32()]) }
+        if u.surfs[i].kind is .Window { u.q(u.surfs[i].shell, XDG_SURFACE_SET_WINDOW_GEOMETRY, [0, 0, size.0.to_u32(), size.1.to_u32()]) }
         if u.surfs[i].opaque {
             let full = u.make(.Dead, 0)
             u.q(u.compositor, WL_COMPOSITOR_CREATE_REGION, [full])
-            u.q(full, WL_REGION_ADD, [0, 0, u.surfs[i].w.to_u32(), u.surfs[i].h.to_u32()])
+            u.q(full, WL_REGION_ADD, [0, 0, size.0.to_u32(), size.1.to_u32()])
             u.q(wl, WL_SURFACE_SET_OPAQUE_REGION, [full])
             u.end(full, WL_REGION_DESTROY)
         }
@@ -356,6 +404,7 @@ fn Ui.show(mut u: Ui, i: u64, move ops: Vec<Op>) needs { Sys, std.Unsafe } {
     }
     u.q(wl, WL_SURFACE_COMMIT, [])
     u.surfs[i].bufs[use_at].busy = true
+    if u.trace && u.surfs[i].drawn != (w, h) { log("${u.app}: shows ${w}x$h at ${now_ns() / 1000}") }
     u.surfs[i].drawn = (w, h)
     u.surfs[i].placed = size
     u.surfs[i].commit = false

@@ -7,7 +7,7 @@ fn Shell.draw_card(mut s: Shell, mut u: kit.Ui, i: u64, popup: bool) needs { Sys
     u.keyed("notice$id")
     let k = if popup { u.enter("in$id", 0.0, 1.0, kit.NORMAL) } else { 1.0 }
     u.keyed("card$id")
-    u.open(.Row, kit.Box { w: kit.FILL, r: 22.0, bg: kit.GLASS, line: kit.GLASS_TILE, pad: kit.pad(16.0), gap: 19.0, alpha: k, x: (1.0 - k) * 30.0 })
+    u.open(.Row, kit.Box { w: kit.FILL, r: if popup { 22.0 } else { corner(32.0) - 16.0 }, bg: kit.GLASS, line: kit.GLASS_TILE, pad: kit.pad(16.0), gap: 19.0, alpha: k, x: (1.0 - k) * 30.0 })
     let card = u.touch()
     let picture = "mem:notice$id"
     if s.session.notices[i].picture is .Some(_) && !s.pictures.contains(id) { s.keep_picture(mut u, i) }
@@ -16,7 +16,7 @@ fn Shell.draw_card(mut s: Shell, mut u: kit.Ui, i: u64, popup: bool) needs { Sys
     u.open(.Col, kit.Box { w: kit.FILL, gap: 6.0 })
     u.open(.Row, kit.Box { w: kit.FILL, h: 26.0, gap: 12.0, cross: .Center })
     u.text(s.session.notices[i].title.clone(), kit.Font { w: kit.FILL })
-    u.text(s.session.notices[i].time.clone(), kit.Font { color: 0x8cd3e3f2 })
+    u.text(kit.clock_text(s.session.notices[i].hour, s.session.notices[i].min, u.style.twelve), kit.Font { color: 0x8cd3e3f2 })
     let gone = !popup && u.icon_button("lucide-x", 18.0)
     u.shut()
     let body = s.session.notices[i].body.clone()
@@ -24,8 +24,12 @@ fn Shell.draw_card(mut s: Shell, mut u: kit.Ui, i: u64, popup: bool) needs { Sys
     let chosen = ""
     let buttons = [(a.0.clone(), a.1.clone()) for a in s.session.notices[i].actions if a.0 != "default" && !a.1.is_empty()]
     if buttons.len() > 0 {
-        u.open(.Row, kit.Box { w: kit.FILL, gap: 8.0, pad: kit.Pad { t: 2.0 } })
-        for b in buttons { if capsule(mut u, b.1, "", 32.0) { chosen = b.0.clone() } }
+        // Side by side if they fit, else one below the other.
+        let wide: f64 = -8.0
+        for b in buttons { wide += 34.0 + u.measure(b.1, kit.Font {}) }
+        let row = wide <= 380.0
+        u.open(if row { .Row } else { .Col }, kit.Box { w: kit.FILL, gap: 8.0, pad: kit.Pad { t: 2.0 } })
+        for b in buttons { if capsule(mut u, b.1, "", 32.0, if row { 0.0 } else { kit.FILL }) { chosen = b.0.clone() } }
         u.shut()
     }
     u.shut()
@@ -33,13 +37,13 @@ fn Shell.draw_card(mut s: Shell, mut u: kit.Ui, i: u64, popup: bool) needs { Sys
     if gone { s.session.drop_notice(id, .Dismissed) } else if !chosen.is_empty() { s.session.act(id, chosen) } else if card.clicked { s.session.click_notice(id) }
 }
 /// A dark capsule button, with an icon if `icon` isn't empty.
-priv fn capsule(mut u: kit.Ui, label: str, icon: str, tall: f64) -> bool {
+priv fn capsule(mut u: kit.Ui, label: str, icon: str, tall: f64, wide: f64) -> bool {
     u.keyed(label)
-    u.open(.Row, kit.Box { h: tall, max_w: 260.0, r: tall / 2.0, line: kit.GLASS_TILE_LINE, pad: kit.pad2(13.0, 0.0), gap: 6.0, cross: .Center })
+    u.open(.Row, kit.Box { w: wide, h: tall, main: .Center, r: tall / 2.0, line: kit.GLASS_TILE_LINE, pad: kit.pad2(13.0, 0.0), gap: 6.0, cross: .Center })
     let t = u.touch_as(true, false)
     u.look(kit.mix(0x8f000000, white(0.2), u.ease("lit", if t.down { 1.0 } else if t.hover { 0.6 } else { 0.0 }, kit.FAST)), 0)
     if !icon.is_empty() { u.icon(icon, 20.0, 0) }
-    u.text(label, kit.Font {})
+    u.text(label, kit.Font { w: if wide != 0.0 { kit.FILL } else { 0.0 }, align: .Center })
     u.shut()
     t.clicked
 }
@@ -47,21 +51,22 @@ fn Shell.notice_icon(mut s: Shell, u: kit.Ui, i: u64) -> str needs { Sys } {
     let icon = s.session.notices[i].icon.clone()
     if icon.is_empty() || icon.starts_with("lunaria-") {
         // Many programs only say their name.
-        let k = s.about(if icon.is_empty() { s.session.notices[i].app.clone() } else { icon })
+        let entry = s.session.notices[i].entry.clone()
+        let k = s.about(if !icon.is_empty() { icon } else if !entry.is_empty() { entry } else { s.session.notices[i].app.clone() })
         icon = k.icon
     }
     let path = s.icons.find(icon, (39.0 * u.surfs[u.si].scale).ceil().to_i64())
     if path.is_empty() { if icon.starts_with("lunaria:") { s.icon(u, icon, 39.0) } else { "${u.assets()}/icons/apps/default.png" } } else { path }
 }
 /// Hands a picture that came with a notification to the toolkit.
-fn Shell.keep_picture(mut s: Shell, mut u: kit.Ui, i: u64) {
+fn Shell.keep_picture(mut s: Shell, mut u: kit.Ui, i: u64) needs { Sys } {
     if std.mem.replace(mut s.session.notices[i].picture, .None) is .Some(p) {
         u.add_image("notice${s.session.notices[i].id}", image.Image { w: p.w.to_u32(), h: p.h.to_u32(), pixels: move p.rgba })
         s.pictures.push(s.session.notices[i].id)
     }
 }
 /// Frees the pictures of notifications that are gone.
-fn Shell.drop_pictures(mut s: Shell, mut u: kit.Ui) {
+fn Shell.drop_pictures(mut s: Shell, mut u: kit.Ui) needs { Sys } {
     for id in s.pictures.clone() { if !s.session.notices.any({ n => n.id == id }) {
         u.drop_image("notice$id")
         s.pictures.retain({ x => x != id })
@@ -81,19 +86,22 @@ fn Shell.draw_cards(mut s: Shell, mut u: kit.Ui, most: u64, popup: bool) needs {
 }
 fn Shell.draw_notices(mut s: Shell, mut u: kit.Ui) needs { Sys, std.Unsafe } {
     if u.pressed(kit.KEY_ESCAPE, false) { s.goal = .None }
-    u.open(.Col, kit.Box { w: kit.FILL, h: kit.FILL, r: 32.0, bg: kit.GLASS, line: kit.GLASS_TILE, pad: kit.Pad { l: 16.0, t: 14.0, r: 16.0, b: 13.0 }, gap: 13.0 })
+    u.open(.Col, kit.Box { w: kit.FILL, r: corner(32.0), bg: kit.GLASS, line: kit.GLASS_TILE, pad: kit.Pad { l: 16.0, t: 16.0, r: 16.0, b: 16.0 }, gap: 13.0 })
     if s.session.notices.is_empty() {
-        u.open(.Col, kit.Box { w: kit.FILL, h: kit.FILL, gap: 10.0, main: .Center, cross: .Center })
+        u.open(.Col, kit.Box { w: kit.FILL, h: 170.0, gap: 10.0, main: .Center, cross: .Center })
         u.icon("sparkle", 47.0, 0)
         u.text("No new notifications", kit.Font {})
         u.text("You have not received any new notifications.", kit.Font { color: white(0.7), w: 324.0, lines: 2, align: .Center })
         u.shut()
     } else {
-        u.scroll("list", kit.Box { w: kit.FILL, h: kit.FILL, gap: 13.0, r: 22.0 }) { mut u => s.draw_cards(mut u, 100, false) }
+        // As tall as the cards need, and never taller than the screen.
+        let most: f64 = 542.0
+        for x in u.screens { if x.ready && (x.id == s.goal_screen || s.goal_screen == 0) { most = most.min((x.h - over_bar(13.0) - 10).to_f64() / kit.DENSITY) } }
+        u.scroll("list", kit.Box { w: kit.FILL, max_h: most - 85.0, gap: 13.0, r: corner(32.0) - 16.0 }) { mut u => s.draw_cards(mut u, 100, false) }
     }
     u.open(.Row, kit.Box { w: kit.FILL, h: 40.0, main: .Between })
-    if capsule(mut u, "Notification Settings", "lsicon-setting-filled", 40.0) { s.open_app("settings") }
-    if capsule(mut u, "Clear all", "clear-all", 40.0) { s.session.clear_notices() }
+    if capsule(mut u, "Notification Settings", "lsicon-setting-filled", 40.0, 0.0) { s.open_app("settings", ["Notifications"]) }
+    if capsule(mut u, "Clear all", "clear-all", 40.0, 0.0) { s.session.clear_notices() }
     u.shut()
     u.shut()
 }

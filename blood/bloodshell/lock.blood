@@ -2,21 +2,17 @@
 /// password that PAM accepts leads to `end_lock`.
 namespace bloodshell
 
-const NAVY: u32 = 0xff0c243b
-
 fn Shell.start_lock(mut s: Shell, mut u: kit.Ui) needs { Sys } {
     if s.lock.on || !u.lock() { return }
     s.lock = LockState { on: true }
     s.goal = .None
     s.switcher = Switcher { wins: [] }
     s.osd_until = 0
-    tidy_soon(mut u)
 }
 fn Shell.end_lock(mut s: Shell, mut u: kit.Ui) needs { Sys } {
     u.unlock(true)
     u.wipe(mut s.lock.typed)
     s.lock = LockState {}
-    tidy_soon(mut u)
     s.refresh(mut u)
 }
 fn Shell.submit(mut s: Shell, mut u: kit.Ui) needs { Sys, std.Unsafe } {
@@ -51,18 +47,21 @@ fn Shell.draw_lock(mut s: Shell, mut u: kit.Ui, win: u32) needs { Sys, std.Unsaf
     u.space(kit.Box { w: kit.FILL, h: 208.0, bg: 0x00000000, bg2: 0x26000000 })
     u.shut()
 
-    u.open(.Row, kit.Box { w: kit.FILL, pad: kit.Pad { l: 56.0, t: 53.0, r: 30.0 } })
-    u.open(.Col, kit.Box { w: kit.FILL })
-    u.text(s.clock.date, kit.Font { size: 33.0, weight: kit.STRONG, color: kit.fade(NAVY, 0.4), line: 41.0 })
-    u.text(s.clock.time, kit.Font { size: kit.T_CLOCK, weight: kit.STRONG, color: kit.fade(NAVY, 0.8), line: 135.0, spacing: -2.6 })
+    let ink = if u.style.pale { kit.WHITE } else { kit.NAVY }
+    let area = u.place()
+    // Room is left for the password at the bottom.
+    u.open(.Stack, kit.Box { x: 56.0, y: 53.0 })
+    u.open_big_clock(u.style, area.w - 112.0, area.h - 53.0 - 170.0, 1.0, s.clock.hour, s.clock.min, s.clock.date)
     u.shut()
-    u.ink = NAVY
-    u.open(.Row, kit.Box { gap: 13.0, y: -27.0, cross: .Center })
-    u.icon("material-symbols-wifi-rounded", 25.0, if s.machine.network.online { 0 } else { kit.fade(NAVY, 0.4) })
+    u.shut()
+    u.ink = ink
+    u.open(.Row, kit.Box { w: kit.FILL, main: .End, pad: kit.Pad { t: 26.0, r: 30.0 } })
+    u.open(.Row, kit.Box { gap: 13.0, cross: .Center })
+    u.icon("material-symbols-wifi-rounded", 25.0, if s.machine.network.online { 0 } else { kit.fade(ink, 0.4) })
     if s.machine.battery.present { draw_battery(mut u, s.machine.battery, 23.0) }
     u.shut()
-    u.ink = kit.ON_DARK
     u.shut()
+    u.ink = kit.ON_DARK
 
     u.open(.Col, kit.Box { w: kit.FILL, h: kit.FILL, main: .End, cross: .Center, pad: kit.Pad { b: 20.0 }, gap: 14.0 })
     let user = env("USER")
@@ -80,7 +79,7 @@ fn Shell.draw_lock(mut s: Shell, mut u: kit.Ui, win: u32) needs { Sys, std.Unsaf
     u.keyed("power")
     u.open(.Row, kit.Box { w: 58.0, h: 58.0, r: 29.0, line: white(0.58), main: .Center, cross: .Center })
     let t = u.touch_as(true, false)
-    u.look(kit.fade(NAVY, if t.down { 0.30 } else if t.hover { 0.25 } else { 0.19 }), 0)
+    u.look(kit.fade(kit.NAVY, if t.down { 0.30 } else if t.hover { 0.25 } else { 0.19 }), 0)
     u.icon("lucide-power", 25.0, 0)
     let at = u.place()
     // Nobody can see what is open, so there is no way to end the session from here without a restart.
@@ -99,7 +98,7 @@ fn Shell.draw_password(mut s: Shell, mut u: kit.Ui) needs { Sys, std.Unsafe } {
     // Shaken once for every refusal.
     let k = if s.lock.fails > 0 { u.enter("shake${s.lock.fails}", 1.0, 0.0, 500) } else { 0.0 }
     let red = u.ease("red", if wrong { 1.0 } else { 0.0 }, kit.FAST)
-    u.open(.Row, kit.Box { w: 416.0, h: 56.0, x: (k * 22.0).sin() * 14.0 * k, r: 28.0, bg: kit.mix(kit.fade(NAVY, 0.52), 0xa6b3261e, red), line: white(0.36), pad: kit.Pad { l: 24.0, r: 20.0 }, cross: .Center })
+    u.open(.Row, kit.Box { w: 416.0, h: 56.0, x: (k * 22.0).sin() * 14.0 * k, r: 28.0, bg: kit.mix(kit.fade(kit.NAVY, 0.52), 0xa6b3261e, red), line: white(0.36), pad: kit.Pad { l: 24.0, r: 20.0 }, cross: .Center })
     if s.lock.checking.pid != 0 { u.text("Checking…", kit.Font { size: 19.0, weight: kit.REGULAR, color: white(0.6) }) } else {
         let hint = if s.lock.note.is_empty() { "Enter password" } else { s.lock.note.clone() }
         let e = u.field("password", mut s.lock.typed, kit.Field { hint, kind: .Password, size: 19.0, h: 54.0, focus: true, bare: true })

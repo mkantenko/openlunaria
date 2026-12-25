@@ -69,7 +69,7 @@ priv fn read_watch(mut c: Comp) needs { Sys, std.Unsafe } {
     while C.read_raw(c.watch, mem, 4096) > 0 { }
     C.free(mem)
     let t = file_mtime(config_path())
-    if t != 0 && t != c.cfg_mtime { reload(mut c) }
+    if t != 0 && (t != c.cfg_mtime || looks_dark() != c.dark) { reload(mut c) }
 }
 
 /// Everything that depends on time; answers when to wake up next.
@@ -114,6 +114,7 @@ priv fn run_loop(mut c: Comp) needs { Sys, std.Unsafe } {
         flush_all(mut c)
         flush_host(mut c)
         let now = now_ns()
+        if c.trace && now > c.clock + 1000000 { log("busy for ${(now - c.clock) / 1000} us at ${now / 1000}") }
         let wait = next.saturating_sub(now)
         wr64(ts, wait / 1000000000)
         wr64(ts + 8, wait % 1000000000)

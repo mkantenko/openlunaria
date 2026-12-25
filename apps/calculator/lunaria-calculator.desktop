@@ -2,7 +2,7 @@
 Type=Application
 Name=Calculator
 Comment=Lunaria calculator
-Exec=lunaria-app calculator
-Icon=calculator
+Exec=lunaria-calculator
+Icon=lunaria-calculator
 Categories=Utility;Calculator;
 StartupWMClass=lunaria-calculator

@@ -7,11 +7,16 @@ pub enum FieldKind { Text, Search, Password }
 /// Settings of a text field.
 pub struct Field {
     hint: str = "", kind: FieldKind = .Text, w: f64 = -1.0, h: f64 = 0.0, size: f64 = 18.0
-    /// Starts with the keyboard.
+    /// Starts with the keyboard, and with its text selected; `stem` leaves a file's ending out.
     focus: bool = false
+    stem: bool = false
+    /// Takes the keyboard back in this very frame.
+    hold: bool = false
     /// Just the text, without a box around it. `weight` 0 is the usual one.
     bare: bool = false
     weight: i32 = 0
+    /// Corner radius, for a field in the corner of something; 0 is the usual one.
+    r: f64 = 0.0
 }
 
 @derive(Copy)
@@ -59,16 +64,15 @@ fn Ui.edit(mut u: Ui, mut text: str, mut m: Mem, lines: bool, secret: bool) -> b
         let code = u.input.code
         let ctrl = u.input.ctrl
         let shift = u.input.shift
-        // Letters with Ctrl, whatever the layout calls them.
-        if ctrl && (code == 'a' || code == 0x6c6 || code == 0x6e6) {
+        if ctrl && code == 'a' {
             m.sel = 0
             m.cur = text.len()
-        } else if ctrl && (code == 'c' || code == 0x6d3 || code == 'x' || code == 0x6de) {
+        } else if ctrl && (code == 'c' || code == 'x') {
             if !secret && a < b {
                 u.to_clipboard(text[a..b].clone())
-                put = code == 'x' || code == 0x6de
+                put = code == 'x'
             }
-        } else if ctrl && (code == 'v' || code == 0x6cd) {
+        } else if ctrl && code == 'v' {
             u.from_clipboard()
         } else if code == KEY_BACKSPACE || code == KEY_DELETE {
             put = true
@@ -111,18 +115,23 @@ pub fn Ui.field(mut u: Ui, key: str, mut text: str, f: Field) -> Edited needs { 
     let secret = f.kind is .Password
     let tall = if f.h > 0.0 { f.h } else if u.dark { 41.0 } else { 44.0 }
     u.keyed(key)
-    u.open(.Row, if f.bare { Box { w: f.w, h: tall, cross: .Center } } else { Box { w: f.w, h: tall, r: if u.dark { R_CONTROL } else { R_BUTTON }, bg: if u.dark { 0x26ffffff } else { SOFT }, line: if u.dark { 0x5cffffff } else { 0 }, pad: pad2(12.0, 0.0), gap: 8.0, cross: .Center } })
-    let t = u.touch_as(true, true)
+    u.open(.Row, if f.bare { Box { w: f.w, h: tall, cross: .Center } } else { Box { w: f.w, h: tall, r: if f.r > 0.0 { f.r } else if u.dark { R_CONTROL } else { R_BUTTON }, bg: if u.dark { 0x26ffffff } else { SOFT }, line: if u.dark { 0x5cffffff } else { 0 }, pad: pad2(12.0, 0.0), gap: 8.0, cross: .Center } })
+    let t = u.touch_with(true, true, true)
     u.point(BEAM)
     let id = u.nodes[u.top().to_u64()].id
     let fresh = u.mem_of(id).seen == 0
-    if f.focus && fresh { u.take_focus() }
+    if f.focus && fresh || f.hold { u.take_focus() }
     let on = t.focus || f.focus && fresh
     if on && !u.dark && !f.bare { u.outline(FOCUS, 2.0) }
     let ink = u.ink
     let soft = fade(ink, 0.7)
     if f.kind is .Search { u.icon("lucide-search", ICON_S, soft) }
     let m = u.mem_of(id)
+    if f.focus && fresh {
+        m.cur = text.len()
+        let dot = std.text.rfind(text, ".") ?? 0
+        if f.stem && dot > 0 { m.cur = dot }
+    }
     let was = m.cur
     // Return is for the program.
     let entered = on && u.input.act is .Key && u.input.code == KEY_ENTER
@@ -158,7 +167,9 @@ pub fn Ui.field(mut u: Ui, key: str, mut text: str, f: Field) -> Edited needs { 
     // Keep the cursor in sight.
     let room = inner.w - 2.0
     if room > 0.0 { m.off = m.off.min(cx).max(cx - room).min((u.fonts.width(run) / k - room).max(0.0)).max(0.0) }
-    if on && m.sel != m.cur { u.draw_rect(Area { x: cx.min(sx) - m.off, y: inner.h / 2.0 - f.size * 0.72, w: (cx - sx).abs(), h: f.size * 1.44 }, 3.0, fade(ACCENT, 0.35), fade(ACCENT, 0.35)) }
+    // What is scrolled out of the field isn't marked beside it.
+    let (from, to) = ((cx.min(sx) - m.off).max(0.0), (cx.max(sx) - m.off).min(inner.w))
+    if on && to > from { u.draw_rect(Area { x: from, y: inner.h / 2.0 - f.size * 0.72, w: to - from, h: f.size * 1.44 }, 3.0, fade(ACCENT, 0.35), fade(ACCENT, 0.35)) }
     if on && u.seat.keys == u.cur { u.draw_rect(Area { x: cx - m.off, y: inner.h / 2.0 - f.size * 0.65, w: 1.6, h: f.size * 1.3 }, 0.0, if u.dark { ink } else { ACCENT }, if u.dark { ink } else { ACCENT }) }
     if text.is_empty() { u.text(f.hint, Font { size: f.size, weight: font.weight, color: soft }) } else {
         // Wider than its box on purpose; the clip cuts it.
@@ -176,6 +187,9 @@ pub fn Ui.field(mut u: Ui, key: str, mut text: str, f: Field) -> Edited needs { 
             m.cur = 0
             m.sel = 0
             changed = true
+            // Whoever clears a search goes on typing.
+            u.surfs[u.si].focus = id
+            u.again = true
         }
     }
     u.set_mem(id, m)
@@ -226,7 +240,7 @@ pub fn Ui.editor(mut u: Ui, key: str, mut text: str, hint: str, font: Font, b: B
     let view = u.mem_of(u.nodes[u.top().to_u64()].id).at
     u.keyed("page")
     u.open(.Col, Box { w: FILL, min_h: (view.h - b.pad.t - b.pad.b).max(tall) })
-    let t = u.touch_as(true, false)
+    let t = u.touch_with(true, false, true)
     u.point(BEAM)
     let page = u.place()
     let id = u.nodes[u.top().to_u64()].id

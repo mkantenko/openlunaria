@@ -24,7 +24,7 @@ pub struct Known { id: str, name: str, icon: str }
 
 /// The card over a taskbar icon: the application's windows, or its menu.
 pub struct Preview { id: str = "", x: f64 = 0.0, screen: u32 = 0, menu: bool = false, inside: bool = false, next: str = "", next_x: f64 = 0.0, next_screen: u32 = 0 }
-pub struct Launcher { apps: Vec<xdg.Entry>, typed: str = "", all: bool = false, group: u64 = 0, at: u64 = 0, shown: Vec<u64> }
+pub struct Launcher { apps: Vec<xdg.Entry>, typed: str = "", group: u64 = 0, pick: bool = false, at: u64 = 0, shown: Vec<u64> }
 pub struct Switcher { wins: Vec<u32>, at: u64 = 0, on: bool = false, shown: bool = false }
 pub struct LockState { on: bool = false, ready: bool = false, typed: str = "", note: str = "", fails: u64 = 0, checking: kit.Child = kit.Child {}, opened: bool = false }
 /// The album art shown, by the address the player gave, and the file it is in.
@@ -43,6 +43,8 @@ pub struct Shell {
     windows: Windows
     icons: xdg.Icons
     known: Map<str, Known>
+    catalog: Catalog
+    check: Check
     items: Vec<Item>
     open: Vec<Open>
     popup: Popup = .None
@@ -53,6 +55,8 @@ pub struct Shell {
     /// The step of the power dialog: the action to confirm, 0 for the choice itself.
     power_ask: u64 = 0
     power_at: u64 = 0
+    /// Its menu has a catcher of its own.
+    preview_held: bool = false
     preview: Preview
     switcher: Switcher
     lock: LockState
@@ -87,13 +91,20 @@ const T_SWITCHER: u32 = 8
 const T_SHOTS: u32 = 9
 const T_SOUND: u32 = 10
 const T_SCREENSHOT: u32 = 11
-const T_TIDY: u32 = 12
+const T_CATALOG: u32 = 12
+const T_CATALOG_CHECK: u32 = 13
 
 const MS: u64 = 1000000
-pub const BAR: f64 = 82.0
+/// How tall the taskbar is; what sits above it is placed from here.
+pub const BAR: f64 = 56.0
 pub const EDGE: f64 = 15.0
+/// The corner of a card drawn at `kit.DENSITY` that is `r` wide on screen, as the compositor has it.
+fn corner(r: f64) -> f64 { r / kit.DENSITY }
+/// The bottom margin that leaves `gap` between a card and the taskbar.
+fn over_bar(gap: f64) -> i32 { (BAR + EDGE + gap).to_i32() }
 
 pub fn run() -> u8 needs { Sys, std.Unsafe } {
+    if kit.drew_pictures() { return 0 }
     let u = kit.Ui.new("lunaria-shell")
     let windows = Windows.open(mut u)
     let idle = env("LUNARIA_LOCK_IDLE")
@@ -102,11 +113,14 @@ pub fn run() -> u8 needs { Sys, std.Unsafe } {
         machine: Machine.open(), session: Session.open(), sound: Sound.none(), clock: Clock.open(), comp: Compositor.open(), light: Light.open(), pins: Pins.open(), windows: move windows
         // Lunaria has no icon theme of its own; this one is complete and suits dark glass.
         icons: xdg.Icons.open("breeze-dark")
-        known: Map.new(), items: [], open: [], launcher: Launcher { apps: [], shown: [] }, preview: Preview {}, switcher: Switcher { wins: [] }, lock: LockState {}, art: Art {}, pictures: [], watched: Vec.filled(9, -1)
+        known: Map.new(), catalog: Catalog { apps: [], files: [] }, check: Check { files: [] }, items: [], open: [], launcher: Launcher { apps: [], shown: [] }, preview: Preview {}, switcher: Switcher { wins: [] }, lock: LockState {}, art: Art {}, pictures: [], watched: Vec.filled(9, -1)
     }
+    s.session.quiet = u.style.quiet
     s.sound.connect()
     s.list_items()
     s.settle(mut u)
+    // After the desktop is there.
+    u.timer(T_CATALOG, kit.now_ns() + 300 * MS)
     while true { match move u.next() {
         .Draw { win } => {
             s.draw(mut u, win)
@@ -143,7 +157,8 @@ fn Shell.handle(mut s: Shell, mut u: kit.Ui, e: kit.Event) needs { Sys, std.Unsa
             if tag == T_SWITCHER { s.switcher.shown = s.switcher.on }
             if tag == T_SOUND { s.sound.connect() }
             if tag == T_SCREENSHOT { s.save_screenshot() }
-            if tag == T_TIDY { let _ = C.malloc_trim(0) }
+            if tag == T_CATALOG_CHECK { s.check_catalog(mut u) }
+            if tag == T_CATALOG { if s.catalog.seen == 0 { s.check_catalog(mut u) } else { s.catalog_slice(mut u) } }
             if tag == T_SECOND || tag == T_PREVIEW { s.refresh(mut u) }
         }
         .Close { win } => {
@@ -159,12 +174,19 @@ fn Shell.handle(mut s: Shell, mut u: kit.Ui, e: kit.Event) needs { Sys, std.Unsa
             s.lock.ready = true
             if s.lock.opened { s.end_lock(mut u) }
         }
+        .Restyled => s.session.quiet = u.style.quiet
         .LockEnded => {
             u.unlock(false)
             s.lock = LockState {}
         }
         _ => ()
     }
+}
+/// Do not disturb, remembered with the look.
+fn Shell.set_quiet(mut s: Shell, mut u: kit.Ui, on: bool) needs { Sys } {
+    s.session.quiet = on
+    u.style.quiet = on
+    let _ = kit.save_style(u.style)
 }
 /// Draws everything again whose content can change. The wallpaper would have to be decoded once more.
 fn Shell.refresh(s: Shell, mut u: kit.Ui) {
@@ -249,18 +271,13 @@ fn Shell.has(s: Shell, part: Part) -> bool { s.open.any({ o => o.part == part })
 fn Shell.shut(mut s: Shell, mut u: kit.Ui, part: Part) needs { Sys } {
     if !s.has(part) { return }
     for o in s.open.clone() { if o.part == part { u.close(o.win) } }
-    tidy_soon(mut u)
     s.open.retain({ o => o.part != part })
 }
 fn Shell.show(mut s: Shell, mut u: kit.Ui, part: Part, l: kit.Layer) needs { Sys } {
     let win = u.layer(l)
     if win != 0 { s.open.push(Open { win, part, screen: l.screen }) }
-    tidy_soon(mut u)
 }
 
-/// Pictures are large while they are decoded. The C library keeps that memory unless it is told to
-/// give it back, which is worth doing once things are quiet.
-fn tidy_soon(mut u: kit.Ui) needs { Sys } { u.timer(T_TIDY, kit.now_ns() + 1000 * MS) }
 
 fn Shell.settle(mut s: Shell, mut u: kit.Ui) needs { Sys, std.Unsafe } {
     s.settle_screens(mut u)
@@ -269,10 +286,10 @@ fn Shell.settle(mut s: Shell, mut u: kit.Ui) needs { Sys, std.Unsafe } {
     if s.popup != s.goal { s.settle_popup(mut u) }
 
     let toasts = !quiet && s.popup == .None && s.session.notices.any({ n => n.until != 0 })
-    if !toasts { s.shut(mut u, .Toasts) } else if !s.has(.Toasts) { s.show(mut u, .Toasts, kit.Layer { name: "lunaria-notifications", level: 3, bottom: true, right: true, margin: (0, 15, 13, 0) }) }
+    if !toasts { s.shut(mut u, .Toasts) } else if !s.has(.Toasts) { s.show(mut u, .Toasts, kit.Layer { name: "lunaria-notifications", level: 3, bottom: true, right: true, margin: (0, 15, 13, 0), zoom: kit.DENSITY }) }
 
     let osd = !quiet && s.osd_until != 0
-    if !osd { s.shut(mut u, .Osd) } else if !s.has(.Osd) { s.show(mut u, .Osd, kit.Layer { name: "lunaria-osd", level: 3, w: 352, h: 77, bottom: true, margin: (0, 0, 111, 0), zone: -1, ghost: true }) }
+    if !osd { s.shut(mut u, .Osd) } else if !s.has(.Osd) { s.show(mut u, .Osd, kit.Layer { name: "lunaria-osd", level: 3, w: 352, h: 77, bottom: true, margin: (0, 0, over_bar(14.0), 0), zone: -1, ghost: true, zoom: kit.DENSITY }) }
 
     if quiet || s.popup != .None { s.preview.id = "" }
     s.settle_preview(mut u)
@@ -308,47 +325,54 @@ fn Shell.settle_screens(mut s: Shell, mut u: kit.Ui) needs { Sys } {
     }
     for id in ids {
         if s.open.any({ o => o.screen == id && o.part == .Bar }) { continue }
-        s.show(mut u, .Wallpaper, kit.Layer { name: "lunaria-wallpaper", level: 0, top: true, bottom: true, left: true, right: true, margin: (0, 0, 0, 0), zone: -1, screen: id, opaque: true, keep: false })
+        s.show(mut u, .Wallpaper, kit.Layer { name: "lunaria-wallpaper", level: 0, top: true, bottom: true, left: true, right: true, margin: (0, 0, 0, 0), zone: -1, screen: id, opaque: true, keep: false, ghost: true })
         s.show(mut u, .Bar, kit.Layer { name: "lunaria-taskbar", level: 2, h: BAR.to_i32(), left: true, right: true, bottom: true, margin: (0, 15, 15, 15), zone: BAR.to_i32(), screen: id })
     }
 }
+/// What lies under a card or menu and notices the clicks beside it.
+fn catcher(screen: u32) -> kit.Layer { kit.Layer { name: "lunaria-catcher", level: 2, top: true, bottom: true, left: true, right: true, margin: (0, 0, 0, 0), screen, keep: false } }
 fn Shell.settle_popup(mut s: Shell, mut u: kit.Ui) needs { Sys, std.Unsafe } {
     for part in [Part.Main, .Catcher, .Dim] { s.shut(mut u, part) }
     if s.popup == .Launcher { s.launcher = Launcher { apps: [], shown: [] } }
     s.popup = s.goal
     if s.popup == .None { return }
     let all = [x.id for x in u.screens if x.ready]
-    if s.popup != .Player { for id in all {
+    for id in all {
         let dark = s.popup == .Power
-        s.show(mut u, if dark { .Dim } else { .Catcher }, kit.Layer { name: if dark { "lunaria-dim" } else { "lunaria-catcher" }, level: if dark { 3 } else { 2 }, top: true, bottom: true, left: true, right: true, margin: (0, 0, 0, 0), zone: if dark { -1 } else { 0 }, screen: id, keep: false })
-    } }
-    let corner = kit.Layer { name: "", level: 3, bottom: true, right: true, margin: (0, 15, 0, 0), zone: -1, screen: s.goal_screen, keys: .OnDemand }
+        let l = catcher(id)
+        if dark {
+            l.name = "lunaria-dim"
+            l.level = 3
+            l.zone = -1
+        }
+        s.show(mut u, if dark { .Dim } else { .Catcher }, l)
+    }
+    let l = kit.Layer { name: "", level: 3, bottom: true, right: true, margin: (0, 15, 0, 0), zone: -1, screen: s.goal_screen, keys: .OnDemand, zoom: kit.DENSITY }
     match s.popup {
         .Launcher => {
-            s.fill_launcher()
-            corner = kit.Layer { name: "lunaria-launcher", level: 3, margin: (0, 0, 0, 0), zone: -1, keys: .Exclusive, screen: s.goal_screen }
+            s.fill_launcher(mut u)
+            l = kit.Layer { name: "lunaria-launcher", level: 3, margin: (0, 0, 0, 0), zone: -1, keys: .Exclusive, screen: s.goal_screen }
         }
         .Controls => {
-            corner.name = "lunaria-controlcenter"
-            corner.w = 460
-            corner.h = 399
-            corner.margin.2 = 107
+            l.name = "lunaria-controlcenter"
+            l.w = 460
+            l.h = 399
+            l.margin.2 = over_bar(10.0)
         }
         .Notices => {
-            corner.name = "lunaria-notification-center"
-            corner.w = 511
-            corner.h = 542
-            corner.margin.2 = 110
+            l.name = "lunaria-notification-center"
+            l.w = 511
+            l.margin.2 = over_bar(13.0)
         }
         .Player => {
-            corner.name = "lunaria-miniplayer"
-            corner.w = 414
-            corner.h = 223
-            corner.margin.2 = 122
+            l.name = "lunaria-miniplayer"
+            l.w = 414
+            l.h = 223
+            l.margin.2 = over_bar(25.0)
         }
-        _ => corner = kit.Layer { name: "lunaria-power", level: 3, margin: (0, 0, 0, 0), zone: -1, keys: .Exclusive, screen: s.goal_screen }
+        _ => l = kit.Layer { name: "lunaria-power", level: 3, margin: (0, 0, 0, 0), zone: -1, keys: .Exclusive, screen: s.goal_screen, zoom: kit.DENSITY }
     }
-    s.show(mut u, .Main, corner)
+    s.show(mut u, .Main, l)
 }
 
 // ---- applications ----
@@ -359,23 +383,30 @@ priv fn last_part(id: str) -> str {
     for p in id.split(".") { out = p.clone() }
     out.lower()
 }
+priv fn titled(name: str) -> str { if name.is_empty() || name.byte(0) < 'a' || name.byte(0) > 'z' { name.clone() } else { "${name[0..1].upper()}${name[1..name.len()]}" } }
 /// Name and icon for an app id, from its desktop entry.
 fn Shell.about(mut s: Shell, app: str) -> Known needs { Sys } {
     if s.known.get_view(app) is .Some(k) { return Known { id: k.id.clone(), name: k.name.clone(), icon: k.icon.clone() } }
-    let k = Known { id: app.clone(), name: app.clone(), icon: app.clone() }
-    if xdg.app_of_window(app) is .Some(e) { k = Known { id: e.id.clone(), name: e.name.clone(), icon: if e.icon.is_empty() { last_part(app) } else { e.icon.clone() } } }
-    if after(app, "lunaria-") is .Some(own) { k.icon = "lunaria:$own" }
+    let k = Known { id: app.clone(), name: if app.contains(".") { titled(last_part(app)) } else { titled(app) }, icon: app.clone() }
+    let e = if xdg.app(app) is .Some(x) { Option.Some(x) } else {
+        // Not known yet: it is asked again when they have been read.
+        if !s.catalog.read() { return k }
+        if xdg.window_app(s.catalog.apps, app) is .Some(i) { Option.Some(s.catalog.apps[i].clone()) } else { Option<xdg.Entry>.None }
+    }
+    if e is .Some(e) { k = Known { id: e.id.clone(), name: e.name.clone(), icon: if e.icon.is_empty() { last_part(app) } else { e.icon.clone() } } }
+    if after(k.id, "lunaria-") is .Some(own) { k.icon = "lunaria:$own" }
     s.known.insert(app.clone(), Known { id: k.id.clone(), name: k.name.clone(), icon: k.icon.clone() })
     k
 }
 /// The file of an icon `size` units wide.
-fn Shell.icon(mut s: Shell, u: kit.Ui, icon: str, size: f64) -> str needs { Sys } {
-    let px = (size * u.surfs[u.si].scale).ceil().to_i64()
+fn Shell.icon(mut s: Shell, u: kit.Ui, icon: str, size: f64) -> str needs { Sys } { s.icon_at(u, icon, (size * u.surfs[u.si].scale).ceil().to_i64()) }
+fn Shell.icon_at(mut s: Shell, u: kit.Ui, icon: str, px: i64) -> str needs { Sys } {
     if after(icon, "lunaria:") is .Some(own) {
         let path = "${u.assets()}/icons/apps/$own.png"
         if exists(path) { return path }
     }
-    for name in [icon.clone(), "application-x-executable"] {
+    // Applications without a desktop file only say a name, more or less.
+    for name in [icon.clone(), icon.lower(), last_part(icon)] {
         let path = s.icons.find(name, px)
         if !path.is_empty() { return path }
     }
@@ -402,7 +433,7 @@ fn Shell.list_items(mut s: Shell) needs { Sys } {
     s.items = move out
 }
 fn Shell.start_app(mut s: Shell, id: str) needs { Sys, std.Unsafe } {
-    if xdg.app(id) is .Some(e) { kit.launch(e.command([]), e.dir) } else if after(id, "lunaria-") is .Some(own) { kit.launch(["lunaria-app", own], "") } else if xdg.app_of_window(id) is .Some(e) { kit.launch(e.command([]), e.dir) }
+    if xdg.app(id) is .Some(e) { kit.launch(e.command([]), e.dir) } else if after(id, "lunaria-") is .Some(own) { kit.launch([id.clone()], "") } else if xdg.app_of_window(id) is .Some(e) { kit.launch(e.command([]), e.dir) }
 }
 /// A click on a taskbar icon: start it, bring its window up, or put it away.
 fn Shell.click_item(mut s: Shell, mut u: kit.Ui, i: u64) needs { Sys, std.Unsafe } {
@@ -439,7 +470,10 @@ fn Shell.draw(mut s: Shell, mut u: kit.Ui, win: u32) needs { Sys, std.Unsafe } {
         .Bar => s.draw_bar(mut u, o.screen)
         .Catcher | .Dim => {
             u.open(.Stack, kit.Box { w: kit.FILL, h: kit.FILL, bg: if o.part == .Dim { kit.GLASS } else { 0 } })
-            if u.touch().pressed > 0 { s.goal = .None }
+            if u.touch().pressed > 0 {
+                s.goal = .None
+                s.preview = Preview {}
+            }
             u.shut()
         }
         .Main => match s.popup {
@@ -457,6 +491,6 @@ fn Shell.draw(mut s: Shell, mut u: kit.Ui, win: u32) needs { Sys, std.Unsafe } {
     }
 }
 fn wallpaper(u: kit.Ui) -> str needs { Sys } {
-    let own = env("LUNARIA_WALLPAPER")
+    let own = u.style.wallpaper.clone()
     if !own.is_empty() && exists(own) { own } else { "${u.assets()}/wallpapers/default.png" }
 }

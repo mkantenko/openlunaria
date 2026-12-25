@@ -1,0 +1,9 @@
+namespace clock
+
+pub fn main() -> u8 needs { std.sys.Host } { provide { std.Unsafe } { provide { kit.Sys } { provide { app.C } { run() } } } }
+fn run() -> u8 needs { app.Sys, std.Unsafe } {
+    if kit.drew_pictures() { return 0 }
+    let args = std.os.args()
+    clock(args.len() > 0 && args[0] == "--wait")
+    0
+}

@@ -1,0 +1,272 @@
+/// Settings: the frame, the list of pages, and what several pages share. The look is in `look.json`,
+/// what the compositor does in `compositor.toml`; the rest belongs to the system's own services.
+namespace settings
+
+/// Programs whose output is being waited for.
+@derive(Copy, Eq)
+enum Chore { Sound, SoundWatch, SoundSet, Wallpaper, Face, FaceSaved, Defaults, DefaultSet, Host }
+priv struct Errand { child: kit.Child, what: Chore, tag: u32, got: Vec<u8> }
+
+pub struct Setup {
+    win: u32 = 0
+    page: str = "Appearance"
+    /// Page opened from that page; "" for the page itself.
+    sub: str = ""
+    finding: bool = false
+    find: str = ""
+    /// The compositor's settings, as they are in the file.
+    conf: str = ""
+    /// Something that went wrong, for the user.
+    trouble: str = ""
+    errands: Vec<Errand>
+    next_tag: u32 = 100
+    system: dbus.Conn
+    asks: Map<u32, About>
+    net: Net
+    blue: Blue
+    power: PowerState
+    audio: Audio
+    screens: Screens
+    look: LookPage
+    more: More
+}
+
+const F_SYSTEM: u32 = 1
+const F_COMP: u32 = 2
+const T_NET: u32 = 1
+const T_BLUE: u32 = 2
+const T_BACK: u32 = 3
+const T_SCREENS: u32 = 4
+
+/// Name, icon, and words that find it.
+priv fn all_pages() -> Vec<(str, str, str)> {
+    [
+        ("Network", "iconoir-network-solid", "wifi wi-fi internet wired ethernet password ip address")
+        ("Bluetooth", "solar-bluetooth-bold", "headphones mouse keyboard devices pair")
+        ("Displays", "solar-monitor-bold", "screen monitor resolution scale size rotation refresh rate")
+        ("Sound", "iconoir-sound-min-solid", "volume speakers headphones microphone output input mute")
+        ("Power", "ic-baseline-power", "battery brightness screen off saver performance sleep")
+        ("Appearance", "ic-baseline-draw", "dark light mode accent colour color wallpaper background taskbar clock lock screen blur animations corners snapping border")
+        ("Apps", "tabler-apps-filled", "default browser mail music video pictures")
+        ("Notifications", "famicons-notifications", "do not disturb quiet")
+        ("Input Devices", "solar-keyboard-bold", "keyboard mouse touchpad layout language repeat mouse pointer speed scroll tap gestures")
+        ("Accounts", "mdi-accounts", "user picture password")
+        ("System Info", "akar-icons-info-fill", "about pc update reset version memory disk processor name")
+    ]
+}
+
+pub fn settings(args: Vec<str>) needs { app.Sys, dbus.C, std.Unsafe } {
+    // The toolkit follows the look in this folder, so it has to be there.
+    if (try std.sys.Fs.make_dir_all(app.own_dir("CONFIG"))).ok().is_none() { kit.log("settings can't be saved") }
+    let u = kit.Ui.new("lunaria-settings")
+    let s = Setup { errands: [], system: dbus.Conn.system(), asks: Map.new(), net: Net.new(), blue: Blue.new(), power: PowerState { profiles: [] }, audio: Audio { outs: [], ins: [] }, screens: Screens { list: [], inbuf: [], old: "" }, look: LookPage { groups: [] }, more: More.new() }
+    // `lunaria-settings displays` opens that page.
+    if args.len() > 0 { for (name, _, _) in all_pages() { if std.text.ascii_lower_str(name).starts_with(std.text.ascii_lower_str(args[0])) { s.page = name.clone() } } }
+    s.conf = app.read_text(conf_path())
+    s.listen_system()
+    s.enter(mut u)
+    s.win = u.window(kit.Window { title: "Settings", w: 1160, h: 760, min_w: 900, min_h: 490 })
+    while true {
+        s.settle(mut u)
+        match move u.next() {
+            .Draw { .. } => s.draw(mut u)
+            .Fd { tag, ready } => {
+                if tag == F_SYSTEM { s.heard_system(mut u) } else if tag == F_COMP { s.heard_comp(mut u) } else { s.errand_news(mut u, tag, ready) }
+                u.redraw(s.win)
+            }
+            .Timer { tag } => {
+                match tag {
+                    1 => s.ask_net()
+                    2 => s.ask_blue()
+                    3 => s.count_back(mut u)
+                    _ => s.ask_screens(mut u)
+                }
+                u.redraw(s.win)
+            }
+            .Outputs => s.ask_screens(mut u)
+            .Close { .. } | .Quit => {
+                s.leave(mut u)
+                let _ = s.system.flush()
+                for e in s.errands { if e.what == .SoundWatch { let _ = kit.C.kill(e.child.pid, 15) } }
+                return
+            }
+            _ => {}
+        }
+    }
+}
+/// Watches the bus for writing only while something waits to be sent.
+priv fn Setup.settle(mut s: Setup, mut u: kit.Ui) needs { app.Sys, dbus.C, std.Unsafe } {
+    if s.system.fd < 0 { return }
+    let more = s.system.flush()
+    u.watch(s.system.fd, F_SYSTEM, if more { 3 } else { 1 })
+}
+fn conf_path() -> str needs { std.sys.Env } { "${app.own_dir("CONFIG")}/compositor.toml" }
+
+/// Sets a value of the compositor, which notices by itself.
+fn Setup.set_conf(mut s: Setup, section: str, key: str, value: str) needs { app.Sys } {
+    // Someone may have edited the file meanwhile.
+    let now = app.read_text(conf_path())
+    if now.trim().is_empty() {
+        s.trouble = "The settings of the Lunaria desktop don’t exist yet. They are made when it first starts."
+        return
+    }
+    s.conf = conf_set(now, section, key, value)
+    if !app.save_text(conf_path(), s.conf) { s.trouble = "The setting could not be saved." }
+}
+fn Setup.conf_on(s: Setup, section: str, key: str) -> bool { conf_get(s.conf, section, key) != "false" }
+fn Setup.conf_num(s: Setup, section: str, key: str, usual: f64) -> f64 { std.num.parse_f64(conf_get(s.conf, section, key)) ?? usual }
+
+// ---- errands ----
+
+fn Setup.run(mut s: Setup, mut u: kit.Ui, what: Chore, argv: Vec<str>) needs { app.Sys, std.Unsafe } {
+    let child = kit.start(argv, [])
+    if child.pid == 0 { return }
+    s.next_tag += 1
+    u.watch(child.out, s.next_tag, 1)
+    s.errands.push(Errand { child, what, tag: s.next_tag, got: [] })
+}
+fn Setup.running(s: Setup, what: Chore) -> bool { s.errands.any({ e => e.what == what }) }
+priv fn Setup.errand_news(mut s: Setup, mut u: kit.Ui, tag: u32, ready: u32) needs { app.Sys, std.Unsafe } {
+    let .Some(i) = s.errands.find_index({ e => e.tag == tag }) else { return }
+    let more = kit.drain(s.errands[i].child.out, mut s.errands[i].got)
+    let what = s.errands[i].what
+    if more {
+        if what == .SoundWatch && !s.errands[i].got.is_empty() {
+            s.errands[i].got = []
+            s.ask_sound(mut u)
+        }
+        return
+    }
+    u.unwatch(s.errands[i].child.out)
+    let ok = kit.finish(s.errands[i].child) == 0
+    let text = std.text.from_utf8_lossy(s.errands[i].got)
+    let _ = try s.errands.remove(i)
+    match what {
+        .Sound => s.sound_came(mut u, text)
+        .SoundWatch => {}
+        .SoundSet => s.ask_sound(mut u)
+        .Wallpaper => if !text.trim().is_empty() { s.choose_wallpaper(mut u, text.trim().clone()) }
+        .Face => if !text.trim().is_empty() { s.run(mut u, .FaceSaved, ["cp", "--", text.trim().clone(), "${app.env("HOME")}/.face"]) }
+        .FaceSaved => s.face_saved(mut u, ok)
+        .Defaults => s.defaults_came(text)
+        .DefaultSet => s.ask_defaults(mut u)
+        .Host => s.host_set(ok)
+    }
+}
+
+// ---- going around ----
+
+/// Asks for what the page shows.
+fn Setup.enter(mut s: Setup, mut u: kit.Ui) needs { app.Sys, dbus.C, std.Unsafe } {
+    match s.page {
+        "Network" => s.enter_net()
+        "Bluetooth" => s.enter_blue()
+        "Displays" => s.ask_screens(mut u)
+        "Sound" => s.enter_sound(mut u)
+        "Power" => s.enter_power()
+        "Apps" => s.enter_apps(mut u)
+        _ => {}
+    }
+}
+fn Setup.leave(mut s: Setup, mut u: kit.Ui) needs { app.Sys, dbus.C, std.Unsafe } { if s.page == "Bluetooth" { s.leave_blue() } }
+fn Setup.go(mut s: Setup, mut u: kit.Ui, page: str, sub: str) needs { app.Sys, dbus.C, std.Unsafe } {
+    s.sub = sub.clone()
+    if page == s.page { return }
+    s.leave(mut u)
+    s.page = page.clone()
+    s.conf = app.read_text(conf_path())
+    s.enter(mut u)
+}
+
+priv fn Setup.draw(mut s: Setup, mut u: kit.Ui) needs { app.Sys, dbus.C, std.Unsafe } {
+    u.window_frame({ mut u =>
+        u.sidebar_of(256.0, { mut u => s.draw_side(mut u) })
+        u.panel({ mut u =>
+            u.title_bar({ mut u =>
+                if !s.sub.is_empty() { u.pill({ mut u => if u.icon_button("weui-back-filled", 22.0) || u.pressed(kit.KEY_ESCAPE, false) { s.sub = "" } }) } else { u.space(kit.Box { w: 8.0 }) }
+                u.bar_title(if s.sub.is_empty() { s.page } else { s.sub }, .Start)
+            })
+            u.scroll("page ${s.page} ${s.sub}", kit.Box { w: kit.FILL, h: kit.FILL, pad: kit.Pad { l: 26.0, t: 6.0, r: 26.0, b: 26.0 }, gap: 11.0 }, { mut u => s.draw_page(mut u) })
+        })
+    })
+    s.draw_dialogs(mut u)
+    let trouble = s.trouble.clone()
+    if !trouble.is_empty() {
+        if u.dialog("That didn’t work", trouble, 460.0, { mut u => if ends(mut u, "", "OK", .Primary) == 2 { s.trouble = "" } }) { s.trouble = "" }
+    }
+}
+/// The buttons at the end of a dialog: 1 for the first, 2 for the second, which Enter presses too.
+fn ends(mut u: kit.Ui, no: str, yes: str, look: kit.Look) -> u64 {
+    let out: u64 = 0
+    u.row(kit.Box { w: kit.FILL, main: .End, gap: 12.0 }, { mut u =>
+        if !no.is_empty() && u.button(no, .Neutral) { out = 1 }
+        if u.button(yes, look) { out = 2 }
+    })
+    if u.pressed(kit.KEY_ENTER, false) { out = 2 }
+    out
+}
+priv fn Setup.draw_side(mut s: Setup, mut u: kit.Ui) needs { app.Sys, dbus.C, std.Unsafe } {
+    u.row(kit.Box { w: kit.FILL, h: 44.0, pad: kit.Pad { l: 3.0 }, gap: 8.0, cross: .Center }, { mut u =>
+        if u.icon_button(if s.finding { "weui-back-filled" } else { "iconamoon-search-bold" }, 22.0) {
+            s.finding = !s.finding
+            s.find = ""
+        }
+        if s.finding { let _ = u.field("find", mut s.find, kit.Field { hint: "Search", focus: true, bare: true, size: kit.T_LABEL }) } else { u.text("Settings", kit.Font { size: kit.T_BODY, weight: kit.STRONG, w: kit.FILL }) }
+        if s.finding && u.pressed(kit.KEY_ESCAPE, false) {
+            s.finding = false
+            s.find = ""
+        }
+    })
+    u.space(kit.Box { h: 6.0 })
+    let want = std.text.ascii_lower_str(s.find.trim())
+    u.scroll("pages", kit.Box { w: kit.FILL, h: kit.FILL, gap: 9.0 }, { mut u =>
+        let any = false
+        for (name, icon, words) in all_pages() {
+            if !want.is_empty() && !std.text.ascii_lower_str(name).contains(want) && !words.contains(want) { continue }
+            any = true
+            if u.side_item(name, icon, 0, s.page == name) { s.go(mut u, name, "") }
+        }
+        if !any { u.text("Nothing found", kit.Font { color: kit.TEXT_MUTED }) }
+    })
+}
+priv fn Setup.draw_page(mut s: Setup, mut u: kit.Ui) needs { app.Sys, dbus.C, std.Unsafe } {
+    match s.page {
+        "Network" => s.draw_net(mut u)
+        "Bluetooth" => s.draw_blue(mut u)
+        "Displays" => s.draw_screens(mut u)
+        "Sound" => s.draw_sound(mut u)
+        "Power" => s.draw_power(mut u)
+        "Appearance" => match s.sub {
+            "Taskbar" => s.draw_taskbar(mut u)
+            "Lock Screen" => s.draw_lock_page(mut u)
+            "Additional Settings" => s.draw_effects(mut u)
+            _ => s.draw_look(mut u)
+        }
+        "Apps" => s.draw_apps(mut u)
+        "Notifications" => s.draw_quiet(mut u)
+        "Input Devices" => s.draw_input(mut u)
+        "Accounts" => s.draw_account(mut u)
+        _ => if s.sub == "About PC" { s.draw_about(mut u) } else { s.draw_system(mut u) }
+    }
+}
+priv fn Setup.draw_dialogs(mut s: Setup, mut u: kit.Ui) needs { app.Sys, dbus.C, std.Unsafe } {
+    match s.page {
+        "Network" => s.net_dialogs(mut u)
+        "Bluetooth" => s.blue_dialogs(mut u)
+        "Displays" => s.screen_dialogs(mut u)
+        "Input Devices" => s.input_dialogs(mut u)
+        "System Info" => s.system_dialogs(mut u)
+        _ => {}
+    }
+}
+/// A line of text over a group of rows.
+fn heading(mut u: kit.Ui, text: str) { u.row(kit.Box { w: kit.FILL, pad: kit.Pad { t: 10.0 } }, { mut u => u.text(text, kit.Font { w: kit.FILL }) }) }
+fn note(mut u: kit.Ui, text: str) { u.text(text, kit.Font { size: 16.0, color: kit.TEXT_MUTED, w: kit.FILL, lines: 0 }) }
+/// A row that opens another page.
+fn way(mut u: kit.Ui, title: str, about: str, icon: str) -> bool { u.item(title, about, icon, false, { mut u => u.icon("lucide-chevron-right", 22.0, kit.TEXT_MUTED) }) }
+/// A row with a switch; the answer is true when it was flipped, and `on` its new state.
+fn switch(mut u: kit.Ui, title: str, about: str, icon: str, mut on: bool) -> bool {
+    let hit = false
+    u.line(title, about, icon, { mut u => hit = u.toggle("on", mut on) })
+    hit
+}

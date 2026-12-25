@@ -1,0 +1,60 @@
+/// Style sheets inside drawings. The svg package reads attributes only, and icon themes keep their
+/// colours in classes; without them everything comes out black.
+namespace kit
+
+/// `text` with the rules of its `<style>` elements written into the elements that have the classes.
+fn inline_css(text: str) -> str {
+    let rules: Map<str, str> = Map.new()
+    let parts = text.split("<")
+    for p in parts { if p.starts_with("style") { read_rules(p, mut rules) } }
+    if rules.is_empty() { return text.clone() }
+    let out = std.bytes.Bytes.new()
+    for i in 0..parts.len() {
+        if i > 0 { out.push_byte('<') }
+        let p = parts[i]
+        let own = ""
+        if attribute(p, "class") is .Some((from, to)) {
+            let names = p[from..to].clone()
+            for name in names.split(" ") { if rules.get_view(name) is .Some(r) { own = "$own$r" } }
+        }
+        if own.is_empty() { out.push_str(p) } else if attribute(p, "style") is .Some((from, _)) {
+            // What the element says itself comes last and wins.
+            out.push_str("${p[0..from]}$own${p[from..p.len()]}")
+        } else if attribute(p, "class") is .Some((_, to)) { out.push_str("${p[0..to + 1]} style=\"$own\"${p[to + 1..p.len()]}") }
+    }
+    std.text.from_utf8_lossy(out)
+}
+/// Where the value of an attribute starts and ends in `<tag ..>`.
+priv fn attribute(tag: str, name: str) -> Option<(u64, u64)> {
+    let end = tag.find(">") ?? tag.len()
+    let n = name.len()
+    for i in 1..end {
+        if i + n + 2 > end { break }
+        if tag.byte(i - 1) > ' ' || tag.byte(i + n) != '=' || !tag.is_char_boundary(i) || !tag.is_char_boundary(i + n) || tag[i..i + n] != name { continue }
+        let quote = tag.byte(i + n + 1)
+        let from = i + n + 2
+        for k in from..end { if tag.byte(k) == quote { return .Some((from, k)) } }
+    }
+    .None
+}
+/// `.a, .b { fill: red }`: only plain classes, which is all that icons use.
+priv fn read_rules(sheet: str, mut rules: Map<str, str>) {
+    let from = (sheet.find(">") ?? 0) + 1
+    if from > sheet.len() { return }
+    let all = sheet[from..sheet.len()].clone()
+    for rule in all.split("}") {
+        let half = rule.split("{")
+        if half.len() != 2 { continue }
+        let what = half[1].replace("\n", " ").replace("\"", "'").trim()
+        if what.ends_with(";") { what = what[0..what.len() - 1].clone() }
+        for name in half[0].split(",") { 
+            let k = name.trim()
+            if k.starts_with(".") { rules.insert(k[1..k.len()].clone(), "${rules.lookup(k[1..k.len()]) ?? ""}$what;") }
+         }
+    }
+}
+test "classes become styles, and an element's own style wins" {
+    let got = inline_css("<svg><style type=\"text/css\">.a{fill:red;}\n .b, .c { stroke:blue }</style><path class=\"a c\" d=\"M0 0\"/><g style=\"fill:green\" class=\"a\"><path class=\"d\"/></g></svg>")
+    assert got.contains("<path class=\"a c\" style=\"fill:red;stroke:blue;\" d=\"M0 0\"/>")
+    assert got.contains("<g style=\"fill:red;fill:green\" class=\"a\"><path class=\"d\"/>")
+}

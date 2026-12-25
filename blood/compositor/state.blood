@@ -329,6 +329,8 @@ pub struct Output {
     mm_w: i32 = 0
     mm_h: i32 = 0
     enabled: bool = true
+    /// The settings file says something about it.
+    ruled: bool = false
     /// Powered; off while idle.
     on: bool = true
     /// Logical rectangle left over by panels.
@@ -346,6 +348,8 @@ pub struct Output {
     feedback: Vec<Res>
     /// When the next repaint should start (0: as soon as possible).
     due: u64 = 0
+    /// How long after a refresh to start on the next frame; the more the last one repainted, the sooner.
+    wait: u64 = 0
     last_present: u64 = 0
     frame_seq: u64 = 0
     /// The last painted frame showed the lock screen.
@@ -662,6 +666,7 @@ pub struct Comp {
     seat: Seat
     cfg: Config
     cfg_mtime: u64 = 0
+    dark: bool = false
     binds: Vec<Bind>
     layouts: Vec<str>
     layout: u32 = 0

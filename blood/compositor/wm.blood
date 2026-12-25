@@ -4,7 +4,7 @@
 /// A window's `x`, `y` is the top-left of its content. Its frame adds the titlebar on top.
 namespace lunaria
 
-pub const TITLE_H: i32 = 56
+pub const TITLE_H: i32 = 36
 
 // ---- outputs ----
 
@@ -236,6 +236,34 @@ priv fn move_to(mut c: Comp, w: u32, r: Rect) {
     c.windows.items[i].move_y = r.y
 }
 
+/// Whether an application only works at one size.
+fn one_size(c: Comp, w: u32) -> bool {
+    let i = ix(w)
+    c.windows.items[i].max_w > 0 && c.windows.items[i].max_w == c.windows.items[i].min_w && c.windows.items[i].max_h == c.windows.items[i].min_h
+}
+/// Makes a tile large enough for its window, growing away from the edge of the screen it is on.
+priv fn roomy(c: Comp, w: u32, r: Rect, u: Rect) -> Rect {
+    let i = ix(w)
+    let top = if titled(c, w) { TITLE_H } else { 0 }
+    let nw = imin(imax(r.w, c.windows.items[i].min_w), u.w)
+    let nh = imin(imax(r.h, c.windows.items[i].min_h + top), u.h)
+    Rect { x: if r.x > u.x { u.x + u.w - nw } else { r.x }, y: if r.y > u.y { u.y + u.h - nh } else { r.y }, w: nw, h: nh }
+}
+
+/// Brings a floating window back into `u`, smaller if it has to be, after the screen changed.
+priv fn fit_in(mut c: Comp, w: u32, u: Rect) {
+    let i = ix(w)
+    let f = frame_rect(c, w)
+    let r = content_rect(c, w)
+    let top = if titled(c, w) { TITLE_H } else { 0 }
+    let fixed = one_size(c, w)
+    let nw = if fixed { r.w } else { imin(r.w, imax(u.w, c.windows.items[i].min_w)) }
+    let nh = if fixed { r.h } else { imin(r.h, imax(u.h - top, c.windows.items[i].min_h)) }
+    let (x, y) = clamp_into(f.x, f.y, nw, nh + top, u)
+    if x == f.x && y == f.y && nw == r.w && nh == r.h { return }
+    move_to(mut c, w, Rect { x, y: y + top, w: nw, h: nh })
+}
+
 /// Applies whatever maximize, fullscreen, snap or none of them means for size and position.
 pub fn settle(mut c: Comp, w: u32) {
     let i = ix(w)
@@ -255,7 +283,7 @@ pub fn settle(mut c: Comp, w: u32) {
     } else if c.windows.items[i].maximized {
         move_to(mut c, w, fill_area(c, w, usable(c, o)))
     } else if !(c.windows.items[i].snap is .None) {
-        move_to(mut c, w, fill_area(c, w, snap_area(usable(c, o), c.windows.items[i].snap)))
+        move_to(mut c, w, fill_area(c, w, roomy(c, w, snap_area(usable(c, o), c.windows.items[i].snap), usable(c, o))))
     } else if c.windows.items[i].restore is .Some(r) {
         c.windows.items[i].restore = .None
         let u = usable(c, o)
@@ -280,7 +308,7 @@ priv fn keep_place(mut c: Comp, w: u32) {
 
 pub fn set_maximized(mut c: Comp, w: u32, on: bool) {
     let i = ix(w)
-    if c.windows.items[i].maximized == on {
+    if c.windows.items[i].maximized == on || on && one_size(c, w) {
         // Clients wait for an answer even when nothing changes.
         if c.windows.items[i].sent_any { configure(mut c, w, true) }
         return
@@ -304,6 +332,7 @@ pub fn set_fullscreen(mut c: Comp, w: u32, on: bool, out: u32) {
 }
 pub fn set_snap(mut c: Comp, w: u32, s: Snap) {
     let i = ix(w)
+    if one_size(c, w) { return }
     keep_place(mut c, w)
     c.windows.items[i].maximized = false
     c.windows.items[i].snap = s
@@ -552,7 +581,8 @@ pub fn arrange(mut c: Comp, o: u32) {
     c.outputs.items[ix(o)].usable = free
     for w in c.windows.all() {
         let i = ix(w)
-        if c.windows.items[i].out == o && c.windows.items[i].placed && !c.windows.items[i].fullscreen && (c.windows.items[i].maximized || !(c.windows.items[i].snap is .None)) { settle(mut c, w) }
+        if c.windows.items[i].out != o || !c.windows.items[i].placed || c.windows.items[i].fullscreen { continue }
+        if c.windows.items[i].maximized || !(c.windows.items[i].snap is .None) { settle(mut c, w) } else { fit_in(mut c, w, free) }
     }
 }
 

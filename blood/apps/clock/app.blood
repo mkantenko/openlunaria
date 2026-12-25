@@ -1,0 +1,685 @@
+/// World clock, alarms, stopwatch and timers.
+///
+/// While an alarm or a timer is waiting the program stays, without a window. A second start only
+/// asks the first one to show itself.
+namespace clock
+
+@derive(std.Json)
+priv struct City { name: str, zone: str }
+@derive(std.Json)
+priv struct Alarm {
+    /// Minutes after midnight.
+    at: i64
+    /// One bit for each day it repeats on, Monday first; 0 rings once.
+    days: u32
+    on: bool
+    label: str
+    /// Rings again at this second, after a snooze.
+    again: i64
+}
+@derive(std.Json)
+priv struct Timer {
+    label: str
+    /// All in milliseconds; `ends` is wall time, 0 while it is paused.
+    total: i64
+    left: i64
+    ends: i64
+}
+@derive(std.Json)
+priv struct Saved { cities: Vec<City>, alarms: Vec<Alarm>, timers: Vec<Timer> }
+
+@derive(Copy, Eq)
+priv enum Form { None, City, Alarm, Timer }
+
+priv struct Clock {
+    s: Saved
+    /// The TZ variable this program was started with.
+    home: str
+    page: u64 = 0
+    edit: bool = false
+    win: u32 = 0
+    wake: i32
+    door: i32
+    /// Offsets of the local zone and the cities, good for the minute `fresh`.
+    here: i64 = 0
+    offsets: Vec<i64>
+    fresh: i64 = -1
+    /// The second the wake-up is set for.
+    next_due: i64 = 0
+    // stopwatch: running since, and the time before that
+    since: u64 = 0
+    sum: u64 = 0
+    laps: Vec<u64>
+    // the form that is open; `row` is the alarm being changed, -1 a new one
+    form: Form = .None
+    row: i64 = -1
+    find: str = ""
+    zones: Vec<City>
+    a: i64 = 0
+    b: i64 = 0
+    c: i64 = 0
+    days: u32 = 0
+    label: str = ""
+    // what is ringing; `bell` is the alarm, -1 for a timer
+    ring: str = ""
+    bell: i64 = -1
+    plays: u32 = 0
+    sound: kit.Child = kit.Child {}
+}
+
+priv const TICK: u32 = 1
+priv const WAKE: u32 = 2
+priv const DOOR: u32 = 3
+priv const SOUND: u32 = 4
+priv const DAY: i64 = 86400
+priv const BELL: str = "/usr/share/sounds/freedesktop/stereo/alarm-clock-elapsed.oga"
+
+pub fn clock(quiet: bool) needs { app.Sys, std.Unsafe } {
+    let door = open_door(quiet)
+    if door < 0 { return }
+    // TFD_NONBLOCK | TFD_CLOEXEC, on the wall clock, so it also fires on time after a suspend.
+    let c = Clock { s: load_clock(), home: app.env("TZ"), wake: app.C.timerfd_create(0, 0x80800), door, offsets: [], laps: [], zones: [] }
+    let u = kit.Ui.new("lunaria-clock")
+    u.watch(c.wake, WAKE, 1)
+    u.watch(door, DOOR, 1)
+    c.check(mut u)
+    if !quiet { c.open(mut u) }
+    while c.win != 0 || c.waits() { match move u.next() {
+        .Draw { .. } => c.draw(mut u)
+        .Close { .. } => {
+            u.close(c.win)
+            c.win = 0
+            c.hush(mut u)
+        }
+        .Timer { .. } => u.redraw_all()
+        .Fd { tag, ready } => {
+            let some: Vec<u8> = []
+            if tag == SOUND {
+                if !kit.drain(c.sound.out, mut some) || ready & 4 != 0 { c.next_ring(mut u) }
+            } else if tag == WAKE {
+                let _ = kit.drain(c.wake, mut some)
+                c.check(mut u)
+            } else {
+                let _ = kit.drain(door, mut some)
+                c.open(mut u)
+            }
+        }
+        .Quit => return
+        _ => {}
+    } }
+}
+
+/// A pipe with a name: whoever locks it is the clock, everyone else knocks on it. -1 after knocking.
+priv fn open_door(quiet: bool) -> i32 needs { app.Sys } {
+    let path = "${app.env("XDG_RUNTIME_DIR")}/lunaria-clock"
+    provide { std.mem.Arena } { try { let _ = app.C.mkfifo(std.ffi.CStr.from_str(path)?, 0x180) } catch { std.Malformed { .. } => kit.log("bad path $path") } }
+    // O_RDWR | O_NONBLOCK
+    let fd = kit.open_path(path, 0x802)
+    if fd < 0 { return -1 }
+    // LOCK_EX | LOCK_NB
+    if app.C.flock(fd, 6) == 0 { return fd }
+    if !quiet { let _ = kit.C.write(fd, "!") }
+    let _ = kit.C.close(fd)
+    -1
+}
+priv fn clock_file() -> str needs { std.sys.Env } { "${app.own_dir("CONFIG")}/clock.json" }
+priv fn load_clock() -> Saved needs { app.Sys } {
+    let text = app.read_text(clock_file())
+    let first = Saved { alarms: [], timers: [], cities: [
+        City { name: "Istanbul", zone: "Europe/Istanbul" }, City { name: "Los Angeles", zone: "America/Los_Angeles" }
+        City { name: "Tokyo", zone: "Asia/Tokyo" }, City { name: "London", zone: "Europe/London" }
+    ] }
+    if text.is_empty() { return first }
+    try { std.json.decode<Saved>(text)? } catch { std.json.Bad { .. } => {
+        // Kept aside rather than overwritten.
+        kit.log("clock.json is damaged; it is now clock.json.bad")
+        let _ = app.save_text("${clock_file()}.bad", text)
+        first
+    } }
+}
+priv fn Clock.save(mut c: Clock) needs { app.Sys, std.Unsafe } {
+    let _ = app.save_text(clock_file(), std.json.encode(c.s))
+    c.set_wake()
+}
+
+// ---- waiting and ringing ----
+
+/// The next second after `now` at which an alarm rings; 0 when it is off.
+priv fn due(a: Alarm, now: i64, offset: i64) -> i64 {
+    if a.again > 0 { return a.again }
+    if !a.on { return 0 }
+    let today = (now + offset) / DAY
+    for d in 0..8i64 {
+        // 1970 began on a Thursday.
+        let weekday = (today + d + 3) % 7
+        let at = (today + d) * DAY + a.at * 60 - offset
+        if at > now && (a.days == 0 || a.days >> weekday.to_u32() & 1 == 1) { return at }
+    }
+    0
+}
+/// The second when something rings next, 0 for never.
+priv fn Clock.soonest(c: Clock, now: i64) -> i64 {
+    let first: i64 = 0
+    for a in c.s.alarms {
+        let at = due(a, now, c.here)
+        if at > 0 && (first == 0 || at < first) { first = at }
+    }
+    for t in c.s.timers { if t.ends > 0 {
+        let at = (t.ends + 999) / 1000
+        if first == 0 || at < first { first = at }
+    } }
+    first
+}
+priv fn Clock.waits(c: Clock) -> bool needs { app.C } { c.since != 0 || c.soonest(app.C.time(0)) > 0 }
+priv fn Clock.set_wake(mut c: Clock) needs { app.Sys, std.Unsafe } {
+    let now = app.C.time(0)
+    c.here = app.zone_offset("", c.home, now)
+    let at = c.soonest(now)
+    c.next_due = at
+    let spec: [i64; 4] = [0, 0, at, 0]
+    // TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET: setting the clock wakes us too.
+    let _ = app.C.timerfd_settime(c.wake, 3, spec, 0)
+}
+/// Rings what is due and sleeps until the next.
+priv fn Clock.check(mut c: Clock, mut u: kit.Ui) needs { app.Sys, std.Unsafe } {
+    let now = app.C.time(0)
+    let late = c.next_due
+    let changed = false
+    for i in 0..c.s.timers.len() { if c.s.timers[i].ends > 0 && c.s.timers[i].ends <= now * 1000 + 999 {
+        c.s.timers[i].ends = 0
+        c.s.timers[i].left = c.s.timers[i].total
+        c.start_ring(mut u, if c.s.timers[i].label.is_empty() { "Time is up" } else { c.s.timers[i].label.clone() }, -1)
+        changed = true
+    } }
+    // An alarm is due when its time lies between the last look and now. Older than ten minutes is too late.
+    if late > 0 && late <= now {
+        for i in 0..c.s.alarms.len() {
+            if due(c.s.alarms[i], late - 1, c.here) != late { continue }
+            c.s.alarms[i].again = 0
+            if c.s.alarms[i].days == 0 { c.s.alarms[i].on = false }
+            if now - late < 600 { c.start_ring(mut u, if c.s.alarms[i].label.is_empty() { "Alarm" } else { c.s.alarms[i].label.clone() }, i.to_i64()) }
+            changed = true
+        }
+    }
+    if changed { c.save() } else { c.set_wake() }
+    u.redraw_all()
+}
+priv fn Clock.start_ring(mut c: Clock, mut u: kit.Ui, title: str, bell: i64) needs { app.Sys, std.Unsafe } {
+    c.ring = title.clone()
+    c.bell = bell
+    c.plays = 0
+    // A window that is behind others or minimized can't come forward by itself; a new one can.
+    if c.win == 0 || !u.is_active(c.win) { c.open(mut u) }
+    if c.sound.pid == 0 { c.next_ring(mut u) }
+}
+priv fn Clock.next_ring(mut c: Clock, mut u: kit.Ui) needs { app.Sys, std.Unsafe } {
+    if c.sound.pid > 0 {
+        u.unwatch(c.sound.out)
+        let _ = kit.finish(c.sound)
+        c.sound = kit.Child {}
+    }
+    c.plays += 1
+    // About five minutes.
+    if c.ring.is_empty() || c.plays > 200 { return }
+    c.sound = kit.start(["pw-play", BELL], [])
+    if c.sound.pid > 0 { u.watch(c.sound.out, SOUND, 1) }
+}
+priv fn Clock.hush(mut c: Clock, mut u: kit.Ui) needs { app.Sys, std.Unsafe } {
+    c.ring = ""
+    if c.sound.pid > 0 {
+        let _ = kit.C.kill(c.sound.pid, 15)
+        c.next_ring(mut u)
+    }
+    if c.win != 0 { u.redraw(c.win) }
+}
+priv fn Clock.open(mut c: Clock, mut u: kit.Ui) needs { app.Sys } {
+    if c.win != 0 { u.close(c.win) }
+    c.win = u.window(kit.Window { title: "Clock", w: 826, h: 585, min_w: 640, min_h: 420 })
+}
+
+// ---- the window ----
+
+/// "05:09", or "1:05:09" from an hour on.
+priv fn span(secs: i64) -> str { if secs >= 3600 { "${secs / 3600}:${app.two(secs / 60 % 60)}:${app.two(secs % 60)}" } else { "${app.two(secs / 60)}:${app.two(secs % 60)}" } }
+priv fn hhmm(minutes: i64) -> str { "${app.two(minutes / 60)}:${app.two(minutes % 60)}" }
+priv fn repeats(days: u32) -> str {
+    if days == 0 { return "Does not repeat" }
+    if days == 127 { return "Repeats every day" }
+    if days == 31 { return "Repeats every weekday" }
+    if days == 96 { return "Repeats every weekend" }
+    let names = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+    let on = ""
+    for i in 0..7u64 { if days >> i.to_u32() & 1 == 1 {
+        if !on.is_empty() { on.push(", ") }
+        on.push(names[i])
+    } }
+    "Repeats on $on"
+}
+
+priv fn Clock.draw(mut c: Clock, mut u: kit.Ui) needs { app.Sys, std.Unsafe } {
+    let now = app.wall_ms()
+    if c.fresh != now / 60000 {
+        c.fresh = now / 60000
+        c.here = app.zone_offset("", c.home, now / 1000)
+        c.offsets = [app.zone_offset(x.zone, c.home, now / 1000) for x in c.s.cities]
+    }
+    u.window_frame({ mut u =>
+        u.sidebar({ mut u =>
+            u.row(kit.Box { h: kit.TITLE_BAR, pad: kit.pad2(9.0, 0.0), cross: .Center }, { mut u => u.text("Clock", kit.Font { size: kit.T_TITLE, weight: kit.STRONG }) })
+            u.space(kit.Box { h: 8.0 })
+            let names = ["World Clock", "Alarms", "Stopwatch", "Timers"]
+            let icons = ["lucide-globe-2", "lucide-alarm-clock", "lucide-timer", "lucide-hourglass"]
+            for i in 0..4u64 { if u.side_item(names[i], icons[i], 0, c.page == i) {
+                c.page = i
+                c.edit = false
+            } }
+        })
+        u.panel({ mut u =>
+            u.title_bar({ mut u =>
+                if c.page != 2 { u.pill({ mut u =>
+                    if u.icon_button("lucide-plus", 26.0) { c.new_form(now) }
+                    let any = match c.page { 0 => c.s.cities.len(), 1 => c.s.alarms.len(), _ => c.s.timers.len() } > 0
+                    if any && u.icon_button_in("lucide-edit-2", 20.0, c.edit) { c.edit = !c.edit }
+                    if !any { c.edit = false }
+                }) }
+                u.spring()
+            })
+            u.keyed("page${c.page}")
+            u.col(kit.Box { w: kit.FILL, h: kit.FILL }, { mut u => match c.page {
+                0 => c.world(mut u, now)
+                1 => c.alarms(mut u)
+                2 => c.stopwatch(mut u)
+                _ => c.timers(mut u, now)
+            } })
+        })
+    })
+    if !c.ring.is_empty() { c.show_ring(mut u, now) } else if !(c.form is .None) { c.show_form(mut u, now) }
+}
+/// Draws again in `ms`.
+priv fn soon(mut u: kit.Ui, ms: i64) needs { app.Sys } { u.timer(TICK, u.now + std.num.max(ms, 1).to_u64() * app.MS) }
+/// The red button that shows while a list is being edited.
+priv fn removes(mut u: kit.Ui) -> bool { u.icon_button("lucide-trash-2", 20.0) }
+
+priv fn Clock.world(mut c: Clock, mut u: kit.Ui, now: i64) needs { app.Sys, std.Unsafe } {
+    soon(mut u, 1000 - now % 1000)
+    let secs = now / 1000
+    let t = app.civil(secs, c.here)
+    let soft = kit.Font { size: 15.0, color: kit.TEXT_MUTED }
+    u.col(kit.Box { w: kit.FILL, cross: .Center, pad: kit.Pad { t: 4.0, b: 14.0 } }, { mut u =>
+        u.text(app.long_date(t), soft)
+        u.text(std.time.format_civil(t, "%H:%M:%S"), kit.Font { size: 56.0 })
+    })
+    u.scroll("cities", kit.Box { w: kit.FILL, pad: kit.Pad { l: 15.0, t: 4.0, r: 15.0, b: 15.0 }, gap: 8.0 }, { mut u =>
+        let gone: i64 = -1
+        for i in 0..c.s.cities.len() {
+            u.keyed(c.s.cities[i].zone)
+            u.open_card(kit.Box { w: kit.FILL, h: 101.0, pad: kit.pad2(16.0, 8.0) })
+            u.row(kit.Box { w: kit.FILL, h: kit.FILL, cross: .Center }, { mut u =>
+                u.col(kit.Box { w: kit.FILL }, { mut u =>
+                    let there = app.civil(secs, c.offsets[i])
+                    let ahead = c.offsets[i] - c.here
+                    let mins = (ahead / 60).abs()
+                    let by = "${if ahead == 0 { "±" } else if ahead > 0 { "+" } else { "−" }}${mins / 60}${if mins % 60 == 0 { "" } else { ":${app.two(mins % 60)}" }}hr"
+                    u.text(c.s.cities[i].name, soft)
+                    u.text(std.time.format_civil(there, "%H:%M"), kit.Font { size: 32.0, line: 40.0 })
+                    u.text("${app.long_date(there)} ($by)", soft)
+                })
+                if c.edit && removes(mut u) { gone = i.to_i64() }
+            })
+            u.shut()
+        }
+        if gone >= 0 {
+            let _ = try c.s.cities.remove(gone.to_u64())
+            c.fresh = -1
+            c.save()
+            u.redraw(c.win)
+        }
+    })
+}
+
+priv fn empty_note(mut u: kit.Ui, text: str) {
+    u.col(kit.Box { w: kit.FILL, h: kit.FILL, main: .Center, cross: .Center, pad: kit.Pad { b: 50.0 } }, { mut u => u.text(text, kit.Font { size: 19.0, color: kit.TEXT_MUTED, lines: 0, align: .Center, w: 340.0 }) })
+}
+
+priv fn Clock.alarms(mut c: Clock, mut u: kit.Ui) needs { app.Sys, std.Unsafe } {
+    if c.s.alarms.is_empty() {
+        empty_note(mut u, "Nothing here to be seen. Create an Alarm to fill this space.")
+        return
+    }
+    u.scroll("alarms", kit.Box { w: kit.FILL, pad: kit.Pad { l: 15.0, t: 4.0, r: 15.0, b: 15.0 }, gap: 8.0 }, { mut u =>
+        let gone: i64 = -1
+        for i in 0..c.s.alarms.len() {
+            u.keyed("alarm$i")
+            u.open_card(kit.Box { w: kit.FILL, h: 85.0, pad: kit.pad2(16.0, 0.0) })
+            if u.touch_as(true, false).clicked { c.change_alarm(i) }
+            u.row(kit.Box { w: kit.FILL, h: kit.FILL, cross: .Center, gap: 12.0 }, { mut u =>
+                u.col(kit.Box { w: kit.FILL }, { mut u =>
+                    u.text(hhmm(c.s.alarms[i].at), kit.Font { size: 32.0, line: 40.0, color: if c.s.alarms[i].on { kit.TEXT } else { kit.TEXT_MUTED } })
+                    let label = c.s.alarms[i].label.clone()
+                    let note = repeats(c.s.alarms[i].days)
+                    u.text(if label.is_empty() { note } else { "$label · $note" }, kit.Font { size: 15.0, color: kit.TEXT_MUTED, w: kit.FILL })
+                })
+                if c.edit { if removes(mut u) { gone = i.to_i64() } } else if u.toggle("on", mut c.s.alarms[i].on) {
+                    c.s.alarms[i].again = 0
+                    c.save()
+                }
+            })
+            u.shut()
+        }
+        if gone >= 0 {
+            let _ = try c.s.alarms.remove(gone.to_u64())
+            c.save()
+            u.redraw(c.win)
+        }
+    })
+}
+
+priv fn Clock.stopwatch(mut c: Clock, mut u: kit.Ui) needs { app.Sys, std.Unsafe } {
+    if c.since != 0 { soon(mut u, 30) }
+    let ns = c.sum + (if c.since != 0 { u.now.saturating_sub(c.since) } else { 0 })
+    let ms = (ns / app.MS).to_i64()
+    u.col(kit.Box { w: kit.FILL, cross: .Center }, { mut u =>
+        // In a low window the laps matter more than the dial.
+        if c.laps.is_empty() || u.size(c.win).1 >= 520.0 { u.stack_of(kit.Box { w: 210.0, h: 219.0 }, { mut u =>
+            u.image("${u.assets()}/apps/clock/stopwatch-dial.svg", kit.Box { w: 210.0, h: 219.0 }, .Contain, 0)
+            u.stack_of(kit.Box { w: 210.0, h: 219.0 }, { mut u =>
+                let (x, y) = (105.0f64, 113.6f64)
+                // Minutes, then seconds.
+                for (turn, len, wide) in [(ms.to_f64() / 3600000.0, 44.0f64, 3.0f64), (ms.to_f64() / 60000.0, 72.0, 1.8)] {
+                    let a = turn.fract() * 2.0 * std.f64.PI
+                    u.draw_line(x, y, x + a.sin() * len, y - a.cos() * len, wide, if wide > 2.0 { 0x590a1a28 } else { 0xb30a1a28 })
+                }
+                u.draw_rect(kit.Area { x: x - 5.3, y: y - 5.3, w: 10.6, h: 10.6 }, 5.3, 0xff0a1a28, 0xff0a1a28)
+                u.draw_rect(kit.Area { x: x - 3.8, y: y - 3.8, w: 7.6, h: 7.6 }, 3.8, 0xfff2fbff, 0xfff2fbff)
+            })
+        }) }
+        u.row(kit.Box { h: 78.0, cross: .Center }, { mut u =>
+            let secs = ms / 1000
+            digits(mut u, span(secs), kit.TEXT)
+            digits(mut u, ":${app.two(ms / 10 % 100)}", kit.TEXT_MUTED)
+        })
+    })
+    u.scroll("laps", kit.Box { w: kit.FILL, pad: kit.pad2(15.0, 4.0), gap: 6.0 }, { mut u =>
+        for r in 0..c.laps.len() {
+            let i = c.laps.len() - 1 - r
+            let one = c.laps[i] - (if i > 0 { c.laps[i - 1] } else { 0 })
+            u.row(kit.Box { w: kit.FILL, h: 30.0, cross: .Center, pad: kit.pad2(10.0, 0.0) }, { mut u =>
+                u.text("Lap ${i + 1}", kit.Font { size: 15.0, color: kit.TEXT_MUTED, w: kit.FILL })
+                for v in [one, c.laps[i]] { u.text("${span((v / app.MS / 1000).to_i64())}.${app.two((v / app.MS / 10 % 100).to_i64())}", kit.Font { size: 15.0, w: 110.0, align: .End }) }
+            })
+        }
+    })
+    u.row(kit.Box { w: kit.FILL, pad: kit.pad(10.0), main: .Between }, { mut u =>
+        let size = kit.Box { h: 46.0, w: 104.0 }
+        if c.since != 0 {
+            if u.button_in("Lap", .Neutral, size) { c.laps.push(ns) }
+            if u.button_in("Stop", .Danger, size) {
+                c.sum = ns
+                c.since = 0
+            }
+        } else {
+            if u.button_in("Reset", .Neutral, size) {
+                c.sum = 0
+                c.laps = []
+            }
+            if u.button_in("Start", .Primary, size) { c.since = u.now }
+        }
+    })
+}
+/// A number whose digits all take the same room, so it doesn't dance while it counts.
+priv fn digits(mut u: kit.Ui, text: str, color: u32) needs { kit.Sys, std.Unsafe } {
+    let wide = u.measure("0", kit.Font { size: 56.0 }) + 1.0
+    for b in std.bytes.of_str(text) { u.text(if b == ':' { ":" } else { "${b - '0'}" }, kit.Font { size: 56.0, color, w: if b == ':' { 18.0 } else { wide }, align: .Center }) }
+}
+
+priv fn Clock.timers(mut c: Clock, mut u: kit.Ui, now: i64) needs { app.Sys, std.Unsafe } {
+    if c.s.timers.is_empty() {
+        empty_note(mut u, "Nothing here to be seen. Create a Timer to fill this space.")
+        return
+    }
+    let next: i64 = 0
+    for t in c.s.timers { if t.ends > 0 {
+        let step = std.num.max(t.ends - now, 0) % 1000 + 1
+        if next == 0 || step < next { next = step }
+    } }
+    if next > 0 { soon(mut u, next) }
+    u.scroll("timers", kit.Box { w: kit.FILL, pad: kit.Pad { l: 15.0, t: 4.0, r: 15.0, b: 15.0 }, gap: 8.0 }, { mut u =>
+        let gone: i64 = -1
+        for i in 0..c.s.timers.len() {
+            let runs = c.s.timers[i].ends > 0
+            let total = c.s.timers[i].total
+            let left = if runs { std.num.max(c.s.timers[i].ends - now, 0) } else { c.s.timers[i].left }
+            u.keyed("timer$i")
+            u.open_card(kit.Box { w: kit.FILL, h: 92.0, pad: kit.pad2(16.0, 0.0) })
+            u.row(kit.Box { w: kit.FILL, h: kit.FILL, cross: .Center, gap: 16.0 }, { mut u =>
+                u.stack_of(kit.Box { w: 56.0, h: 56.0 }, { mut u =>
+                    u.draw_arc(28.0, 28.0, 24.0, 6.0, 0.0, 6.2831, kit.NEUTRAL, kit.NEUTRAL)
+                    let part = left.to_f64() / std.num.max(total, 1).to_f64()
+                    if part > 0.0 { u.draw_arc(28.0, 28.0, 24.0, 6.0, 0.0, 6.2831 * part, kit.ACCENT_TOP, kit.ACCENT_BOTTOM) }
+                })
+                u.col(kit.Box { w: kit.FILL }, { mut u =>
+                    u.text(span((left + 999) / 1000), kit.Font { size: 32.0, line: 40.0, color: if runs { kit.TEXT } else { kit.TEXT_MUTED } })
+                    let label = c.s.timers[i].label.clone()
+                    u.text(if label.is_empty() { span(total / 1000) } else { "$label · ${span(total / 1000)}" }, kit.Font { size: 15.0, color: kit.TEXT_MUTED, w: kit.FILL })
+                })
+                if c.edit { if removes(mut u) { gone = i.to_i64() } } else {
+                    if left < total && u.icon_button("material-symbols-refresh-rounded", 24.0) {
+                        c.s.timers[i].ends = 0
+                        c.s.timers[i].left = total
+                        c.save()
+                    }
+                    if u.icon_button_in(if runs { "material-symbols-pause-rounded" } else { "solar-play-bold" }, 24.0, runs) {
+                        c.s.timers[i].left = left
+                        c.s.timers[i].ends = if runs { 0 } else { now + left }
+                        c.save()
+                    }
+                }
+            })
+            u.shut()
+        }
+        if gone >= 0 {
+            let _ = try c.s.timers.remove(gone.to_u64())
+            c.save()
+            u.redraw(c.win)
+        }
+    })
+}
+
+// ---- forms ----
+
+priv fn Clock.new_form(mut c: Clock, now: i64) needs { std.sys.Fs } {
+    c.row = -1
+    c.label = ""
+    c.edit = false
+    if c.page == 0 {
+        c.form = .City
+        c.find = ""
+        if c.zones.is_empty() { c.zones = all_zones() }
+    } else if c.page == 1 {
+        c.form = .Alarm
+        c.days = 0
+        let at = (now / 1000 + c.here) % DAY / 60
+        c.a = at / 60
+        c.b = at % 60
+    } else {
+        c.form = .Timer
+        c.a = 0
+        c.b = 5
+        c.c = 0
+    }
+}
+priv fn Clock.change_alarm(mut c: Clock, i: u64) {
+    c.form = .Alarm
+    c.row = i.to_i64()
+    c.a = c.s.alarms[i].at / 60
+    c.b = c.s.alarms[i].at % 60
+    c.days = c.s.alarms[i].days
+    c.label = c.s.alarms[i].label.clone()
+}
+/// Every city of the system's time zone table, with its country.
+priv fn all_zones() -> Vec<City> needs { std.sys.Fs } {
+    let base = "/usr/share/zoneinfo"
+    let countries: Map<str, str> = Map.new()
+    for line in app.read_text("$base/iso3166.tab").split("\n") {
+        let f = line.split("\t")
+        if f.len() == 2 && !line.starts_with("#") { countries.insert(f[0].clone(), f[1].clone()) }
+    }
+    let out: Vec<City> = []
+    for line in app.read_text("$base/zone.tab").split("\n") {
+        let f = line.split("\t")
+        if f.len() < 3 || line.starts_with("#") { continue }
+        out.push(City { name: "${app.name_of(f[2]).replace("_", " ")}, ${countries.lookup(f[0]) ?? ""}", zone: f[2].clone() })
+    }
+    out.sort_by_key({ z => z.name.clone() })
+    out
+}
+/// A number with arrows above and below; also the wheel, the arrow keys and typed digits.
+priv fn number(mut u: kit.Ui, key: str, mut v: i64, count: i64) {
+    u.keyed(key)
+    u.open(.Col, kit.Box { w: 92.0, cross: .Center })
+    if arrow(mut u, "up", 3) { v = (v + 1) % count }
+    u.keyed("value")
+    u.open(.Row, kit.Box { w: 92.0, h: 64.0, r: kit.R_BUTTON, bg: kit.SOFT, main: .Center, cross: .Center })
+    let t = u.touch_as(true, false)
+    if t.focus {
+        u.outline(kit.FOCUS, 2.0)
+        if u.pressed(kit.KEY_UP, false) { v = (v + 1) % count }
+        if u.pressed(kit.KEY_DOWN, false) { v = (v + count - 1) % count }
+        for b in std.bytes.of_str(u.typed()) { if b >= '0' && b <= '9' {
+            let d = (b - '0').to_i64()
+            v = if v % 10 * 10 + d < count { v % 10 * 10 + d } else { d }
+        } }
+    }
+    if t.hover {
+        let by = u.wheel_steps()
+        v = (v - by.to_i64() + count) % count
+    }
+    u.text(app.two(v), kit.Font { size: 44.0, w: kit.FILL, align: .Center })
+    u.shut()
+    if arrow(mut u, "down", 1) { v = (v + count - 1) % count }
+    u.shut()
+}
+priv fn arrow(mut u: kit.Ui, key: str, turns: i32) -> bool {
+    u.keyed(key)
+    u.open(.Row, kit.Box { w: 92.0, h: 32.0, r: kit.R_CONTROL, main: .Center, cross: .Center })
+    let t = u.touch()
+    u.look(kit.fade(kit.TEXT, u.ease("lit", if t.down { 0.14 } else if t.hover { 0.08 } else { 0.0 }, kit.FAST)), 0)
+    u.icon_turned("lucide-chevron-right", 20.0, 0, turns)
+    u.shut()
+    t.clicked
+}
+priv fn colon(mut u: kit.Ui) { u.text(":", kit.Font { size: 44.0 }) }
+
+priv fn Clock.show_form(mut c: Clock, mut u: kit.Ui, now: i64) needs { app.Sys, std.Unsafe } {
+    let title = match c.form { .City => "Add a City", .Alarm => if c.row < 0 { "New Alarm" } else { "Alarm" }, _ => "New Timer" }
+    let done = false
+    let shut = u.dialog(title, "", 420.0, { mut u =>
+        match c.form {
+            .City => if c.pick_city(mut u) { done = true }
+            .Alarm => {
+                u.row(kit.Box { w: kit.FILL, main: .Center, cross: .Center, gap: 10.0 }, { mut u =>
+                    number(mut u, "h", mut c.a, 24)
+                    colon(mut u)
+                    number(mut u, "m", mut c.b, 60)
+                })
+                u.row(kit.Box { w: kit.FILL, main: .Between }, { mut u =>
+                    for d in 0..7u64 {
+                        u.keyed("day$d")
+                        u.open(.Row, kit.Box { w: 46.0, h: 46.0, r: 23.0, main: .Center, cross: .Center })
+                        let t = u.touch_as(true, false)
+                        u.show_ring(t)
+                        let bit = 1u32 << d.to_u32()
+                        if t.clicked { c.days = c.days ^ bit }
+                        let on = c.days & bit != 0
+                        u.look(if on { kit.ACCENT } else { kit.fade(kit.TEXT, if t.hover { 0.15 } else { 0.1 }) }, 0)
+                        u.text(["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"][d], kit.Font { size: 15.0, color: if on { kit.ON_ACCENT } else { kit.TEXT } })
+                        u.shut()
+                    }
+                })
+                let _ = u.field("label", mut c.label, kit.Field { hint: "Label" })
+            }
+            _ => {
+                u.row(kit.Box { w: kit.FILL, main: .Center, cross: .Center, gap: 10.0 }, { mut u =>
+                    number(mut u, "h", mut c.a, 24)
+                    colon(mut u)
+                    number(mut u, "m", mut c.b, 60)
+                    colon(mut u)
+                    number(mut u, "s", mut c.c, 60)
+                })
+                let _ = u.field("label", mut c.label, kit.Field { hint: "Label" })
+            }
+        }
+        if c.form is .City { return }
+        u.row(kit.Box { w: kit.FILL, gap: 12.0, main: .End }, { mut u =>
+            let size = kit.Box { h: 46.0, min_w: 110.0, pad: kit.pad2(24.0, 0.0) }
+            if u.button_in("Cancel", .Neutral, size) { done = true }
+            if u.button_in(if c.form is .Timer { "Start" } else { "Save" }, .Primary, size) || u.pressed(kit.KEY_ENTER, false) {
+                c.accept(now)
+                done = true
+            }
+        })
+    })
+    if shut || done {
+        c.form = .None
+        u.drop_focus()
+        u.redraw(c.win)
+    }
+}
+priv fn Clock.accept(mut c: Clock, now: i64) needs { app.Sys, std.Unsafe } {
+    let label = c.label.trim().clone()
+    if c.form is .Alarm {
+        let a = Alarm { at: c.a * 60 + c.b, days: c.days, on: true, label, again: 0 }
+        if c.row < 0 { c.s.alarms.push(a) } else { c.s.alarms[c.row.to_u64()] = a }
+        c.s.alarms.sort_by_key({ x => x.at })
+    } else {
+        let total = (c.a * 3600 + c.b * 60 + c.c) * 1000
+        if total == 0 { return }
+        c.s.timers.push(Timer { label, total, left: total, ends: now + total })
+    }
+    c.save()
+}
+priv fn Clock.pick_city(mut c: Clock, mut u: kit.Ui) -> bool needs { app.Sys, std.Unsafe } {
+    let e = u.field("find", mut c.find, kit.Field { hint: "City or country", kind: .Search, focus: true })
+    let want = std.text.lower(c.find)
+    let hits = [i for i in 0..c.zones.len() if want.is_empty() || std.text.lower(c.zones[i].name).contains(want)]
+    let took: i64 = if e.entered && !hits.is_empty() { hits[0].to_i64() } else { -1 }
+    u.rows("zones", kit.Box { w: kit.FILL, h: 300.0, gap: 2.0 }, hits.len(), 40.0, 1, { mut u, i =>
+        if u.side_item(c.zones[hits[i]].name, "", 0, false) { took = hits[i].to_i64() }
+    })
+    if took < 0 { return false }
+    let zone = c.zones[took.to_u64()].zone.clone()
+    if !c.s.cities.any({ x => x.zone == zone }) {
+        c.s.cities.push(City { name: app.name_of(zone).replace("_", " "), zone })
+        c.fresh = -1
+        c.save()
+    }
+    true
+}
+priv fn Clock.show_ring(mut c: Clock, mut u: kit.Ui, now: i64) needs { app.Sys, std.Unsafe } {
+    let stop = false
+    let title = c.ring.clone()
+    let shut = u.dialog(title, std.time.format_civil(app.civil(now / 1000, c.here), "%H:%M"), 420.0, { mut u => u.row(kit.Box { w: kit.FILL, gap: 12.0, main: .End }, { mut u =>
+        if c.bell >= 0 && u.button("Snooze", .Neutral) {
+            let i = c.bell.to_u64()
+            if i < c.s.alarms.len() { c.s.alarms[i].again = now / 1000 + 540 }
+            c.save()
+            stop = true
+        }
+        if u.button("Stop", .Primary) || u.pressed(kit.KEY_ENTER, false) { stop = true }
+    }) })
+    if stop || shut { c.hush(mut u) }
+}
+
+test "an alarm finds its next day" {
+    // Friday, 25 December 2026, 14:00 UTC, two hours ahead.
+    let now: i64 = 1798207200
+    let a = Alarm { at: 7 * 60, days: 0, on: true, label: "", again: 0 }
+    assert due(a, now, 7200) == now + 13 * 3600 + 2 * 3600 - 0
+    a.at = 17 * 60
+    assert due(a, now, 7200) == now + 3600
+    a.days = 31
+    a.at = 60
+    assert due(a, now, 7200) == now + 9 * 3600 + 2 * DAY
+    a.on = false
+    assert due(a, now, 7200) == 0
+}

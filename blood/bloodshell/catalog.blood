@@ -1,0 +1,82 @@
+/// The installed applications and their icons, read in small slices while nothing else happens, so
+/// that opening the launcher or a window never waits for the disk.
+namespace bloodshell
+
+/// The longest a slice may take.
+const SLICE: u64 = 3 * MS
+/// Icon sizes the shell shows: launcher, taskbar, search results, notifications.
+const SHOWN: [f64; 4] = [47.0, 36.0, 26.0, 39.0]
+
+pub struct Catalog {
+    apps: Vec<xdg.Entry>
+    /// Files still to be read, and the ones that were, as they were then.
+    files: Vec<xdg.AppFile>
+    at: u64 = 0
+    seen: u64 = 0
+    /// The next application whose icons are looked up.
+    icon: u64 = 0
+}
+/// A look at which files there are now, and how far it has come.
+pub struct Check { files: Vec<xdg.AppFile>, at: u64 = 0, sum: u64 = 0 }
+
+fn Catalog.read(c: Catalog) -> bool { c.seen != 0 && c.at == c.files.len() }
+
+/// Starts over when an application was installed, changed or removed. This takes one slice.
+fn Shell.check_catalog(mut s: Shell, mut u: kit.Ui) needs { Sys, std.Unsafe } {
+    let end = kit.now_ns() + SLICE
+    if s.check.files.is_empty() {
+        s.check = Check { files: xdg.app_files() }
+        s.check.sum = s.check.files.len() + 1
+    }
+    while s.check.at < s.check.files.len() {
+        if kit.now_ns() >= end {
+            u.timer(T_CATALOG_CHECK, end + 4 * MS)
+            return
+        }
+        let path = s.check.files[s.check.at].path.clone()
+        let (changed, size) = kit.stamp(path)
+        s.check.sum = std.hash.xxh64(path, s.check.sum ^ changed ^ (size << 40))
+        s.check.at += 1
+    }
+    let done = std.mem.replace(mut s.check, Check { files: [] })
+    if done.sum == s.catalog.seen { return }
+    s.catalog = Catalog { apps: [], files: move done.files, seen: done.sum }
+    s.icons.refresh()
+    s.known = Map.new()
+    u.timer(T_CATALOG, 0)
+}
+/// Reads the rest at once, for someone who can't wait.
+fn Shell.fill_catalog(mut s: Shell) needs { Sys } { while s.catalog.at < s.catalog.files.len() { s.read_app() } }
+priv fn Shell.read_app(mut s: Shell) needs { Sys } {
+    let f = s.catalog.files[s.catalog.at]
+    if xdg.read_app(f) is .Some(e) { s.catalog.apps.push(e) }
+    s.catalog.at += 1
+    if s.catalog.at == s.catalog.files.len() { xdg.sort_apps(mut s.catalog.apps) }
+}
+/// One slice of the work.
+fn Shell.catalog_slice(mut s: Shell, mut u: kit.Ui) needs { Sys, std.Unsafe } {
+    let end = kit.now_ns() + SLICE
+    let k: f64 = 1.0
+    for x in u.screens { k = k.max(x.scale.to_f64()) }
+    while kit.now_ns() < end {
+        if s.catalog.at < s.catalog.files.len() {
+            s.read_app()
+            if s.catalog.read() {
+                s.list_items()
+                if s.popup == .Launcher { s.list_apps() }
+                s.refresh(mut u)
+            }
+        } else if s.icons.index() { continue } else if s.catalog.icon < s.catalog.apps.len() * SHOWN.len() {
+            let n = s.catalog.icon / SHOWN.len()
+            let size = SHOWN[s.catalog.icon % SHOWN.len()]
+            s.catalog.icon += 1
+            if s.catalog.apps[n].hidden { continue }
+            let own = after(s.catalog.apps[n].id, "lunaria-")
+            let name = if own is .Some(x) { "lunaria:$x" } else { s.catalog.apps[n].icon.clone() }
+            let px = (size * k).round().to_i32()
+            u.prefetch(s.icon_at(u, name, px.to_i64()), px, px)
+        } else { return }
+    }
+    // A moment for everyone else.
+    u.timer(T_CATALOG, end + 4 * MS)
+}

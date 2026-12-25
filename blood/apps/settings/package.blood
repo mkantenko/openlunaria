@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+/// Settings: `lunaria-settings`.
+Package {
+    name: "settings"
+    version: "0.1.0"
+    entry: "settings.main"
+    ffi: .Some { value: Ffi {} }
+    deps: [Dep { name: "app", allow_ffi: true }, Dep { name: "kit", allow_ffi: true }, Dep { name: "dbus", allow_ffi: true }, Dep { name: "xdg", caps: [.Env, .Fs] }]
+}
