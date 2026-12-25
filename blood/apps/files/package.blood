@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-/// Files, the file manager: `lunaria-files`.
+/// Files, the file manager: `sprout-files`.
 Package {
     name: "files"
     version: "0.1.0"
     entry: "files.main"
     ffi: .Some { value: Ffi {} }
-    deps: [Dep { name: "app", allow_ffi: true }, Dep { name: "kit", allow_ffi: true }, Dep { name: "xdg", caps: [.Env, .Fs] }, Dep { name: "image", source: .Blood }]
+    deps: [Dep { name: "app", caps: [.Fs, .Env, .Process], allow_ffi: true }, Dep { name: "kit", caps: [.Fs, .Env, .Process], allow_ffi: true }, Dep { name: "xdg", caps: [.Env, .Fs] }, Dep { name: "image", source: .Blood }]
 }

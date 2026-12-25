@@ -1,5 +1,5 @@
 /// Pictures that take long to make are never made while the user waits: a second process of the same
-/// program decodes and scales them, and leaves the finished pixels in `~/.cache/lunaria`, where
+/// program decodes and scales them, and leaves the finished pixels in `~/.cache/sprout`, where
 /// every later start finds them.
 namespace kit
 
@@ -31,7 +31,7 @@ pub fn stamp(path: str) -> (u64, u64) needs { Sys, std.Unsafe } {
 fn store_dir() -> str needs { Sys } {
     let base = env(c"XDG_CACHE_HOME")
     if base.is_empty() { base = "${env(c"HOME")}/.cache" }
-    "$base/lunaria"
+    "$base/sprout"
 }
 fn store_file(key: u64) -> str needs { Sys } {
     let b = std.bytes.Bytes.new()

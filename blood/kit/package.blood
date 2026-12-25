@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-/// The Lunaria toolkit: windows, drawing and widgets for the shell and the apps.
+/// The Sprout toolkit: windows, drawing and widgets for the shell and the apps.
 Package {
     name: "kit"
     version: "0.1.0"
-    deps: [Dep { name: "svg", source: .Blood }, Dep { name: "image", source: .Blood }]
+    deps: [Dep { name: "migration", caps: [.Fs, .Env, .Process] }, Dep { name: "svg", source: .Blood }, Dep { name: "image", source: .Blood }]
     ffi: .Some { value: Ffi {
         symbols: [
             "clock_gettime", "close", "connect", "fcntl", "free", "fstat", "ftruncate", "getenv", "getpid", "inotify_*", "madvise", "malloc", "malloc_trim", "memcpy", "memfd_create", "memset", "mkdir"

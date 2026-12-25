@@ -1,13 +1,13 @@
 /// How the user wants the desktop to look, shared by the shell and every app: the file
-/// `~/.config/lunaria/look.json`, written by Settings. A change shows up everywhere at once.
+/// `~/.config/sprout/look.json`, written by Settings. A change shows up everywhere at once.
 namespace kit
 
 @derive(std.Json, Eq)
 pub struct Style {
     dark: bool = false
-    /// 0 is Lunaria's own blue.
+    /// 0 is Sprout's own blue.
     accent: u32 = 0
-    /// A picture; "" is the one that comes with Lunaria.
+    /// A picture; "" is the one that comes with Sprout.
     wallpaper: str = ""
     /// The wallpaper is dark, so the lock screen writes on it in white.
     pale: bool = false
@@ -33,7 +33,7 @@ const W_STYLE: u32 = 0xfffffff0
 pub fn style_dir() -> str needs { Sys } {
     let base = env(c"XDG_CONFIG_HOME")
     if base.is_empty() { base = "${env(c"HOME")}/.config" }
-    "$base/lunaria"
+    "$base/sprout"
 }
 /// The saved look; the usual one when there is none.
 pub fn read_style() -> Style needs { Sys } {
@@ -183,4 +183,11 @@ pub fn Ui.open_big_clock(mut u: Ui, st: Style, w: f64, h: f64, k: f64, hour: u64
             u.text(time, big)
         }
     }
+}
+
+/// Run before loading any saved state, including in standalone applications.
+pub fn prepare_folders() -> bool needs { Sys, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if migration.prepare() { return true }
+    log("could not copy previous desktop settings or data")
+    false
 }

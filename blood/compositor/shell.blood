@@ -1,5 +1,5 @@
 /// Roles surfaces can take: windows, popups, panels, lock screens; and the output objects.
-namespace lunaria
+namespace sprout
 
 /// Gives a surface its role, or reports the error `code` on `r`.
 priv fn take_role(mut c: Comp, r: Res, s: u32, role: Role, h: u32, code: u32) -> bool needs { Sys } {

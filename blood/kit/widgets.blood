@@ -1,4 +1,4 @@
-/// The controls every Lunaria program shares. Each answers what the user did with it in this pass.
+/// The controls every Sprout program shares. Each answers what the user did with it in this pass.
 namespace kit
 
 @derive(Copy, Eq)

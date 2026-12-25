@@ -1,5 +1,5 @@
 /// The parts of a titlebar the GPU can't draw by itself: text and the three button glyphs.
-namespace lunaria
+namespace sprout
 
 /// 8-bit coverage.
 pub struct Coverage { w: i32, h: i32, px: Vec<u8> }

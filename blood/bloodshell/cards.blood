@@ -49,14 +49,14 @@ priv fn capsule(mut u: kit.Ui, label: str, icon: str, tall: f64, wide: f64) -> b
 }
 fn Shell.notice_icon(mut s: Shell, u: kit.Ui, i: u64) -> str needs { Sys } {
     let icon = s.session.notices[i].icon.clone()
-    if icon.is_empty() || icon.starts_with("lunaria-") {
+    if icon.is_empty() || icon.starts_with("sprout-") {
         // Many programs only say their name.
         let entry = s.session.notices[i].entry.clone()
         let k = s.about(if !icon.is_empty() { icon } else if !entry.is_empty() { entry } else { s.session.notices[i].app.clone() })
         icon = k.icon
     }
     let path = s.icons.find(icon, (39.0 * u.surfs[u.si].scale).ceil().to_i64())
-    if path.is_empty() { if icon.starts_with("lunaria:") { s.icon(u, icon, 39.0) } else { "${u.assets()}/icons/apps/default.png" } } else { path }
+    if path.is_empty() { if icon.starts_with("sprout:") { s.icon(u, icon, 39.0) } else { "${u.assets()}/icons/apps/default.png" } } else { path }
 }
 /// Hands a picture that came with a notification to the toolkit.
 fn Shell.keep_picture(mut s: Shell, mut u: kit.Ui, i: u64) needs { Sys } {

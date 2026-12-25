@@ -1,6 +1,6 @@
 /// What each output shows: the list of quads, what changed since the last frame, and which
 /// blurred backdrops have to be computed again.
-namespace lunaria
+namespace sprout
 
 /// `own` is set while the surfaces added draw their corners themselves; their pictures are
 /// only cropped, and cut at a radius of `least`.
@@ -176,14 +176,14 @@ priv fn shadow(mut p: Scene, id: u64, body: Rect, radius: f64, sh: Shade, alpha:
 
 // ---- windows ----
 
-/// The corners Lunaria's own applications draw: kit.R_WINDOW at kit.DENSITY.
+/// The corners Sprout's own applications draw: kit.R_WINDOW at kit.DENSITY.
 const OWN_CORNER: i32 = 24
 /// The corner radius an application gives its own frame, 0 when it tells of none. Applications
 /// that round their corners leave them out of the area they declare opaque.
 priv fn told_corner(c: Comp, w: u32) -> i32 {
     let i = ix(w)
     if c.windows.items[i].server_deco { return 0 }
-    if c.windows.items[i].app_id.starts_with("lunaria-") { return OWN_CORNER }
+    if c.windows.items[i].app_id.starts_with("sprout-") { return OWN_CORNER }
     region_corner(c.surfaces.items[ix(c.windows.items[i].surf)].opaque, xdg_geom(c, c.windows.items[i].xdg))
 }
 /// How far down the left edge of `frame` the region starts.
@@ -242,9 +242,9 @@ priv fn window(mut c: Comp, mut p: Scene, w: u32, pose: Pose, shade: bool) needs
         titlebar(mut c, mut p, w, pose, alpha)
     }
     let g = xdg_geom(c, c.windows.items[i].xdg)
-    // Lunaria's applications draw their corners. Others may only claim to, so they are cut all the same.
+    // Sprout's applications draw their corners. Others may only claim to, so they are cut all the same.
     p.own = told > 0
-    p.least = if square || c.windows.items[i].app_id.starts_with("lunaria-") { 0.0 } else { c.cfg.radius.to_f64() * k * p.sc }
+    p.least = if square || c.windows.items[i].app_id.starts_with("sprout-") { 0.0 } else { c.cfg.radius.to_f64() * k * p.sc }
     surfaces(c, mut p, s, (c.windows.items[i].x - g.x).to_f64(), (c.windows.items[i].y - g.y).to_f64(), pose, alpha, body, radius)
     p.own = false
     if c.cfg.border && !square && shade && c.focused == w {
@@ -330,11 +330,11 @@ priv fn glyph(mut c: Comp, which: u32, side: i32, color: Rgba) -> u32 needs { Sy
     tex
 }
 priv fn font_path() -> str needs { Sys } {
-    let dir = env(c"LUNARIA_ASSETS_DIR")
+    let dir = env(c"SPROUT_ASSETS_DIR")
     if !dir.is_empty() { return "$dir/fonts/DMSans-VF.ttf" }
     let data = env(c"XDG_DATA_HOME")
     if data.is_empty() { data = "${env(c"HOME")}/.local/share" }
-    "$data/fonts/lunaria/DMSans-VF.ttf"
+    "$data/fonts/sprout/DMSans-VF.ttf"
 }
 
 /// A window drawn by itself: with its titlebar for the closing animation, bare for previews.

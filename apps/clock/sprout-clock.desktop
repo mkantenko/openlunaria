@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Clock
+Comment=Sprout clock
+Exec=sprout-clock
+Icon=sprout-clock
+Categories=Utility;Clock;
+StartupWMClass=sprout-clock

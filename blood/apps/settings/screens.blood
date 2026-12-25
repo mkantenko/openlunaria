@@ -36,8 +36,8 @@ fn Setup.ask_screens(mut s: Setup, mut u: kit.Ui) needs { app.Sys } { s.tell_com
 /// Sends lines of commands to the compositor, and asks how the screens are after them.
 fn Setup.tell_comp(mut s: Setup, mut u: kit.Ui, first: str) needs { app.Sys } {
     if s.screens.fd < 0 {
-        let path = app.env("LUNARIA_SOCKET")
-        if path.is_empty() { path = "${app.env("XDG_RUNTIME_DIR")}/lunaria-${app.env("WAYLAND_DISPLAY")}.sock" }
+        let path = app.env("SPROUT_SOCKET")
+        if path.is_empty() { path = "${app.env("XDG_RUNTIME_DIR")}/sprout-${app.env("WAYLAND_DISPLAY")}.sock" }
         s.screens.fd = ring_up(path)
         if s.screens.fd < 0 { return }
         u.watch(s.screens.fd, F_COMP, 1)
@@ -148,7 +148,7 @@ fn Setup.screen_dialogs(mut s: Setup, mut u: kit.Ui) needs { app.Sys } {
 }
 fn Setup.draw_screens(mut s: Setup, mut u: kit.Ui) needs { app.Sys } {
     if s.screens.list.is_empty() {
-        note(mut u, if s.screens.fd < 0 { "Screens can be set up while the Lunaria desktop runs." } else { "" })
+        note(mut u, if s.screens.fd < 0 { "Screens can be set up while the Sprout desktop runs." } else { "" })
         return
     }
     let many = s.screens.list.len() > 1

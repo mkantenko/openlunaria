@@ -1,0 +1,91 @@
+/// Copy each old XDG folder once, before any program creates its replacement.
+namespace migration
+
+pub fn prepare() -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    for (key, fallback) in [("XDG_CONFIG_HOME", ".config"), ("XDG_DATA_HOME", ".local/share")] {
+        let base = std.sys.Env.var(key) ?? ""
+        if base.is_empty() {
+            if home.is_empty() { continue }
+            base = "$home/$fallback"
+        }
+        if !copy_folder("$base/sprout") { return false }
+    }
+    true
+}
+
+pub fn copy_folder(dest: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let base = std.text.strip_suffix(dest, "/sprout") ?? ""
+    if base.is_empty() { return true }
+    let old = "$base/lunaria"
+    try {
+        if std.sys.Fs.exists(dest)? || !std.sys.Fs.exists(old)? { return true }
+        // Lock the parent and check again. Publish the finished copy with one rename.
+        let fd = std.sys.Fs.open(base, .Read)?
+        defer { let _ = (try std.sys.Fs.close(move fd)).ok() }
+        std.sys.Fs.lock(fd, .Exclusive)?
+        if std.sys.Fs.exists(dest)? { return true }
+        let tmp = "$base/.sprout-${std.sys.Process.pid()}"
+        std.sys.Fs.create_dir_mode(tmp, 0o700)?
+        let published = false
+        defer { if !published { let _ = (try std.sys.Fs.remove_tree(tmp)).ok() } }
+        // Preserve timestamps (Notes sorts by them), links and permissions.
+        let cmd = std.sys.command("cp")
+        cmd.args = ["-aT", "--", "$old/.", tmp.clone()]
+        let _ = std.sys.Process.run(cmd)?
+        translate(tmp)?
+        std.sys.Fs.rename(tmp, dest)?
+        published = true
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+        std.sys.Nonzero { .. } => false
+    }
+}
+
+priv fn translate(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for f in std.sys.Fs.list(dir)? {
+        if f.kind != .File { continue }
+        let toml = f.name == "compositor.toml"
+        if !toml && (!f.name.ends_with(".json") || f.name == "music.json") { continue }
+        let path = "$dir/${f.name}"
+        let text = try { std.sys.Fs.read_text(path)? } catch { std.Malformed { .. } => continue, _ => ? }
+        if !text.contains("lunaria-") { continue }
+        let out = if toml {
+            std.text.join([setting(line) for line in text.split("\n")], "\n")
+        } else {
+            // Only whole IDs, never paths or a fragment of a string.
+            let ids = text.clone()
+            for name in PROGRAMS {
+                for suffix in ["", ".desktop"] {
+                    ids = ids.replace("\"lunaria-$name$suffix\"", "\"sprout-$name$suffix\"")
+                }
+            }
+            ids
+        }
+        if out != text { std.sys.Fs.write_atomic(path, out)? }
+    }
+}
+
+const PROGRAMS: [str; 10] = ["calculator", "clock", "files", "music", "notes", "settings", "terminal", "weather", "comp", "shell"]
+
+/// Only change the start of a quoted setting. Keep arguments, spacing and comments verbatim.
+priv fn setting(line: str) -> str {
+    let .Some(pair) = (try std.text.split_once(line, "=")).ok() else { return line.clone() }
+    let key = pair.before.trim()
+    if key != "app_id" && key != "namespace" && key != "action" && key != "command" { return line.clone() }
+    let value = pair.after.trim()
+    for quote in ["\"", "'"] {
+        let prefix = if key == "action" { "${quote}spawn:" } else { quote.clone() }
+        let .Some(rest) = (try std.text.strip_prefix(value, "${prefix}lunaria-")).ok() else { continue }
+        let name = rest.split(quote)[0].split(" ")[0].clone()
+        let layers: Vec<str> = ["wallpaper", "taskbar", "catcher", "dim", "launcher", "controlcenter", "notification-center", "notifications", "osd", "miniplayer", "power", "preview", "switcher"]
+        let known = layers.contains(name)
+        for program in PROGRAMS { if program == name { known = true } }
+        if known {
+            let .Some(parts) = (try std.text.split_once(line, "lunaria-")).ok() else { return line.clone() }
+            return "${parts.before}sprout-${parts.after}"
+        }
+    }
+    line.clone()
+}

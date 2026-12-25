@@ -2,7 +2,7 @@
 Type=Application
 Name=Terminal
 Comment=Command line
-Exec=lunaria-terminal
-Icon=lunaria-terminal
+Exec=sprout-terminal
+Icon=sprout-terminal
 Categories=System;TerminalEmulator;
-StartupWMClass=lunaria-terminal
+StartupWMClass=sprout-terminal

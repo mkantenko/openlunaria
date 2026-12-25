@@ -1,9 +1,0 @@
-#!/bin/sh
-# Run by lunaria-comp once its Wayland socket exists: hands the session
-# environment to systemd/D-Bus so portals and user services can reach it.
-vars="WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP XDG_SESSION_TYPE LUNARIA_SOCKET QT_QPA_PLATFORM"
-systemctl --user import-environment $vars
-dbus-update-activation-environment --systemd $vars
-systemctl --user start lunaria-session.target
-# Rings alarms and timers while the Clock window is closed.
-lunaria-clock --wait &

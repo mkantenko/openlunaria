@@ -1,4 +1,4 @@
-/// The design tokens of Lunaria: one look for the shell and every app.
+/// The design tokens of Sprout: one look for the shell and every app.
 /// Values come from Figma; docs/design-tokens.md says which frame each one is from.
 namespace kit
 

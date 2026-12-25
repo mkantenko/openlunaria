@@ -51,7 +51,7 @@ priv const F_LOOK: u32 = 2
 priv const FRESH: i64 = 900
 
 pub fn weather() needs { app.Sys, std.Unsafe } {
-    let u = kit.Ui.new("lunaria-weather")
+    let u = kit.Ui.new("sprout-weather")
     let w = Weather { k: Cities { towns: [], now: 0, fahrenheit: false }, all: [], got: [], found_raw: [], found: [], art: "${u.assets()}/apps/weather" }
     let text = app.read_text(kept_at())
     if !text.is_empty() { try { w.k = std.json.decode<Cities>(text)? } catch { std.json.Bad { .. } => kit.log("weather: the list of cities can't be read") } }
@@ -80,7 +80,7 @@ priv fn kept_at() -> str needs { std.sys.Env } { "${app.own_dir("CONFIG")}/weath
 priv fn cache_at() -> str needs { std.sys.Env } {
     let base = app.env("XDG_CACHE_HOME")
     if base.is_empty() { base = "${app.env("HOME")}/.cache" }
-    "$base/lunaria/weather.json"
+    "$base/sprout/weather.json"
 }
 priv fn Weather.save(w: Weather) needs { app.Sys } { let _ = app.save_text(kept_at(), std.json.encode(w.k)) }
 /// The city this computer's time zone is named after.
@@ -93,7 +93,7 @@ priv fn home_town() -> str needs { std.sys.Fs, std.sys.Env } {
 
 // ---- asking ----
 
-priv fn ask(url: str) -> kit.Child needs { app.Sys, std.Unsafe } { kit.start(["curl", "-sS", "--fail", "--compressed", "--max-time", "20", "-A", "Lunaria", url.clone()], []) }
+priv fn ask(url: str) -> kit.Child needs { app.Sys, std.Unsafe } { kit.start(["curl", "-sS", "--fail", "--compressed", "--max-time", "20", "-A", "Sprout", url.clone()], []) }
 
 priv fn places_key(k: Cities) -> str {
     let (lat, lon) = ("", "")

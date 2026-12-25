@@ -1,4 +1,4 @@
-# Asset manifest
+# Sprout asset manifest
 
 All files were exported offline from the Figma file (`zzlV3Y71DCsapKzcppOEkP`); the second column is the Figma node guid.
 

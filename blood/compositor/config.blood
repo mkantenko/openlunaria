@@ -1,5 +1,5 @@
-/// Settings: `~/.config/lunaria/compositor.toml`.
-namespace lunaria
+/// Settings: `~/.config/sprout/compositor.toml`.
+namespace sprout
 
 pub struct Config {
     kb_layout: str = "us,ua"
@@ -266,7 +266,7 @@ pub fn env(name: std.ffi.CStr) -> str needs { Sys } { str_at(C.getenv(name)) }
 pub fn config_path() -> str needs { Sys } {
     let base = env(c"XDG_CONFIG_HOME")
     if base.is_empty() { base = "${env(c"HOME")}/.config" }
-    "$base/lunaria/compositor.toml"
+    "$base/sprout/compositor.toml"
 }
 
 /// Modification time, 0 when the file is missing.
@@ -290,7 +290,7 @@ pub fn load_config(mut c: Comp) needs { Sys, std.Unsafe } {
         let dir = std.text.strip_suffix(path, "/compositor.toml") ?? ""
         provide { std.mem.Arena } {
             try {
-                let up = std.text.strip_suffix(dir, "/lunaria") ?? ""
+                let up = std.text.strip_suffix(dir, "/sprout") ?? ""
                 let _ = C.mkdir(std.ffi.CStr.from_str(up)?, 0o755)
                 let _ = C.mkdir(std.ffi.CStr.from_str(dir)?, 0o755)
                 // O_WRONLY | O_CREAT | O_EXCL

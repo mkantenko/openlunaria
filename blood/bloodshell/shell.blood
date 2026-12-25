@@ -103,15 +103,16 @@ fn corner(r: f64) -> f64 { r / kit.DENSITY }
 /// The bottom margin that leaves `gap` between a card and the taskbar.
 fn over_bar(gap: f64) -> i32 { (BAR + EDGE + gap).to_i32() }
 
-pub fn run() -> u8 needs { Sys, std.Unsafe } {
+pub fn run() -> u8 needs { Sys, std.Unsafe, std.sys.Process } {
     if kit.drew_pictures() { return 0 }
-    let u = kit.Ui.new("lunaria-shell")
+    if !kit.prepare_folders() { return 1 }
+    let u = kit.Ui.new("sprout-shell")
     let windows = Windows.open(mut u)
-    let idle = env("LUNARIA_LOCK_IDLE")
+    let idle = env("SPROUT_LOCK_IDLE")
     windows.watch_idle(mut u, if idle.is_empty() { 300 } else { std.num.parse_u64(idle) ?? 300 })
     let s = Shell {
         machine: Machine.open(), session: Session.open(), sound: Sound.none(), clock: Clock.open(), comp: Compositor.open(), light: Light.open(), pins: Pins.open(), windows: move windows
-        // Lunaria has no icon theme of its own; this one is complete and suits dark glass.
+        // Sprout has no icon theme of its own; this one is complete and suits dark glass.
         icons: xdg.Icons.open("breeze-dark")
         known: Map.new(), catalog: Catalog { apps: [], files: [] }, check: Check { files: [] }, items: [], open: [], launcher: Launcher { apps: [], shown: [] }, preview: Preview {}, switcher: Switcher { wins: [] }, lock: LockState {}, art: Art {}, pictures: [], watched: Vec.filled(9, -1)
     }
@@ -286,10 +287,10 @@ fn Shell.settle(mut s: Shell, mut u: kit.Ui) needs { Sys, std.Unsafe } {
     if s.popup != s.goal { s.settle_popup(mut u) }
 
     let toasts = !quiet && s.popup == .None && s.session.notices.any({ n => n.until != 0 })
-    if !toasts { s.shut(mut u, .Toasts) } else if !s.has(.Toasts) { s.show(mut u, .Toasts, kit.Layer { name: "lunaria-notifications", level: 3, bottom: true, right: true, margin: (0, 15, 13, 0), zoom: kit.DENSITY }) }
+    if !toasts { s.shut(mut u, .Toasts) } else if !s.has(.Toasts) { s.show(mut u, .Toasts, kit.Layer { name: "sprout-notifications", level: 3, bottom: true, right: true, margin: (0, 15, 13, 0), zoom: kit.DENSITY }) }
 
     let osd = !quiet && s.osd_until != 0
-    if !osd { s.shut(mut u, .Osd) } else if !s.has(.Osd) { s.show(mut u, .Osd, kit.Layer { name: "lunaria-osd", level: 3, w: 352, h: 77, bottom: true, margin: (0, 0, over_bar(14.0), 0), zone: -1, ghost: true, zoom: kit.DENSITY }) }
+    if !osd { s.shut(mut u, .Osd) } else if !s.has(.Osd) { s.show(mut u, .Osd, kit.Layer { name: "sprout-osd", level: 3, w: 352, h: 77, bottom: true, margin: (0, 0, over_bar(14.0), 0), zone: -1, ghost: true, zoom: kit.DENSITY }) }
 
     if quiet || s.popup != .None { s.preview.id = "" }
     s.settle_preview(mut u)
@@ -325,12 +326,12 @@ fn Shell.settle_screens(mut s: Shell, mut u: kit.Ui) needs { Sys } {
     }
     for id in ids {
         if s.open.any({ o => o.screen == id && o.part == .Bar }) { continue }
-        s.show(mut u, .Wallpaper, kit.Layer { name: "lunaria-wallpaper", level: 0, top: true, bottom: true, left: true, right: true, margin: (0, 0, 0, 0), zone: -1, screen: id, opaque: true, keep: false, ghost: true })
-        s.show(mut u, .Bar, kit.Layer { name: "lunaria-taskbar", level: 2, h: BAR.to_i32(), left: true, right: true, bottom: true, margin: (0, 15, 15, 15), zone: BAR.to_i32(), screen: id })
+        s.show(mut u, .Wallpaper, kit.Layer { name: "sprout-wallpaper", level: 0, top: true, bottom: true, left: true, right: true, margin: (0, 0, 0, 0), zone: -1, screen: id, opaque: true, keep: false, ghost: true })
+        s.show(mut u, .Bar, kit.Layer { name: "sprout-taskbar", level: 2, h: BAR.to_i32(), left: true, right: true, bottom: true, margin: (0, 15, 15, 15), zone: BAR.to_i32(), screen: id })
     }
 }
 /// What lies under a card or menu and notices the clicks beside it.
-fn catcher(screen: u32) -> kit.Layer { kit.Layer { name: "lunaria-catcher", level: 2, top: true, bottom: true, left: true, right: true, margin: (0, 0, 0, 0), screen, keep: false } }
+fn catcher(screen: u32) -> kit.Layer { kit.Layer { name: "sprout-catcher", level: 2, top: true, bottom: true, left: true, right: true, margin: (0, 0, 0, 0), screen, keep: false } }
 fn Shell.settle_popup(mut s: Shell, mut u: kit.Ui) needs { Sys, std.Unsafe } {
     for part in [Part.Main, .Catcher, .Dim] { s.shut(mut u, part) }
     if s.popup == .Launcher { s.launcher = Launcher { apps: [], shown: [] } }
@@ -341,7 +342,7 @@ fn Shell.settle_popup(mut s: Shell, mut u: kit.Ui) needs { Sys, std.Unsafe } {
         let dark = s.popup == .Power
         let l = catcher(id)
         if dark {
-            l.name = "lunaria-dim"
+            l.name = "sprout-dim"
             l.level = 3
             l.zone = -1
         }
@@ -351,26 +352,26 @@ fn Shell.settle_popup(mut s: Shell, mut u: kit.Ui) needs { Sys, std.Unsafe } {
     match s.popup {
         .Launcher => {
             s.fill_launcher(mut u)
-            l = kit.Layer { name: "lunaria-launcher", level: 3, margin: (0, 0, 0, 0), zone: -1, keys: .Exclusive, screen: s.goal_screen }
+            l = kit.Layer { name: "sprout-launcher", level: 3, margin: (0, 0, 0, 0), zone: -1, keys: .Exclusive, screen: s.goal_screen }
         }
         .Controls => {
-            l.name = "lunaria-controlcenter"
+            l.name = "sprout-controlcenter"
             l.w = 460
             l.h = 399
             l.margin.2 = over_bar(10.0)
         }
         .Notices => {
-            l.name = "lunaria-notification-center"
+            l.name = "sprout-notification-center"
             l.w = 511
             l.margin.2 = over_bar(13.0)
         }
         .Player => {
-            l.name = "lunaria-miniplayer"
+            l.name = "sprout-miniplayer"
             l.w = 414
             l.h = 223
             l.margin.2 = over_bar(25.0)
         }
-        _ => l = kit.Layer { name: "lunaria-power", level: 3, margin: (0, 0, 0, 0), zone: -1, keys: .Exclusive, screen: s.goal_screen, zoom: kit.DENSITY }
+        _ => l = kit.Layer { name: "sprout-power", level: 3, margin: (0, 0, 0, 0), zone: -1, keys: .Exclusive, screen: s.goal_screen, zoom: kit.DENSITY }
     }
     s.show(mut u, .Main, l)
 }
@@ -394,14 +395,14 @@ fn Shell.about(mut s: Shell, app: str) -> Known needs { Sys } {
         if xdg.window_app(s.catalog.apps, app) is .Some(i) { Option.Some(s.catalog.apps[i].clone()) } else { Option<xdg.Entry>.None }
     }
     if e is .Some(e) { k = Known { id: e.id.clone(), name: e.name.clone(), icon: if e.icon.is_empty() { last_part(app) } else { e.icon.clone() } } }
-    if after(k.id, "lunaria-") is .Some(own) { k.icon = "lunaria:$own" }
+    if after(k.id, "sprout-") is .Some(own) { k.icon = "sprout:$own" }
     s.known.insert(app.clone(), Known { id: k.id.clone(), name: k.name.clone(), icon: k.icon.clone() })
     k
 }
 /// The file of an icon `size` units wide.
 fn Shell.icon(mut s: Shell, u: kit.Ui, icon: str, size: f64) -> str needs { Sys } { s.icon_at(u, icon, (size * u.surfs[u.si].scale).ceil().to_i64()) }
 fn Shell.icon_at(mut s: Shell, u: kit.Ui, icon: str, px: i64) -> str needs { Sys } {
-    if after(icon, "lunaria:") is .Some(own) {
+    if after(icon, "sprout:") is .Some(own) {
         let path = "${u.assets()}/icons/apps/$own.png"
         if exists(path) { return path }
     }
@@ -433,7 +434,7 @@ fn Shell.list_items(mut s: Shell) needs { Sys } {
     s.items = move out
 }
 fn Shell.start_app(mut s: Shell, id: str) needs { Sys, std.Unsafe } {
-    if xdg.app(id) is .Some(e) { kit.launch(e.command([]), e.dir) } else if after(id, "lunaria-") is .Some(own) { kit.launch([id.clone()], "") } else if xdg.app_of_window(id) is .Some(e) { kit.launch(e.command([]), e.dir) }
+    if xdg.app(id) is .Some(e) { kit.launch(e.command([]), e.dir) } else if after(id, "sprout-") is .Some(own) { kit.launch([id.clone()], "") } else if xdg.app_of_window(id) is .Some(e) { kit.launch(e.command([]), e.dir) }
 }
 /// A click on a taskbar icon: start it, bring its window up, or put it away.
 fn Shell.click_item(mut s: Shell, mut u: kit.Ui, i: u64) needs { Sys, std.Unsafe } {

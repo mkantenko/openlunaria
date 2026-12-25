@@ -1,5 +1,5 @@
 /// Monitors: adding and arranging them, `wlr-output-management`, night-light gamma, power and idle.
-namespace lunaria
+namespace sprout
 
 pub fn blank_output(name: str) -> Output {
     Output { name: name.clone(), mode: Mode {}, modes: [], usable: Rect {}, res: [], xdg_res: [], chain: [], prev: [], feedback: [], drm_modes: [], gamma: Res {}, plane_mods: [] }

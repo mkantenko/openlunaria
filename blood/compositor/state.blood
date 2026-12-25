@@ -1,6 +1,6 @@
 /// Everything the compositor knows. One `Comp` value is passed by `mut` to every handler;
 /// things refer to each other by `Slab` handles, never by reference.
-namespace lunaria
+namespace sprout
 
 /// A client's object, as the target of an event.
 @derive(Copy, Eq)

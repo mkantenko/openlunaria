@@ -2,7 +2,7 @@
 ///
 /// KMS and rendering use separate descriptors of the same GPU, so GEM handles made here never
 /// collide with the ones the GL driver keeps.
-namespace lunaria
+namespace sprout
 
 pub struct Drm {
     seat: u64 = 0
@@ -33,15 +33,15 @@ pub fn Drm.new() -> Drm { Drm { devices: [], trash: [], cursors: [] } }
 
 const MAX_DEVICES: u64 = 128
 
-@c_fn("lunaria_seat_on")
+@c_fn("sprout_seat_on")
 pub fn seat_on(seat: u64, user: u64) { provide { std.Unsafe } { wr32(user, 1) } }
-@c_fn("lunaria_seat_off")
+@c_fn("sprout_seat_off")
 pub fn seat_off(seat: u64, user: u64) { provide { std.Unsafe } { wr32(user, 0) } }
-@c_fn("lunaria_open_device")
+@c_fn("sprout_open_device")
 pub fn open_device(path: std.ffi.CStr, flags: i32, user: u64) -> i32 {
     provide { std.Unsafe, Seatd } { take_device(user, path) }
 }
-@c_fn("lunaria_close_device")
+@c_fn("sprout_close_device")
 pub fn close_device(fd: i32, user: u64) {
     provide { std.Unsafe, Seatd, C } {
         for k in 0..MAX_DEVICES {
@@ -121,7 +121,7 @@ pub fn start_drm(mut c: Comp) -> bool needs { Sys, std.Unsafe } {
 /// The GPU the machine started on, or else any that can show something.
 priv fn open_gpu(mut c: Comp) -> bool needs { Sys, std.Unsafe } {
     let cards: Vec<str> = []
-    let wish = env(c"LUNARIA_DRM_DEVICE")
+    let wish = env(c"SPROUT_DRM_DEVICE")
     if !wish.is_empty() { cards.push(wish) }
     for pass in ["1", ""] {
         for name in list_dir("/dev/dri") {

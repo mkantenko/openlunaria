@@ -1,5 +1,5 @@
 /// Real keyboards, mice, touchpads, touchscreens and pens, through libinput.
-namespace lunaria
+namespace sprout
 
 /// Applies the settings to one device.
 priv fn configure_input(c: Comp, d: u64) needs { Sys } {

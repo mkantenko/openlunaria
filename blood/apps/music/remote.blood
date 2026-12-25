@@ -1,7 +1,7 @@
 /// Media keys, the shell's player card and other programs, over MPRIS.
 namespace music
 
-priv const PLAYER_NAME: str = "org.mpris.MediaPlayer2.lunaria"
+priv const PLAYER_NAME: str = "org.mpris.MediaPlayer2.sprout"
 priv const PLAYER_PATH: str = "/org/mpris/MediaPlayer2"
 priv const ROOT: str = "org.mpris.MediaPlayer2"
 priv const PLAYER: str = "org.mpris.MediaPlayer2.Player"
@@ -15,7 +15,7 @@ fn hand_over(paths: Vec<str>) -> bool needs { app.Sys, dbus.C, std.Unsafe } {
         bus.close()
         return false
     }
-    let to = dbus.Target { dest: PLAYER_NAME, path: PLAYER_PATH, iface: "org.lunaria.Music" }
+    let to = dbus.Target { dest: PLAYER_NAME, path: PLAYER_PATH, iface: "org.sprout.Music" }
     let n = bus.call(to, "Open", [dbus.strings(paths)])
     let done = wait_for(mut bus, n) is .Some(_)
     bus.close()
@@ -52,7 +52,7 @@ fn Music.announce_place(mut m: Music) needs { app.Sys, dbus.C, std.Unsafe } {
     if m.bus.fd >= 0 { m.bus.emit(dbus.Target { dest: "", path: PLAYER_PATH, iface: PLAYER }, "Seeked", [.I64(micros(m.at()))]) }
 }
 priv fn micros(s: f64) -> i64 { (s * 1000000.0).to_i64() }
-priv fn track_path(i: u64) -> str { "/org/lunaria/music/track$i" }
+priv fn track_path(i: u64) -> str { "/org/sprout/music/track$i" }
 priv fn known(iface: str) -> Vec<str> {
     if iface == ROOT { return ["CanQuit", "CanRaise", "HasTrackList", "Identity", "DesktopEntry", "SupportedUriSchemes", "SupportedMimeTypes"] }
     if iface == PLAYER { ["PlaybackStatus", "LoopStatus", "Rate", "Shuffle", "Metadata", "Volume", "Position", "MinimumRate", "MaximumRate", "CanGoNext", "CanGoPrevious", "CanPlay", "CanPause", "CanSeek", "CanControl"] } else { [] }
@@ -63,7 +63,7 @@ priv fn Music.property(m: Music, iface: str, name: str) -> Option<dbus.Value> ne
         "CanQuit" => .Some(.Bool(true))
         "CanRaise" | "HasTrackList" => .Some(.Bool(false))
         "Identity" => .Some(.Str("Music"))
-        "DesktopEntry" => .Some(.Str("lunaria-music"))
+        "DesktopEntry" => .Some(.Str("sprout-music"))
         "SupportedUriSchemes" => .Some(dbus.strings(["file"]))
         "SupportedMimeTypes" => .Some(dbus.strings(["audio/mpeg", "audio/flac", "audio/ogg", "audio/mp4", "audio/x-wav"]))
         _ => .None

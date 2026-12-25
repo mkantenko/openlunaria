@@ -2,7 +2,7 @@
 Type=Application
 Name=Settings
 Comment=System settings
-Exec=lunaria-settings
-Icon=lunaria-settings
+Exec=sprout-settings
+Icon=sprout-settings
 Categories=Settings;
-StartupWMClass=lunaria-settings
+StartupWMClass=sprout-settings

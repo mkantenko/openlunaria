@@ -3,7 +3,7 @@
 /// The program owns its state and the loop:
 ///
 /// ```
-/// let u = kit.Ui.new("lunaria-example")
+/// let u = kit.Ui.new("sprout-example")
 /// let win = u.window(kit.Window { title: "Example" })
 /// while true { match move u.next() {
 ///     .Draw { win } => draw(mut state, mut u)
@@ -306,7 +306,7 @@ pub struct Ui {
     /// The user's wishes, from `look.json`.
     style: Style
     style_fd: i32 = -1
-    /// With LUNARIA_TRACE set, what makes the user wait is logged; `woke` is when this turn began.
+    /// With SPROUT_TRACE set, what makes the user wait is logged; `woke` is when this turn began.
     trace: bool = false
     woke: u64 = 0
 }
@@ -318,7 +318,7 @@ pub fn Ui.new(app: str) -> Ui needs { Sys, std.Unsafe } {
         seat: Seat { layout: [], mods: (0, 0, 0, 0), last_at: (0.0, 0.0), finger_from: (0.0, 0.0), offers: Map.new(), copied: [], pasted: [], carried: [], drag_at: (0.0, 0.0) }, screens: [], surfs: [], events: [], alarms: [], watches: [], fonts: Fonts.new(find_assets()), pics: Map.new(), raws: Map.new(), asked: Map.new(), wishes: [], helpers: [], scratch: Scratch { corners: Map.new() }
         input: In {}, nodes: [], marks: [], texts: [], stack: [], menu: Menu { items: [] }, style: Style {}
     }
-    u.trace = !env(c"LUNARIA_TRACE").is_empty()
+    u.trace = !env(c"SPROUT_TRACE").is_empty()
     u.woke = now_ns()
     u.follow_style()
     let name = env(c"WAYLAND_DISPLAY")
@@ -366,7 +366,7 @@ fn Ui.lost(mut u: Ui) needs { Sys } {
 fn find_assets() -> str needs { Sys } {
     let home = env(c"XDG_DATA_HOME")
     if home.is_empty() { home = "${env(c"HOME")}/.local/share" }
-    for dir in [env(c"LUNARIA_ASSETS_DIR"), "$home/lunaria/assets", "/usr/share/lunaria/assets"] {
+    for dir in [env(c"SPROUT_ASSETS_DIR"), "$home/sprout/assets", "/usr/share/sprout/assets"] {
         if !dir.is_empty() && exists("$dir/fonts/DMSans-VF.ttf") { return dir.clone() }
     }
     ""
@@ -500,7 +500,7 @@ pub fn Ui.free_buffer(mut u: Ui, b: Shm) needs { Sys } {
 }
 fn Ui.share(mut u: Ui, w: i32, h: i32, stride: i32, format: u32, role: Role, of: u32) -> Shm needs { Sys } {
     let n = stride.to_u64() * h.to_u64()
-    let fd = C.memfd_create(c"lunaria", 1)
+    let fd = C.memfd_create(c"sprout", 1)
     let _ = C.ftruncate(fd, n.to_i64())
     let p = C.mmap(0, n, 3, 1, fd, 0)
     Shm { id: u.pool(fd, 0, w, h, stride, format, role, of), p, n }

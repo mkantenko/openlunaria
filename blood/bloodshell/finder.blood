@@ -32,8 +32,8 @@ fn Shell.launch_shown(mut s: Shell, i: u64) needs { Sys, std.Unsafe } {
     s.goal = .None
 }
 fn Shell.app_icon(mut s: Shell, u: kit.Ui, n: u64, size: f64) -> str needs { Sys } {
-    let own = after(s.launcher.apps[n].id, "lunaria-")
-    let name = if own is .Some(x) { "lunaria:$x" } else { s.launcher.apps[n].icon.clone() }
+    let own = after(s.launcher.apps[n].id, "sprout-")
+    let name = if own is .Some(x) { "sprout:$x" } else { s.launcher.apps[n].icon.clone() }
     s.icon(u, name, size)
 }
 

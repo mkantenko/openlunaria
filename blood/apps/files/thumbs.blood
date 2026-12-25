@@ -63,7 +63,7 @@ fn Thumbs.drop_wishes(mut t: Thumbs) {
     t.wanted = []
 }
 
-/// `lunaria-files --thumb FILE PICTURE`
+/// `sprout-files --thumb FILE PICTURE`
 fn make_thumb(path: str, out: str) -> bool needs { app.Sys, std.Unsafe } {
     let changed: i64 = try { std.sys.Fs.stat(path)?.modified.ns / 1000000000 } catch { std.sys.IoError { .. } => return false }
     let .Some(im) = small_picture(path) else { return false }
@@ -72,7 +72,7 @@ fn make_thumb(path: str, out: str) -> bool needs { app.Sys, std.Unsafe } {
     // The header first, then whose picture this is.
     let all = std.bytes.Bytes.new()
     all.push_bytes(png.view_of()[0..33])
-    for (name, value) in [("Thumb::URI", app.uri_of(path)), ("Thumb::MTime", "$changed"), ("Software", "Lunaria")] {
+    for (name, value) in [("Thumb::URI", app.uri_of(path)), ("Thumb::MTime", "$changed"), ("Software", "Sprout")] {
         let body = std.bytes.Bytes.new()
         body.push_str("tEXt$name")
         body.push_byte(0)

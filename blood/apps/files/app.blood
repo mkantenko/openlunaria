@@ -95,7 +95,7 @@ priv const CUT: str = "x-special/gnome-copied-files"
 const HUES: [u32; 6] = [0xfff32f23, 0xfff38800, 0xfff2bf00, 0xff30d158, 0xff0a84ff, 0xffbf5af2]
 
 pub fn files(args: Vec<str>) needs { app.Sys, std.Unsafe } {
-    let u = kit.Ui.new("lunaria-files")
+    let u = kit.Ui.new("sprout-files")
     u.lazy = true
     let saved = Habits { list: false, hidden: false, sort: 0, down: false, favorites: [], labels: [Label { name: "Random", color: HUES[0], files: [] }, Label { name: "Designs", color: HUES[1], files: [] }, Label { name: "Photos", color: HUES[2], files: [] }] }
     try { saved = std.json.decode<Habits>(app.read_text(saved_at()))? } catch { std.json.Bad { .. } => kit.log("files: starting with the usual settings") }

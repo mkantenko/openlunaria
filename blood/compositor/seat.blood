@@ -1,6 +1,6 @@
 /// Input: who gets pointer, keyboard and touch events, and what the compositor keeps for itself
 /// (titlebars, window drags, shortcuts, gestures).
-namespace lunaria
+namespace sprout
 
 pub const BTN_LEFT: u32 = 0x110
 pub const BTN_RIGHT: u32 = 0x111

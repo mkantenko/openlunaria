@@ -1,7 +1,8 @@
 namespace terminal
 
 pub fn main() -> u8 needs { std.sys.Host } { provide { std.Unsafe } { provide { kit.Sys } { provide { app.C } { run() } } } }
-fn run() -> u8 needs { app.Sys, std.Unsafe } {
+fn run() -> u8 needs { app.Sys, std.Unsafe, std.sys.Process } {
     if kit.drew_pictures() { return 0 }
+    if !kit.prepare_folders() { return 1 }
     terminal(std.os.args())
 }

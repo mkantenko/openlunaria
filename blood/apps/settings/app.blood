@@ -58,9 +58,9 @@ priv fn all_pages() -> Vec<(str, str, str)> {
 pub fn settings(args: Vec<str>) needs { app.Sys, dbus.C, std.Unsafe } {
     // The toolkit follows the look in this folder, so it has to be there.
     if (try std.sys.Fs.make_dir_all(app.own_dir("CONFIG"))).ok().is_none() { kit.log("settings can't be saved") }
-    let u = kit.Ui.new("lunaria-settings")
+    let u = kit.Ui.new("sprout-settings")
     let s = Setup { errands: [], system: dbus.Conn.system(), asks: Map.new(), net: Net.new(), blue: Blue.new(), power: PowerState { profiles: [] }, audio: Audio { outs: [], ins: [] }, screens: Screens { list: [], inbuf: [], old: "" }, look: LookPage { groups: [] }, more: More.new() }
-    // `lunaria-settings displays` opens that page.
+    // `sprout-settings displays` opens that page.
     if args.len() > 0 { for (name, _, _) in all_pages() { if std.text.ascii_lower_str(name).starts_with(std.text.ascii_lower_str(args[0])) { s.page = name.clone() } } }
     s.conf = app.read_text(conf_path())
     s.listen_system()
@@ -107,7 +107,7 @@ fn Setup.set_conf(mut s: Setup, section: str, key: str, value: str) needs { app.
     // Someone may have edited the file meanwhile.
     let now = app.read_text(conf_path())
     if now.trim().is_empty() {
-        s.trouble = "The settings of the Lunaria desktop don’t exist yet. They are made when it first starts."
+        s.trouble = "The settings of the Sprout desktop don’t exist yet. They are made when it first starts."
         return
     }
     s.conf = conf_set(now, section, key, value)

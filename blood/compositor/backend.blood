@@ -1,5 +1,5 @@
 /// What differs between a real session, a window in another session, and no screen at all.
-namespace lunaria
+namespace sprout
 
 pub fn cursor_is_soft(c: Comp) -> bool {
     match c.backend {
@@ -58,7 +58,7 @@ pub fn switch_vt(mut c: Comp, n: i32) needs { Sys, std.Unsafe } { if c.backend i
 pub fn start_headless(mut c: Comp, count: i32, w: i32, h: i32) needs { Sys, std.Unsafe } {
     for n in 1..count + 1 {
         let v = blank_output("HEADLESS-$n")
-        v.make = "Lunaria"
+        v.make = "Sprout"
         v.model = "headless"
         v.mode = Mode { w, h, preferred: true }
         v.modes = [v.mode]

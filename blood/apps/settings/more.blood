@@ -205,7 +205,7 @@ priv fn facts() -> Vec<(str, str)> needs { app.Sys, std.Unsafe } {
     let model = app.read_text("/sys/devices/virtual/dmi/id/product_version").trim().clone()
     if model.is_empty() || model == "None" || model.starts_with("To be") { model = app.read_text("/sys/devices/virtual/dmi/id/product_name").trim().clone() }
     let all: Vec<(str, str)> = [
-        ("Operating System", "lunariaOS")
+        ("Operating System", "SproutOS")
         ("Computer", "$maker $model".trim().clone())
         ("Processor", std.text.strip_prefix(cpu, ":") ?? cpu.clone())
         ("Memory", gib(kib * 1024.0))

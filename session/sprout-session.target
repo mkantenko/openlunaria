@@ -1,5 +1,5 @@
 [Unit]
-Description=Lunaria desktop session
+Description=Sprout desktop session
 BindsTo=graphical-session.target
 Wants=graphical-session-pre.target
 After=graphical-session-pre.target

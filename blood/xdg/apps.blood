@@ -108,7 +108,7 @@ priv fn list(path: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
 }
 priv fn load(path: str, id: str) -> Option<Entry> needs { std.sys.Fs, std.sys.Env } {
     let .Some(text) = read(path) else { return .None }
-    parse(id, text, User { lang: or(var("LC_ALL"), or(var("LC_MESSAGES"), var("LANG"))), desktop: or(var("XDG_CURRENT_DESKTOP"), "Lunaria") })
+    parse(id, text, User { lang: or(var("LC_ALL"), or(var("LC_MESSAGES"), var("LANG"))), desktop: or(var("XDG_CURRENT_DESKTOP"), "Sprout") })
 }
 
 /// The entry with this id (a trailing `.desktop` is fine), hidden ones included.
@@ -169,7 +169,7 @@ pub fn window_app(all: Vec<Entry>, app_id: str) -> Option<u64> {
     // `org.kde.konsole` for windows that say `konsole`.
     if all.find_index({ e => e.id.lower().ends_with(".$want") }) is .Some(i) { return .Some(i) }
     // Notifications may only have the name on the label; ours come first among the many "Files".
-    if all.find_index({ e => e.name.lower() == want && e.id.starts_with("lunaria-") }) is .Some(i) { return .Some(i) }
+    if all.find_index({ e => e.name.lower() == want && e.id.starts_with("sprout-") }) is .Some(i) { return .Some(i) }
     all.find_index({ e => e.name.lower() == want })
 }
 
@@ -191,7 +191,7 @@ pub fn search(list: Vec<Entry>, typed: str) -> Vec<u64> {
 pub fn Entry.command(e: Entry, files: Vec<str>) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
     let out: Vec<str> = []
     if e.terminal {
-        for t in ["lunaria-terminal", "konsole", "kgx", "foot", "alacritty", "kitty", "xterm"] {
+        for t in ["sprout-terminal", "konsole", "kgx", "foot", "alacritty", "kitty", "xterm"] {
             if runnable(t) {
                 out.push(t.clone())
                 out.push(if t == "kgx" { "--" } else { "-e" })

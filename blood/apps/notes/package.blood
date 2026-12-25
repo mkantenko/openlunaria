@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-/// Notes: `lunaria-notes`.
+/// Notes: `sprout-notes`.
 Package {
     name: "notes"
     version: "0.1.0"
     entry: "notes.main"
     ffi: .Some { value: Ffi {} }
-    deps: [Dep { name: "app", allow_ffi: true }, Dep { name: "kit", allow_ffi: true }]
+    deps: [Dep { name: "app", caps: [.Fs, .Env, .Process], allow_ffi: true }, Dep { name: "kit", caps: [.Fs, .Env, .Process], allow_ffi: true }]
 }

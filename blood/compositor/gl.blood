@@ -2,7 +2,7 @@
 ///
 /// Images hold the top row first, so output pixels, scissors and texture rows all count downward
 /// and nothing is ever flipped.
-namespace lunaria
+namespace sprout
 
 const TEX_2D: u32 = 0x0DE1
 const TEX_EXT: u32 = 0x8D65

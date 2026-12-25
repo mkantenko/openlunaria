@@ -1,6 +1,6 @@
 /// The terminal: a shell behind a pseudo-terminal, its screen drawn with the toolkit.
 ///
-/// `lunaria-terminal [--dir FOLDER] [-e PROGRAM ARGUMENTS..]`
+/// `sprout-terminal [--dir FOLDER] [-e PROGRAM ARGUMENTS..]`
 namespace terminal
 
 priv const PTY: u32 = 1
@@ -66,7 +66,7 @@ pub fn terminal(args: Vec<str>) -> u8 needs { app.Sys, std.Unsafe } {
         i += 1
     }
     if argv.is_empty() { argv.push(if app.env("SHELL").is_empty() { "/bin/sh" } else { app.env("SHELL") }) }
-    let u = kit.Ui.new("lunaria-terminal")
+    let u = kit.Ui.new("sprout-terminal")
     let win = u.window(kit.Window { title: "Console", w: 791, h: 477, min_w: 320, min_h: 200 })
     let (fd, pid) = open_shell(argv, dir)
     if fd < 0 { return 1 }
@@ -114,7 +114,7 @@ priv fn open_shell(argv: Vec<str>, dir: str) -> (i32, i32) needs { app.Sys, std.
     let _ = kit.C.spawn_actions_dup(acts, 0, 2)
     let _ = app.C.setenv(c"TERM", c"xterm-256color", 1)
     let _ = app.C.setenv(c"COLORTERM", c"truecolor", 1)
-    let _ = app.C.setenv(c"TERM_PROGRAM", c"lunaria-terminal", 1)
+    let _ = app.C.setenv(c"TERM_PROGRAM", c"sprout-terminal", 1)
     // POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSIGMASK
     let pid = kit.spawn(argv, acts, 0x88)
     let _ = kit.C.spawn_actions_destroy(acts)

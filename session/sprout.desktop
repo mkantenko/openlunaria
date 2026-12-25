@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=Sprout
+Comment=SproutOS desktop
+Exec=/usr/local/bin/sprout-session
+TryExec=/usr/local/bin/sprout-session
+Type=Application
+DesktopNames=Sprout

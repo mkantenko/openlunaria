@@ -1,0 +1,9 @@
+#!/bin/sh
+# Run by sprout-comp once its Wayland socket exists: hands the session
+# environment to systemd/D-Bus so portals and user services can reach it.
+vars="WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP XDG_SESSION_TYPE SPROUT_SOCKET QT_QPA_PLATFORM"
+systemctl --user import-environment $vars
+dbus-update-activation-environment --systemd $vars
+systemctl --user start sprout-session.target
+# Rings alarms and timers while the Clock window is closed.
+sprout-clock --wait &

@@ -3,7 +3,7 @@
 ///
 /// Outputs are copied from the frame just composited, so sharing a screen costs one blit. While the
 /// session is locked an output shows the lock screen and window contents are refused.
-namespace lunaria
+namespace sprout
 
 priv fn cap_blank() -> Capture { Capture { r: Res {}, kind: .Ext, part: Rect {} } }
 
@@ -369,7 +369,7 @@ priv fn save_shots(mut c: Comp, o: u32, v: Canvas) needs { Sys, std.Unsafe } {
     }
     let mem = read_out(mut c, from, Rect { x: 0, y: 0, w, h }, false)
     for (conn, path) in std.mem.replace(mut c.shots, []) {
-        let fd = C.memfd_create(c"lunaria-shot", 1)
+        let fd = C.memfd_create(c"sprout-shot", 1)
         let _ = C.pwrite(fd, mem, w.to_u64() * h.to_u64() * 4, 0)
         if !spawn_encoder(mut c, fd, w, h, path, conn) { reply(mut c, conn, "{\"ok\":false,\"error\":\"could not start the encoder\"}") }
         let _ = C.close(fd)
@@ -380,7 +380,7 @@ priv fn save_shots(mut c: Comp, o: u32, v: Canvas) needs { Sys, std.Unsafe } {
     }
 }
 
-/// `lunaria-comp --encode-png W H PATH` with the RGBA pixels on standard input.
+/// `sprout-comp --encode-png W H PATH` with the RGBA pixels on standard input.
 pub fn encode_png(w: u32, h: u32, path: str) -> bool needs { Sys, std.Unsafe } {
     let row = w.to_u64() * 4
     let mem = C.malloc(row * h.to_u64())

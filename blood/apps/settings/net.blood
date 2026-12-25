@@ -58,7 +58,7 @@ priv const NM_KEPT: str = "org.freedesktop.NetworkManager.Settings"
 priv const BLUEZ: str = "org.bluez"
 priv const ADAPTER: str = "org.bluez.Adapter1"
 priv const DEVICE: str = "org.bluez.Device1"
-priv const AGENT_PATH: str = "/org/lunaria/settings/agent"
+priv const AGENT_PATH: str = "/org/sprout/settings/agent"
 priv const UPOWER: str = "org.freedesktop.UPower"
 priv const PROFILES: str = "net.hadess.PowerProfiles"
 

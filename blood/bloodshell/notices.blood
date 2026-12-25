@@ -69,7 +69,7 @@ fn Session.notices_called(mut s: Session, m: dbus.Msg) -> bool needs { Sys, std.
             false
         }
         "GetServerInformation" if fits => {
-            s.bus.reply(m, [.Str("bloodshell"), .Str("Lunaria"), .Str("0.1"), .Str("1.2")])
+            s.bus.reply(m, [.Str("bloodshell"), .Str("Sprout"), .Str("0.1"), .Str("1.2")])
             false
         }
         _ => {

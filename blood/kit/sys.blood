@@ -173,7 +173,7 @@ pub fn str_at(p: u64) -> str needs { Sys } {
 /// An environment variable; empty when unset.
 pub fn env(name: std.ffi.CStr) -> str needs { Sys } { str_at(C.getenv(name)) }
 
-pub fn log(text: str) needs { Sys } { let _ = C.write(2, "lunaria: $text\n") }
+pub fn log(text: str) needs { Sys } { let _ = C.write(2, "sprout: $text\n") }
 
 /// Monotonic nanoseconds.
 pub fn now_ns() -> u64 needs { Sys } {

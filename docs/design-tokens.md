@@ -1,4 +1,4 @@
-# Lunaria design tokens
+# Sprout design tokens
 
 Source: Figma file `zzlV3Y71DCsapKzcppOEkP`, read offline (spec dumps of Files window 248:305, taskbar 248:283, control centre 278:6, New Tag dialog 233:116, system dialog 356:9, Switch component 849:25). Figma px = logical px (design canvas 1824x1116). All values live in `blood/kit/theme.blood`. App windows, cards and dialogs are then drawn at `kit.DENSITY` (24/29) of these sizes, so that the 29 px window corner is 24 px on screen; text never goes below `kit.T_LEAST`.
 

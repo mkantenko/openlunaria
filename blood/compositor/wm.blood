@@ -2,7 +2,7 @@
 /// panels leave for them.
 ///
 /// A window's `x`, `y` is the top-left of its content. Its frame adds the titlebar on top.
-namespace lunaria
+namespace sprout
 
 pub const TITLE_H: i32 = 36
 
@@ -543,7 +543,7 @@ pub fn close_window(mut c: Comp, w: u32) { if c.windows.ok(w) { ev(mut c, c.wind
 /// Title or app id changed, or the client chose its decoration.
 pub fn wants_titlebar(c: Comp, w: u32) -> bool {
     let d = c.windows.items[ix(w)].deco
-    d == ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE && !c.windows.items[ix(w)].app_id.starts_with("lunaria-")
+    d == ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE && !c.windows.items[ix(w)].app_id.starts_with("sprout-")
 }
 
 // ---- panels ----

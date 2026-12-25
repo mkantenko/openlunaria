@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Calculator
+Comment=Sprout calculator
+Exec=sprout-calculator
+Icon=sprout-calculator
+Categories=Utility;Calculator;
+StartupWMClass=sprout-calculator

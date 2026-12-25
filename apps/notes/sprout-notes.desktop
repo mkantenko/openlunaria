@@ -2,7 +2,7 @@
 Type=Application
 Name=Notes
 Comment=Take notes
-Exec=lunaria-notes
-Icon=lunaria-notes
+Exec=sprout-notes
+Icon=sprout-notes
 Categories=Utility;TextEditor;
-StartupWMClass=lunaria-notes
+StartupWMClass=sprout-notes

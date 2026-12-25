@@ -2,7 +2,7 @@
 Type=Application
 Name=Weather
 Comment=Weather forecast
-Exec=lunaria-weather
-Icon=lunaria-weather
+Exec=sprout-weather
+Icon=sprout-weather
 Categories=Utility;
-StartupWMClass=lunaria-weather
+StartupWMClass=sprout-weather

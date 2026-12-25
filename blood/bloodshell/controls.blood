@@ -50,7 +50,7 @@ fn Shell.draw_controls(mut s: Shell, mut u: kit.Ui) needs { Sys, std.Unsafe } {
 }
 fn Shell.open_app(mut s: Shell, name: str, args: Vec<str>) needs { Sys, std.Unsafe } {
     s.goal = .None
-    let all: Vec<str> = ["lunaria-$name"]
+    let all: Vec<str> = ["sprout-$name"]
     for a in args { all.push(a.clone()) }
     kit.launch(all, "")
 }

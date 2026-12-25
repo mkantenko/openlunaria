@@ -2,8 +2,8 @@
 Type=Application
 Name=Files
 Comment=Browse files
-Exec=lunaria-files %u
-Icon=lunaria-files
+Exec=sprout-files %u
+Icon=sprout-files
 Categories=System;FileManager;
 MimeType=inode/directory;
-StartupWMClass=lunaria-files
+StartupWMClass=sprout-files

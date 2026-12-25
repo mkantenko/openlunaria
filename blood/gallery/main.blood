@@ -20,7 +20,7 @@ pub fn main() needs { std.sys.Host } { provide { std.Unsafe } { provide { kit.Sy
 
 fn run() needs { kit.Sys, std.Unsafe } {
     if kit.drew_pictures() { return }
-    let u = kit.Ui.new("lunaria-gallery")
+    let u = kit.Ui.new("sprout-gallery")
     let s = State {}
     let _ = u.window(kit.Window { title: "Gallery", w: 1000, h: 720 })
     while true { match move u.next() {

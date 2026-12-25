@@ -66,7 +66,7 @@ priv fn Calc.press(mut c: Calc, k: u8) needs { app.C } {
 }
 
 pub fn calculator() needs { app.Sys, std.Unsafe } {
-    let u = kit.Ui.new("lunaria-calculator")
+    let u = kit.Ui.new("sprout-calculator")
     let c = Calc {}
     let _ = u.window(kit.Window { title: "Calculator", w: 387, h: 566, min_w: 387, min_h: 566, max_w: 387, max_h: 566 })
     while true { match move u.next() {

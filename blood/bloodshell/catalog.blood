@@ -71,8 +71,8 @@ fn Shell.catalog_slice(mut s: Shell, mut u: kit.Ui) needs { Sys, std.Unsafe } {
             let size = SHOWN[s.catalog.icon % SHOWN.len()]
             s.catalog.icon += 1
             if s.catalog.apps[n].hidden { continue }
-            let own = after(s.catalog.apps[n].id, "lunaria-")
-            let name = if own is .Some(x) { "lunaria:$x" } else { s.catalog.apps[n].icon.clone() }
+            let own = after(s.catalog.apps[n].id, "sprout-")
+            let name = if own is .Some(x) { "sprout:$x" } else { s.catalog.apps[n].icon.clone() }
             let px = (size * k).round().to_i32()
             u.prefetch(s.icon_at(u, name, px.to_i64()), px, px)
         } else { return }

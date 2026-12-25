@@ -1,5 +1,5 @@
 /// Runs the desktop in a window of another Wayland session, as that session's client.
-namespace lunaria
+namespace sprout
 
 // Our objects on the host, in the order they are created.
 const H_REGISTRY: u32 = 2
@@ -139,7 +139,7 @@ pub fn connect_host(mut c: Comp, dir: str, display: str, size: (i32, i32)) -> bo
     hq(mut c, H_SEAT, WL_SEAT_GET_KEYBOARD, [H_KEYBOARD])
     if c.host.touch { hq(mut c, H_SEAT, WL_SEAT_GET_TOUCH, [H_TOUCH]) } else { hq(mut c, H_COMPOSITOR, WL_COMPOSITOR_CREATE_REGION, [H_TOUCH]) }
     if shapes { hq(mut c, H_SHAPES, WP_CURSOR_SHAPE_MANAGER_V1_GET_POINTER, [H_SHAPE, H_POINTER]) } else { hq(mut c, H_COMPOSITOR, WL_COMPOSITOR_CREATE_REGION, [H_SHAPE]) }
-    for (op, text) in [(XDG_TOPLEVEL_SET_TITLE, "Lunaria"), (XDG_TOPLEVEL_SET_APP_ID, "nested-lunaria")] {
+    for (op, text) in [(XDG_TOPLEVEL_SET_TITLE, "Sprout"), (XDG_TOPLEVEL_SET_APP_ID, "nested-sprout")] {
         let m = Msg.new()
         m.s(text)
         hs(mut c, H_TOPLEVEL, op, m)
@@ -155,7 +155,7 @@ pub fn connect_host(mut c: Comp, dir: str, display: str, size: (i32, i32)) -> bo
 /// The host's window becomes our only monitor.
 pub fn start_nested(mut c: Comp) needs { Sys, std.Unsafe } {
     let v = blank_output("nested")
-    v.make = "Lunaria"
+    v.make = "Sprout"
     v.model = "window"
     v.mode = Mode { w: c.host.w, h: c.host.h, preferred: true }
     v.modes = [v.mode]

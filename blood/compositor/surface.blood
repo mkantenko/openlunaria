@@ -1,5 +1,5 @@
 /// Surfaces: double-buffered state, subsurfaces, buffers and how they become textures.
-namespace lunaria
+namespace sprout
 
 const FMT_ARGB: u32 = 0x34325241
 const FMT_XRGB: u32 = 0x34325258

@@ -1,8 +1,9 @@
 namespace files
 
 pub fn main() -> u8 needs { std.sys.Host } { provide { std.Unsafe } { provide { kit.Sys } { provide { app.C } { run() } } } }
-fn run() -> u8 needs { app.Sys, std.Unsafe } {
+fn run() -> u8 needs { app.Sys, std.Unsafe, std.sys.Process } {
     if kit.drew_pictures() { return 0 }
+    if !kit.prepare_folders() { return 1 }
     let args = std.os.args()
     // How it starts itself to make a preview of a file.
     if args.len() == 3 && args[0] == "--thumb" { return if make_thumb(args[1], args[2]) { 0 } else { 1 } }

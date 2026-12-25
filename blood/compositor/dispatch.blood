@@ -1,5 +1,5 @@
 /// Sends each request to its handler, and clears up after every object that ends.
-namespace lunaria
+namespace sprout
 
 /// Everything clients can bind, except outputs, which come and go.
 pub fn add_globals(mut c: Comp) {

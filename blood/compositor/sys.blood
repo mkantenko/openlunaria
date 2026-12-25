@@ -1,6 +1,6 @@
 /// Every C function the compositor calls, and the raw-memory helpers around them.
 /// Pointers cross as plain `u64`; nothing outside this file and the backends does arithmetic on them.
-namespace lunaria
+namespace sprout
 
 pub extern service C {
     fn open(path: std.ffi.CStr, flags: i32) -> i32 = "open";
@@ -245,9 +245,9 @@ pub extern service Seatd {
     fn switch_session(seat: u64, n: i32) -> i32 = "libseat_switch_session";
     fn get_fd(seat: u64) -> i32 = "libseat_get_fd";
     fn dispatch(seat: u64, timeout: i32) -> i32 = "libseat_dispatch";
-    @c_symbol("lunaria_seat_on")
+    @c_symbol("sprout_seat_on")
     fn on_sym() -> std.ffi.CFn<fn(u64, u64) -> ()>
-    @c_symbol("lunaria_seat_off")
+    @c_symbol("sprout_seat_off")
     fn off_sym() -> std.ffi.CFn<fn(u64, u64) -> ()>
 }
 
@@ -323,9 +323,9 @@ pub extern service Input {
     fn tablet_tip(e: u64) -> i32 = "libinput_event_tablet_tool_get_tip_state";
     fn tablet_button(e: u64) -> u32 = "libinput_event_tablet_tool_get_button";
     fn tablet_button_state(e: u64) -> i32 = "libinput_event_tablet_tool_get_button_state";
-    @c_symbol("lunaria_open_device")
+    @c_symbol("sprout_open_device")
     fn open_sym() -> std.ffi.CFn<fn(std.ffi.CStr, i32, u64) -> i32>
-    @c_symbol("lunaria_close_device")
+    @c_symbol("sprout_close_device")
     fn close_sym() -> std.ffi.CFn<fn(i32, u64) -> ()>
 }
 
@@ -373,7 +373,7 @@ pub fn c_dup(b: [u8]) -> u64 needs { Sys, std.Unsafe } {
 // ---- small OS helpers ----
 
 pub fn log(text: str) needs { Sys } {
-    let _ = C.write(2, "lunaria-comp: $text\n")
+    let _ = C.write(2, "sprout-comp: $text\n")
 }
 
 /// Monotonic nanoseconds.
@@ -430,7 +430,7 @@ pub fn unlink(path: str) needs { Sys } {
 
 /// A read-only descriptor holding `data`, for keymaps and format tables.
 pub fn memfd_with(data: [u8]) -> i32 needs { Sys } {
-    let fd = C.memfd_create(c"lunaria", 3)
+    let fd = C.memfd_create(c"sprout", 3)
     let _ = C.write(fd, data)
     // F_ADD_SEALS: seal | shrink | grow | write
     let _ = C.fcntl(fd, 1033, 15)

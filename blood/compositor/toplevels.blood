@@ -1,6 +1,6 @@
 /// The window list other programs see: `wlr-foreign-toplevel` for the taskbar, which may also act on
 /// windows, and `ext-foreign-toplevel-list`, which may only look.
-namespace lunaria
+namespace sprout
 
 pub fn toplevel_new(mut c: Comp, w: u32) {
     for m in c.wlr_lists.clone() { add_wlr(mut c, m, w) }

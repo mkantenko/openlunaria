@@ -1,0 +1,14 @@
+#!/bin/sh
+# Entry point for the "Sprout" session; started by the display manager.
+export XDG_CURRENT_DESKTOP=Sprout
+export XDG_SESSION_DESKTOP=sprout
+export XDG_SESSION_TYPE=wayland
+export QT_QPA_PLATFORM="wayland;xcb"
+export MOZ_ENABLE_WAYLAND=1
+export ELECTRON_OZONE_PLATFORM_HINT=auto
+export PATH="$HOME/.local/bin:$PATH"
+
+sprout-comp "$@"
+status=$?
+systemctl --user stop sprout-session.target graphical-session.target 2>/dev/null
+exit $status

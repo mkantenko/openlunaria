@@ -1,6 +1,6 @@
 /// Clipboard, primary selection and drag and drop. The four protocols differ only in opcodes, so
 /// one source, device and offer serve them all.
-namespace lunaria
+namespace sprout
 
 priv fn offer_iface(k: DataKind) -> u32 {
     match k {

@@ -189,7 +189,7 @@ fn Shell.settle_preview(mut s: Shell, mut u: kit.Ui) needs { Sys, std.Unsafe } {
         s.shut(mut u, .Preview)
         if s.popup == .None { for id in [x.id for x in u.screens if x.ready] { s.show(mut u, .Catcher, catcher(id)) } }
     }
-    let l = kit.Layer { keys: if s.preview.menu { .Exclusive } else { .None }, name: "lunaria-preview", level: 2, w: wide.to_i32(), h: tall.to_i32(), left: true, bottom: true, margin: (0, 0, over_bar(8.0), left.round().to_i32()), zone: -1, screen: s.preview.screen }
+    let l = kit.Layer { keys: if s.preview.menu { .Exclusive } else { .None }, name: "sprout-preview", level: 2, w: wide.to_i32(), h: tall.to_i32(), left: true, bottom: true, margin: (0, 0, over_bar(8.0), left.round().to_i32()), zone: -1, screen: s.preview.screen }
     let old = s.open.find_index({ o => o.part == .Preview })
     if old is .Some(i) && s.open[i].screen == s.preview.screen { u.set_layer(s.open[i].win, l) } else {
         s.shut(mut u, .Preview)
@@ -352,7 +352,7 @@ fn Shell.settle_art(mut s: Shell) needs { Sys, std.Unsafe } {
         s.art.loading = kit.start(["curl", "-sfL", "--proto", "=http,https", "--max-time", "15", "--max-filesize", "8000000", "-o", art_file(from), from], [])
     }
 }
-priv fn art_file(from: str) -> str needs { Sys } { "${env("XDG_RUNTIME_DIR")}/lunaria-art-${std.hash.xxh64(from, 0)}" }
+priv fn art_file(from: str) -> str needs { Sys } { "${env("XDG_RUNTIME_DIR")}/sprout-art-${std.hash.xxh64(from, 0)}" }
 fn Shell.art_loaded(mut s: Shell) needs { Sys, std.Unsafe } {
     let ok = kit.finish(s.art.loading) == 0
     s.art.loading = kit.Child {}

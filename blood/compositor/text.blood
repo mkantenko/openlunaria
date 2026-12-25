@@ -1,5 +1,5 @@
 /// Input methods: `text-input-v3` for applications, `input-method-v2` for the program that composes.
-namespace lunaria
+namespace sprout
 
 pub fn on_text_manager(mut c: Comp, r: Res, op: u32, a: Args) needs { Sys, std.Unsafe } {
     if op != ZWP_TEXT_INPUT_MANAGER_V3_GET_TEXT_INPUT { return }

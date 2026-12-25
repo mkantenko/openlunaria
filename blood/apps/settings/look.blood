@@ -20,7 +20,7 @@ priv fn picture_groups(assets: str) -> Vec<(str, Vec<str>)> needs { app.Sys } {
     names.sort()
     let out: Vec<(str, Vec<str>)> = []
     for (title, begin) in [("Ultra Glass", "ultraglass"), ("Abstraction", "abstraction"), ("Ethereal", "ethereal"), ("Weather", "clouds"), ("Text", "codename-text")] {
-        // "" is the picture that comes with Lunaria.
+        // "" is the picture that comes with Sprout.
         let own: Vec<str> = if title == "Ultra Glass" { [""] } else { [] }
         for n in names { if n.starts_with(begin) { own.push("$dir/$n") } }
         if !own.is_empty() { out.push((title.clone(), own)) }

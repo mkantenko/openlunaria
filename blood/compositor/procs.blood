@@ -1,5 +1,5 @@
 /// Child processes: the shell and the X11 bridge, restarted when they die; autostart; shortcuts' commands.
-namespace lunaria
+namespace sprout
 
 const RESTARTS: u64 = 5
 const RESTART_WINDOW: u64 = 60000000000
@@ -69,15 +69,15 @@ priv fn free_display(c: Comp) -> i32 needs { Sys } {
 /// Prepares the environment every child inherits and starts the session's programs.
 pub fn start_session(mut c: Comp, bare: bool) needs { Sys, std.Unsafe } {
     put_env(c"WAYLAND_DISPLAY", c.socket)
-    put_env(c"LUNARIA_SOCKET", c.ipc.path)
-    put_env(c"XDG_CURRENT_DESKTOP", "Lunaria")
+    put_env(c"SPROUT_SOCKET", c.ipc.path)
+    put_env(c"XDG_CURRENT_DESKTOP", "Sprout")
     put_env(c"XDG_SESSION_TYPE", "wayland")
     let _ = C.unsetenv(c"WAYLAND_SOCKET")
     if bare { return }
     let x = ":${free_display(c)}"
     put_env(c"DISPLAY", x)
     c.procs.kids.push(Kid { name: "xwayland-satellite", argv: ["xwayland-satellite", x], starts: [], retry: 1 })
-    let shell = env(c"LUNARIA_SHELL_CMD")
+    let shell = env(c"SPROUT_SHELL_CMD")
     c.procs.kids.push(Kid { name: "shell", argv: ["sh", "-c", if shell.is_empty() { "exec bloodshell" } else { shell }], starts: [], retry: 1 })
     if c.backend is .Drm { for line in c.cfg.spawn { spawn_command(line) } }
 }

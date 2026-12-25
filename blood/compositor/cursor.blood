@@ -1,5 +1,5 @@
 /// Pointer pictures from XCursor themes, for screens where no host draws the cursor.
-namespace lunaria
+namespace sprout
 
 pub struct CursorPic { name: str, size: i32, frames: Vec<CursorFrame>, total: u64 = 0 }
 @derive(Copy)

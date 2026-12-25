@@ -79,7 +79,7 @@ pub fn clock(quiet: bool) needs { app.Sys, std.Unsafe } {
     if door < 0 { return }
     // TFD_NONBLOCK | TFD_CLOEXEC, on the wall clock, so it also fires on time after a suspend.
     let c = Clock { s: load_clock(), home: app.env("TZ"), wake: app.C.timerfd_create(0, 0x80800), door, offsets: [], laps: [], zones: [] }
-    let u = kit.Ui.new("lunaria-clock")
+    let u = kit.Ui.new("sprout-clock")
     u.watch(c.wake, WAKE, 1)
     u.watch(door, DOOR, 1)
     c.check(mut u)
@@ -111,7 +111,7 @@ pub fn clock(quiet: bool) needs { app.Sys, std.Unsafe } {
 
 /// A pipe with a name: whoever locks it is the clock, everyone else knocks on it. -1 after knocking.
 priv fn open_door(quiet: bool) -> i32 needs { app.Sys } {
-    let path = "${app.env("XDG_RUNTIME_DIR")}/lunaria-clock"
+    let path = "${app.env("XDG_RUNTIME_DIR")}/sprout-clock"
     provide { std.mem.Arena } { try { let _ = app.C.mkfifo(std.ffi.CStr.from_str(path)?, 0x180) } catch { std.Malformed { .. } => kit.log("bad path $path") } }
     // O_RDWR | O_NONBLOCK
     let fd = kit.open_path(path, 0x802)

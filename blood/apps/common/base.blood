@@ -69,7 +69,7 @@ pub fn long_date(t: std.time.DateTime) -> str {
 pub fn own_dir(kind: str) -> str needs { std.sys.Env } {
     let base = env("XDG_${kind}_HOME")
     if base.is_empty() { base = "${env("HOME")}/${if kind == "CONFIG" { ".config" } else { ".local/share" }}" }
-    "$base/lunaria"
+    "$base/sprout"
 }
 /// The text of a file; empty when it can't be read.
 pub fn read_text(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "" }
@@ -106,7 +106,7 @@ pub fn exists(path: str) -> bool needs { Sys } { kit.exists(path) }
 /// The program of another app, "files" or "terminal": the one beside this one, or whichever is installed.
 pub fn program(name: str) -> str needs { Sys } {
     let own = (try std.sys.Fs.read_link("/proc/self/exe")).ok() ?? ""
-    let near = "${folder_of(own)}/lunaria-$name"
-    if exists(near) { near } else { "lunaria-$name" }
+    let near = "${folder_of(own)}/sprout-$name"
+    if exists(near) { near } else { "sprout-$name" }
 }
 pub fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }

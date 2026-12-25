@@ -1,8 +1,8 @@
 /// Generated from config/compositor.toml by `make blood-defaults`; edit that file instead.
-namespace lunaria
+namespace sprout
 
-pub const DEFAULT_CONFIG: str = r##"# LunariaOS compositor configuration.
-# Installed to ~/.config/lunaria/compositor.toml on first run if missing.
+pub const DEFAULT_CONFIG: str = r##"# SproutOS compositor configuration.
+# Installed to ~/.config/sprout/compositor.toml on first run if missing.
 
 [input.keyboard]
 layout = "us,ua"
@@ -71,7 +71,7 @@ layer_fade_ms = 150
 dpms_timeout = 600 # seconds of inactivity before the screen is switched off; 0 disables
 
 [[layer_rule]]
-namespace = "lunaria-taskbar"
+namespace = "sprout-taskbar"
 radius = 23 # Figma 248:283
 blur = true
 shadow = true
@@ -81,57 +81,57 @@ shadow_offset_y = 3
 shadow_color = "#40000000" # #000000 @ 25%
 
 # Shell popups: radius matches each card's own corner radius, so the clip and shadow hug the card.
-# lunaria-notifications (a stack of separate cards) has no rule.
+# sprout-notifications (a stack of separate cards) has no rule.
 [[layer_rule]]
-namespace = "lunaria-controlcenter"
+namespace = "sprout-controlcenter"
 radius = 24
 blur = true
 shadow = true
 
 [[layer_rule]]
-namespace = "lunaria-launcher"
+namespace = "sprout-launcher"
 radius = 22
 blur = true
 shadow = true
 
 [[layer_rule]]
-namespace = "lunaria-osd"
+namespace = "sprout-osd"
 radius = 26
 blur = true
 shadow = true
 
 [[layer_rule]]
-namespace = "lunaria-power"
+namespace = "sprout-power"
 radius = 32 # 27 while it asks to confirm, 32 otherwise
 blur = true
 shadow = true
 
 [[layer_rule]]
-namespace = "lunaria-preview"
+namespace = "sprout-preview"
 radius = 20
 blur = true
 shadow = true
 
 [[layer_rule]]
-namespace = "lunaria-miniplayer"
+namespace = "sprout-miniplayer"
 radius = 33
 blur = true
 shadow = true
 
 [[layer_rule]]
-namespace = "lunaria-notification-center"
+namespace = "sprout-notification-center"
 radius = 32
 blur = true
 shadow = true
 
 [[layer_rule]]
-namespace = "lunaria-switcher"
+namespace = "sprout-switcher"
 radius = 16
 blur = true
 shadow = true
 
 [[window_rule]]
-app_id = "lunaria-terminal"
+app_id = "sprout-terminal"
 blur = true
 
 # Bind values: "shell:<action>", "spawn:<shell command>" or a builtin.
@@ -189,7 +189,7 @@ action = "shell:power.show"
 
 [[bind]]
 keys = "Super+Return"
-action = "spawn:lunaria-terminal"
+action = "spawn:sprout-terminal"
 
 [[bind]]
 keys = "Super+Shift+E"

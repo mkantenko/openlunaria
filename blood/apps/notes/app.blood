@@ -1,4 +1,4 @@
-/// Notes: every note is a text file in `~/.local/share/lunaria/notes`, its title on the first line.
+/// Notes: every note is a text file in `~/.local/share/sprout/notes`, its title on the first line.
 namespace notes
 
 priv struct Note {
@@ -38,7 +38,7 @@ priv const FACES: [str; 40] = [
 
 pub fn notes() needs { app.Sys, std.Unsafe } {
     let n = load_notes()
-    let u = kit.Ui.new("lunaria-notes")
+    let u = kit.Ui.new("sprout-notes")
     let _ = u.window(kit.Window { title: "Notes", w: 898, h: 581, min_w: 700, min_h: 400 })
     while true { match move u.next() {
         .Draw { .. } => n.draw(mut u)

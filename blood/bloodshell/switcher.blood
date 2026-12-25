@@ -71,9 +71,9 @@ fn Shell.settle_switcher(mut s: Shell, mut u: kit.Ui) needs { Sys } {
     }
     if s.has(.Switcher) { return }
     for x in [x.id for x in u.screens if x.ready] {
-        s.show(mut u, .Dim, kit.Layer { name: "lunaria-dim", level: 3, top: true, bottom: true, left: true, right: true, margin: (0, 0, 0, 0), zone: -1, screen: x, keep: false })
+        s.show(mut u, .Dim, kit.Layer { name: "sprout-dim", level: 3, top: true, bottom: true, left: true, right: true, margin: (0, 0, 0, 0), zone: -1, screen: x, keep: false })
     }
-    s.show(mut u, .Switcher, kit.Layer { name: "lunaria-switcher", level: 3, margin: (0, 0, 0, 0), zone: -1 })
+    s.show(mut u, .Switcher, kit.Layer { name: "sprout-switcher", level: 3, margin: (0, 0, 0, 0), zone: -1 })
     let (w, h) = s.tile_size(u)
     let k: f64 = 1.0
     for x in u.screens { k = k.max(x.scale.to_f64()) }

@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-/// What several of the Lunaria apps need: C functions, saved state, the local time, folders.
+/// What several of the Sprout apps need: C functions, saved state, the local time, folders.
 Package {
     name: "app"
     version: "0.1.0"
-    deps: [Dep { name: "kit", allow_ffi: true }]
+    deps: [Dep { name: "kit", caps: [.Fs, .Env, .Process], allow_ffi: true }]
     ffi: .Some { value: Ffi {
         symbols: ["chdir", "grantpt", "ioctl", "posix_openpt", "ptsname", "unlockpt", "flock", "mkfifo", "timerfd_*", "localtime_r", "setenv", "snprintf", "time", "tzset", "unsetenv", "getxattr", "setxattr", "removexattr", "statvfs", "inotify_*", "socketpair", "socket", "connect", "send"]
     } }

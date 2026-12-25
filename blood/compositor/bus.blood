@@ -1,6 +1,6 @@
 /// A small D-Bus client for logind: hold back sleep until the screen is locked, lock when asked,
 /// and set the brightness.
-namespace lunaria
+namespace sprout
 
 pub struct Bus {
     fd: i32 = -1
@@ -125,7 +125,7 @@ priv fn manager(mut c: Comp, member: str, sig: str, body: [u8]) -> u32 needs { S
 priv fn hold_sleep(mut c: Comp) needs { Sys, std.Unsafe } {
     if !(c.backend is .Drm) || c.bus.hold >= 0 { return }
     let b = std.bytes.Bytes.new()
-    for s in ["sleep", "Lunaria", "Lock the screen first", "delay"] { put_s(mut b, s) }
+    for s in ["sleep", "Sprout", "Lock the screen first", "delay"] { put_s(mut b, s) }
     c.bus.inhibit = manager(mut c, "Inhibit", "ssss", b)
 }
 pub fn bus_brightness(mut c: Comp, device: str, value: u32) needs { Sys, std.Unsafe } {

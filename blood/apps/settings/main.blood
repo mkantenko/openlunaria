@@ -1,8 +1,9 @@
 namespace settings
 
 pub fn main() -> u8 needs { std.sys.Host } { provide { std.Unsafe } { provide { kit.Sys } { provide { app.C } { provide { dbus.C } { run() } } } } }
-fn run() -> u8 needs { app.Sys, dbus.C, std.Unsafe } {
+fn run() -> u8 needs { app.Sys, dbus.C, std.Unsafe, std.sys.Process } {
     if kit.drew_pictures() { return 0 }
+    if !kit.prepare_folders() { return 1 }
     settings(std.os.args())
     0
 }

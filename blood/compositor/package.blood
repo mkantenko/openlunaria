@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 Package {
-    name: "lunaria"
+    name: "sprout"
     version: "0.1.0"
-    entry: "lunaria.main"
-    deps: [Dep { name: "toml", source: .Blood }]
+    entry: "sprout.main"
+    deps: [Dep { name: "migration", caps: [.Fs, .Env, .Process] }, Dep { name: "toml", source: .Blood }]
     ffi: .Some { value: Ffi {
         symbols: [
             "@indirect"
@@ -13,7 +13,7 @@ Package {
             "pread", "pwrite", "read", "readdir", "recvmsg", "sendmsg", "setenv", "signalfd", "sigprocmask"
             "socket", "strlen", "unlink", "unsetenv", "waitpid", "write"
             "egl*", "gl*", "gbm_*", "drm*", "libinput_*", "libseat_*", "udev_*", "xkb_*", "FT_*", "Fc*"
-            "lunaria_*"
+            "sprout_*"
         ]
         linux: Link { libs: ["EGL", "GLESv2", "gbm", "drm", "input", "seat", "udev", "xkbcommon", "freetype", "fontconfig"] }
     } }

@@ -1,5 +1,5 @@
 /// The Wayland wire protocol, server side: connections, message decoding, object ids, globals.
-namespace lunaria
+namespace sprout
 
 const SERVER_IDS: u32 = 0xff000000
 /// A client that lets this much pile up unread is not coming back.

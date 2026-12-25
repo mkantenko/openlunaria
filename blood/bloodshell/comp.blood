@@ -13,7 +13,7 @@ pub struct Compositor {
 pub enum Wish { Launcher, Notices, Controls, Power, Lock, SwitchNext, SwitchPrev, SwitchDone, SwitchCancel }
 
 pub fn Compositor.open() -> Compositor needs { Sys, std.Unsafe } {
-    let c = Compositor { fd: dial(env("LUNARIA_SOCKET")), inbuf: [], layouts: [] }
+    let c = Compositor { fd: dial(env("SPROUT_SOCKET")), inbuf: [], layouts: [] }
     c.ask("{\"cmd\":\"subscribe\"}")
     c.ask("{\"cmd\":\"layout_get\"}")
     c

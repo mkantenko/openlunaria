@@ -1,5 +1,5 @@
-/// The control socket: JSON lines, used by the shell and by `lunaria-comp msg`.
-namespace lunaria
+/// The control socket: JSON lines, used by the shell and by `sprout-comp msg`.
+namespace sprout
 
 const MAX_LINE: u64 = 1048576
 
@@ -9,7 +9,7 @@ pub fn Ipc.new() -> Ipc { Ipc { conns: Slab.new() } }
 priv fn blank_conn() -> Conn { Conn { inbuf: std.bytes.Bytes.new(), out: std.bytes.Bytes.new() } }
 
 pub fn open_ipc(mut c: Comp, dir: str) -> bool needs { Sys, std.Unsafe } {
-    c.ipc.path = "$dir/lunaria-${c.socket}.sock"
+    c.ipc.path = "$dir/sprout-${c.socket}.sock"
     unlink(c.ipc.path)
     c.ipc.fd = listen_unix(c.ipc.path)
     if c.ipc.fd < 0 { return false }
@@ -171,7 +171,7 @@ priv fn answer_line(mut c: Comp, k: u32, line: [u8]) needs { Sys, std.Unsafe } {
     }
 }
 
-/// `lunaria-comp msg`: sends one request and prints what comes back.
+/// `sprout-comp msg`: sends one request and prints what comes back.
 pub fn msg_client(path: str, line: str) -> i32 needs { Sys, std.Unsafe } {
     let fd = C.socket(1, 0x80001, 0)
     let addr = unix_addr(path)

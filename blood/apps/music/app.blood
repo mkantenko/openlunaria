@@ -65,7 +65,7 @@ fn music(args: Vec<str>) needs { app.Sys, dbus.C, std.Unsafe } {
         s.now = 0
         s.at = 0.0
     }
-    let u = kit.Ui.new("lunaria-music")
+    let u = kit.Ui.new("sprout-music")
     let m = Music { s: move s, mpv: Mpv { got: [] }, bus: dbus.Conn.none(), past: [], heard: Set.new(), chosen: [] }
     m.win = u.window(kit.Window { title: "Music", w: WIDE, h: TALL, min_w: WIDE, min_h: TALL, max_w: WIDE, max_h: TALL })
     m.join_bus()
@@ -279,7 +279,7 @@ priv fn Music.cover_done(mut m: Music, mut u: kit.Ui) needs { app.Sys, dbus.C, s
 priv fn cover_dir() -> str needs { std.sys.Env } {
     let base = app.env("XDG_CACHE_HOME")
     if base.is_empty() { base = "${app.env("HOME")}/.cache" }
-    "$base/lunaria/covers"
+    "$base/sprout/covers"
 }
 /// The picture many albums keep next to their tracks.
 priv fn beside(path: str) -> str needs { app.Sys } {

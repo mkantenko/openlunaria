@@ -56,11 +56,11 @@ pub fn pam_main() -> u8 needs { Sys, Pam, std.Unsafe } {
     kit.wr64(conv, Pam.talk_sym().raw())
     kit.wr64(conv + 8, password)
     let handle = kit.zalloc(8)
-    let dir = env("LUNARIA_PAM_DIR")
-    if dir.is_empty() { dir = "${env("HOME")}/.local/share/lunaria/pam" }
+    let dir = env("SPROUT_PAM_DIR")
+    if dir.is_empty() { dir = "${env("HOME")}/.local/share/sprout/pam" }
     let folder = kit.c_dup(std.bytes.of_str(dir))
     // Without its own file the shell uses the one text logins use, so nobody is locked out.
-    let r = if exists("$dir/lunaria-lock") { Pam.start_in(c"lunaria-lock", user, conv, folder, handle) } else { Pam.start(c"login", user, conv, handle) }
+    let r = if exists("$dir/sprout-lock") { Pam.start_in(c"sprout-lock", user, conv, folder, handle) } else { Pam.start(c"login", user, conv, handle) }
     if r == 0 {
         r = Pam.authenticate(kit.rd64(handle), 0)
         if r == 0 { r = Pam.account(kit.rd64(handle), 0) }

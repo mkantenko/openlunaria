@@ -1,0 +1,26 @@
+namespace migration
+
+test "first start copies old state once and translates only desktop references" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("sprout")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let base = temp.path()
+        let old = "$base/lunaria"
+        let dest = "$base/sprout"
+        let config = "namespace = \"lunaria-taskbar\" # custom\naction = 'spawn:lunaria-terminal -e top'\n"
+        let note = "# Lunaria\n\n\"lunaria-notes\""
+        std.sys.Fs.make_dir_all("$old/notes")?
+        std.sys.write_text("$old/compositor.toml", config)?
+        std.sys.write_text("$old/look.json", "[\"lunaria-files\",\"/pictures/lunaria-files.png\"]")?
+        std.sys.write_text("$old/notes/1.md", note)?
+        assert copy_folder(dest)
+        assert std.sys.Fs.read_text("$dest/compositor.toml")? == config.replace("lunaria-", "sprout-")
+        assert std.sys.Fs.read_text("$old/compositor.toml")? == config
+        assert std.sys.Fs.read_text("$dest/look.json")? == "[\"sprout-files\",\"/pictures/lunaria-files.png\"]"
+        assert std.sys.Fs.read_text("$dest/notes/1.md")? == note
+        std.sys.write_text("$dest/notes/1.md", "edited")?
+        assert copy_folder(dest)
+        assert std.sys.Fs.read_text("$dest/notes/1.md")? == "edited"
+        assert std.sys.Fs.read_text("$old/notes/1.md")? == note
+    }
+}

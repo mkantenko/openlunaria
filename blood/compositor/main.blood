@@ -1,8 +1,8 @@
-/// `lunaria-comp`: the Lunaria desktop's compositor and window manager.
-namespace lunaria
+/// `sprout-comp`: the Sprout desktop's compositor and window manager.
+namespace sprout
 
-const USAGE: str = r"usage: lunaria-comp [--nested | --headless] [options]
-       lunaria-comp msg [--socket PATH] JSON
+const USAGE: str = r"usage: sprout-comp [--nested | --headless] [options]
+       sprout-comp msg [--socket PATH] JSON
 
   --nested          run in a window of the current Wayland session
   --headless        run without a screen
@@ -192,9 +192,9 @@ priv fn compositor(backend: BackendKind, bare: bool, trace: bool, count: i32, si
     }
     open_bus(mut c)
     watch_config(mut c)
-    let _ = C.write(1, "WAYLAND_DISPLAY=${c.socket}\nLUNARIA_SOCKET=${c.ipc.path}\n")
+    let _ = C.write(1, "WAYLAND_DISPLAY=${c.socket}\nSPROUT_SOCKET=${c.ipc.path}\n")
     start_session(mut c, bare)
-    if backend is .Drm { let _ = spawn(["lunaria-session-start"], -1, false) }
+    if backend is .Drm { let _ = spawn(["sprout-session-start"], -1, false) }
     run_loop(mut c)
     stop_children(c)
     unlink(c.ipc.path)
@@ -206,11 +206,11 @@ priv fn compositor(backend: BackendKind, bare: bool, trace: bool, count: i32, si
 pub fn main() needs { std.sys.Env, std.os.Libc } {
     let args = std.os.args()
     let code = 0
-    provide { std.Unsafe } { provide { Sys } { code = start(args) } }
+    provide { std.Unsafe, std.sys.SystemFs, std.sys.SystemProcess } { provide { Sys } { code = start(args) } }
     std.os.exit(code.to_u8())
 }
 /// `args` leaves out the program's name.
-priv fn start(args: Vec<str>) -> i32 needs { Sys, std.Unsafe } {
+priv fn start(args: Vec<str>) -> i32 needs { Sys, std.Unsafe, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let backend: BackendKind = .Drm
     let bare = false
     let trace = false
@@ -218,14 +218,14 @@ priv fn start(args: Vec<str>) -> i32 needs { Sys, std.Unsafe } {
     let size = (0i32, 0i32)
     let k: u64 = 0
     if args.len() > 0 && args[0] == "msg" {
-        let path = env(c"LUNARIA_SOCKET")
+        let path = env(c"SPROUT_SOCKET")
         k = 1
         if args.len() > 2 && args[1] == "--socket" {
             path = args[2].clone()
             k = 3
         }
         if k >= args.len() || path.is_empty() {
-            log("msg needs a request, and LUNARIA_SOCKET or --socket")
+            log("msg needs a request, and SPROUT_SOCKET or --socket")
             return 2
         }
         return msg_client(path, args[k])
@@ -234,6 +234,9 @@ priv fn start(args: Vec<str>) -> i32 needs { Sys, std.Unsafe } {
         let w = std.num.parse_u32(args[1]) ?? 0
         let h = std.num.parse_u32(args[2]) ?? 0
         return if w > 0 && h > 0 && encode_png(w, h, args[3]) { 0 } else { 1 }
+    }
+    if args.len() == 3 && args[0] == "--migrate" {
+        return if migration.copy_folder(args[1]) && migration.copy_folder(args[2]) { 0 } else { 1 }
     }
     while k < args.len() {
         match args[k] {
@@ -259,6 +262,10 @@ priv fn start(args: Vec<str>) -> i32 needs { Sys, std.Unsafe } {
             }
         }
         k += 1
+    }
+    if !migration.prepare() {
+        log("could not copy previous desktop settings or data")
+        return 1
     }
     compositor(backend, bare, trace, count, size)
 }
