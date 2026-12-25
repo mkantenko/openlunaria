@@ -186,7 +186,7 @@ action = "shell:power.show"
 
 [[bind]]
 keys = "Super+Return"
-action = "spawn:konsole"
+action = "spawn:lunaria-app terminal"
 
 [[bind]]
 keys = "Super+Shift+E"
