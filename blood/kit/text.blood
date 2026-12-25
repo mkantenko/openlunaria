@@ -1,0 +1,345 @@
+/// Fonts, shaping, line breaking and the glyph cache.
+namespace kit
+
+@derive(Copy, Eq)
+pub enum Family { Sans, Mono }
+
+/// How a piece of text is set, in pixels.
+@derive(Copy, Eq)
+pub struct Type { family: Family = .Sans, size: f64 = 18.0, weight: i32 = 500, spacing: f64 = 0.0 }
+
+pub struct Face {
+    path: str
+    weight: i32
+    size: i32
+    ft: u64
+    hb: u64
+    /// Colour glyphs, painted by HarfBuzz.
+    color: bool = false
+    /// Slants or thickens a font that has no such style itself.
+    bold: bool = false
+}
+@derive(Copy)
+pub struct Glyph { face: u32, id: u32, x: f64, y: f64, adv: f64, at: u32 }
+/// One line, shaped.
+pub struct Run { glyphs: Vec<Glyph>, w: f64, len: u64 }
+pub struct Mask { w: i32 = 0, h: i32 = 0, left: i32 = 0, top: i32 = 0, color: bool = false, px: Vec<u8> }
+
+pub struct Fonts {
+    lib: u64 = 0
+    buf: u64 = 0
+    len: u64 = 0
+    painter: u64 = 0
+    /// The folder with our own fonts and icons.
+    assets: str
+    faces: Vec<Face>
+    runs: Map<u64, Run>
+    masks: Map<u64, Mask>
+    mask_bytes: u64 = 0
+    /// Font files by "family:weight", and by character for what those lack.
+    files: Map<str, str>
+    other: Map<u32, str>
+    /// Broken lines by text, type and width.
+    breaks: Map<u64, Vec<str>>
+}
+
+pub fn Fonts.new(assets: str) -> Fonts needs { Sys, std.Unsafe } {
+    let out = zalloc(8)
+    let _ = Ft.init(out)
+    let f = Fonts { lib: rd64(out), buf: Hb.buffer_new(), len: out, assets: assets.clone(), faces: [], runs: Map.new(), masks: Map.new(), files: Map.new(), other: Map.new(), breaks: Map.new() }
+    f
+}
+
+/// Asks fontconfig; `want` is one of its patterns.
+fn find_file(want: str) -> str needs { Sys, std.Unsafe } {
+    let name = std.bytes.Bytes.new()
+    name.push_str(want)
+    name.push_byte(0)
+    let pat = Fc.name_parse(name)
+    if pat == 0 { return "" }
+    let _ = Fc.substitute(0, pat, 0)
+    Fc.default_substitute(pat)
+    let out = zalloc(16)
+    let hit = Fc.font_match(0, pat, out)
+    let path = ""
+    if hit != 0 {
+        if Fc.get_string(hit, c"file", 0, out + 8) == 0 { path = str_at(rd64(out + 8)) }
+        Fc.pattern_destroy(hit)
+    }
+    Fc.pattern_destroy(pat)
+    C.free(out)
+    path
+}
+fn style_name(weight: i32) -> str { if weight >= 700 { "bold" } else if weight >= 600 { "semibold" } else if weight >= 500 { "medium" } else { "regular" } }
+
+fn main_file(mut f: Fonts, t: Type) -> str needs { Sys, std.Unsafe } {
+    if t.family is .Sans && !f.assets.is_empty() { return "${f.assets}/fonts/DMSans-VF.ttf" }
+    let key = if t.family is .Sans { "DM Sans:${style_name(t.weight)}" } else { "JetBrains Mono:${style_name(t.weight)}" }
+    if f.files.lookup(key) is .Some(p) { return p }
+    let path = find_file(key)
+    f.files.insert(key, path.clone())
+    path
+}
+
+/// The font file at one size and weight; 0xffffffff when it can't be opened.
+fn open_face(mut f: Fonts, path: str, t: Type) -> u32 needs { Sys, std.Unsafe } {
+    let size = (t.size * 64.0).round().to_i32()
+    for i in 0..f.faces.len() { if f.faces[i].size == size && f.faces[i].weight == t.weight && f.faces[i].path == path { return i.to_u32() } }
+    let out = zalloc(8)
+    provide { std.mem.Arena } { try { let _ = Ft.new_face(f.lib, std.ffi.CStr.from_str(path)?, 0, out) } catch { std.Malformed { .. } => log("bad font path $path") } }
+    let ft = rd64(out)
+    C.free(out)
+    if ft == 0 { return 0xffffffff }
+    // DM Sans has an optical size and a weight axis; fonts without them refuse and stay as they are.
+    let axes = C.malloc(16)
+    wr64(axes, t.size.clamp(9.0, 40.0).to_u64() << 16)
+    wr64(axes + 8, t.weight.to_u64() << 16)
+    let _ = Ft.set_design(ft, 2, axes)
+    C.free(axes)
+    let color = rd64(ft + 16) & (1 << 14) != 0
+    let _ = Ft.set_char_size(ft, 0, size.to_i64(), 72, 72)
+    let hb: u64 = 0
+    if color {
+        provide { std.mem.Arena } { try { hb = Hb.font_new(Hb.face_new(Hb.blob_from_file(std.ffi.CStr.from_str(path)?), 0)) } catch { std.Malformed { .. } => log("bad font path $path") } }
+        Hb.font_scale(hb, size, size)
+    } else { hb = Hb.font_from_ft(ft) }
+    f.faces.push(Face { path: path.clone(), weight: t.weight, size, ft, hb, color })
+    (f.faces.len() - 1).to_u32()
+}
+
+/// Joiners, variation selectors and marks stay with the character before them.
+fn sticks(ch: u32) -> bool {
+    ch == 0x200d || ch == 0x20e3 || (ch >= 0xfe00 && ch <= 0xfe0f) || (ch >= 0x0300 && ch <= 0x036f) || (ch >= 0x1f3fb && ch <= 0x1f3ff) || (ch >= 0xe0020 && ch <= 0xe007f)
+}
+/// Pictures rather than letters, unless the text asks otherwise.
+fn emoji(ch: u32) -> bool { ch >= 0x1f000 && ch <= 0x1faff || ch >= 0x2600 && ch <= 0x27bf && ch != 0x2713 && ch != 0x2715 }
+
+fn face_for(mut f: Fonts, main: u32, ch: u32, t: Type) -> u32 needs { Sys, std.Unsafe } {
+    if main != 0xffffffff && !emoji(ch) && Ft.char_index(f.faces[main.to_u64()].ft, ch.to_u64()) != 0 { return main }
+    let path = f.other.lookup(ch) ?? ""
+    if path.is_empty() {
+        let want = std.bytes.Bytes.new()
+        want.push_str(if emoji(ch) { "emoji:charset=" } else if t.family is .Mono { "monospace:charset=" } else { "sans:${style_name(t.weight)}:charset=" })
+        want.push_hex(ch.to_u64(), 1, .Lower)
+        path = find_file(std.text.from_utf8_lossy(want))
+        f.other.insert(ch, path.clone())
+    }
+    let hit = open_face(mut f, path, t)
+    if hit != 0xffffffff && Ft.char_index(f.faces[hit.to_u64()].ft, ch.to_u64()) != 0 { hit } else if main != 0xffffffff { main } else { hit }
+}
+
+fn type_seed(t: Type) -> u64 {
+    let k = (t.size * 64.0).round().to_u64() << 20
+    k |= (t.weight.to_u64() & 0xfff) << 4
+    k |= if t.family is .Mono { 1u64 } else { 0u64 }
+    k.wrapping_mul(0x9e3779b97f4a7c15).wrapping_add((t.spacing * 256.0).round().to_i64().to_u64())
+}
+
+/// Shapes `text` as one line and answers the run's key.
+pub fn Fonts.shape(mut f: Fonts, text: str, t: Type) -> u64 needs { Sys, std.Unsafe } {
+    let key = std.hash.xxh64(text, type_seed(t))
+    if f.runs.contains(key) { return key }
+    let bytes: [u8] = text
+    let run = Run { glyphs: [], w: 0.0, len: text.len() }
+    let main = open_face(mut f, main_file(mut f, t), t)
+    // Stretches of one font.
+    let from: u64 = 0
+    let at: u64 = 0
+    let now: u32 = 0xffffffff
+    for ch in text.chars() {
+        let face = if sticks(ch) || ch == 32 && now != 0xffffffff && !f.faces[now.to_u64()].color { now } else { face_for(mut f, main, ch, t) }
+        if face != now && at > from {
+            shape_part(mut f, mut run, bytes, from, at, now, t)
+            from = at
+        }
+        now = face
+        at += if ch < 0x80 { 1 } else if ch < 0x800 { 2 } else if ch < 0x10000 { 3 } else { 4 }
+    }
+    if at > from { shape_part(mut f, mut run, bytes, from, at, now, t) }
+    f.runs.insert(key, move run)
+    key
+}
+fn shape_part(mut f: Fonts, mut run: Run, text: [u8], from: u64, to: u64, face: u32, t: Type) needs { Sys, std.Unsafe } {
+    if face == 0xffffffff { return }
+    let hb = f.faces[face.to_u64()].hb
+    Hb.buffer_reset(f.buf)
+    Hb.buffer_add(f.buf, text, text.len().to_i32(), from.to_u32(), (to - from).to_i32())
+    Hb.buffer_guess(f.buf)
+    // Coding ligatures would hide what is being typed: "calt" off.
+    let off = zalloc(16)
+    wr32(off, 0x63616c74)
+    wr32(off + 12, 0xffffffff)
+    Hb.shape(hb, f.buf, off, if t.family is .Mono { 1 } else { 0 })
+    C.free(off)
+    let info = Hb.infos(f.buf, f.len)
+    let n = rd32(f.len).to_u64()
+    let pos = Hb.positions(f.buf, f.len)
+    for i in 0..n {
+        let adv = rd32(pos + i * 20).to_i32().to_f64() / 64.0 + t.spacing
+        let id = rd32(info + i * 20)
+        run.glyphs.push(Glyph { face, id, x: run.w + rd32(pos + i * 20 + 8).to_i32().to_f64() / 64.0, y: 0.0 - rd32(pos + i * 20 + 12).to_i32().to_f64() / 64.0, adv, at: rd32(info + i * 20 + 8) })
+        run.w += adv
+    }
+}
+pub fn Fonts.width(f: Fonts, key: u64) -> f64 { if f.runs.get_view(key) is .Some(r) { r.w } else { 0.0 } }
+pub fn Fonts.run_len(f: Fonts, key: u64) -> u64 { if f.runs.get_view(key) is .Some(r) { r.glyphs.len() } else { 0 } }
+@inline
+pub fn Fonts.glyph_at(f: Fonts, key: u64, i: u64) -> Glyph {
+    if f.runs.get_view(key) is .Some(r) { r.glyphs[i] } else { Glyph { face: 0, id: 0, x: 0.0, y: 0.0, adv: 0.0, at: 0 } }
+}
+
+/// Where the byte offset `at` of a shaped line sits.
+pub fn Fonts.x_of(f: Fonts, key: u64, at: u64) -> f64 {
+    let .Some(r) = f.runs.get_view(key) else { return 0.0 }
+    if at >= r.len { return r.w }
+    let x = 0.0
+    for i in 0..r.glyphs.len() {
+        let g = r.glyphs[i]
+        let next = if i + 1 < r.glyphs.len() { r.glyphs[i + 1].at.to_u64() } else { r.len }
+        if at >= g.at.to_u64() && at < next {
+            // Inside a ligature: share its width out.
+            return x + g.adv * (at - g.at.to_u64()).to_f64() / (next - g.at.to_u64()).to_f64()
+        }
+        x += g.adv
+    }
+    x
+}
+/// The character boundary nearest to `x` in a shaped line.
+pub fn Fonts.offset_at(f: Fonts, key: u64, text: str, x: f64) -> u64 {
+    let best: u64 = 0
+    let gap = x.abs()
+    for i in 1..=text.len() {
+        if !text.is_char_boundary(i) { continue }
+        let d = (f.x_of(key, i) - x).abs()
+        if d < gap {
+            gap = d
+            best = i
+        }
+    }
+    best
+}
+
+/// Breaks text into lines no wider than `max`, at most `lines` of them (0: any number); the last
+/// one ends in an ellipsis when something is left over.
+pub fn Fonts.wrap(mut f: Fonts, text: str, t: Type, max: f64, lines: u32) -> Vec<str> needs { Sys, std.Unsafe } {
+    let key = std.hash.xxh64(text, type_seed(t) ^ (max * 64.0).to_u64().wrapping_mul(0xff51afd7ed558ccd) ^ (lines.to_u64() << 56))
+    if f.breaks.lookup(key) is .Some(v) { return v }
+    if f.breaks.len() > 2000 { f.breaks = Map.new() }
+    let out: Vec<str> = []
+    for part in text.split("\n") {
+        let rest = part.clone()
+        while true {
+            let last = lines > 0 && out.len() + 1 >= lines.to_u64()
+            let k = f.shape(rest, t)
+            if f.width(k) <= max + 0.01 {
+                out.push(rest)
+                break
+            }
+            if last {
+                out.push(f.cut(rest, t, max))
+                break
+            }
+            let end = fit(f, k, rest, max)
+            // Back to the last space or hyphen, if there is one.
+            let cut = end
+            while cut > 0 && !(rest.byte(cut - 1) == ' ' || rest.byte(cut - 1) == '-' || cut < rest.len() && rest.byte(cut) == ' ') { cut -= 1 }
+            if cut == 0 { cut = end }
+            out.push(rest[0..cut].trim())
+            rest = rest[cut..rest.len()].trim()
+            if rest.is_empty() { break }
+        }
+        if lines > 0 && out.len() >= lines.to_u64() { break }
+    }
+    f.breaks.insert(key, out.clone())
+    out
+}
+/// The longest beginning that fits, at least one character.
+fn fit(f: Fonts, key: u64, text: str, max: f64) -> u64 {
+    let end: u64 = 1
+    while !text.is_char_boundary(end) { end += 1 }
+    let .Some(r) = f.runs.get_view(key) else { return end }
+    let x = 0.0
+    for g in r.glyphs {
+        if g.at.to_u64() > end && x <= max { end = g.at.to_u64() }
+        x += g.adv
+        if x > max { return end }
+    }
+    text.len()
+}
+/// `text` in one line, ending in an ellipsis if it is wider than `max`.
+pub fn Fonts.cut(mut f: Fonts, text: str, t: Type, max: f64) -> str needs { Sys, std.Unsafe } {
+    let k = f.shape(text, t)
+    if f.width(k) <= max + 0.01 { return text.clone() }
+    let dots = f.width(f.shape("…", t))
+    if dots > max { return "" }
+    let end = fit(f, k, text, max - dots)
+    if f.x_of(k, end) + dots > max { return "…" }
+    "${text[0..end].trim()}…"
+}
+
+priv const MASK_LIMIT: u64 = 6000000
+
+/// Rasterises a glyph once and answers its key in `masks`.
+pub fn Fonts.mask(mut f: Fonts, face: u32, id: u32, sub: u32) -> u64 needs { Sys, std.Unsafe } {
+    let color = f.faces[face.to_u64()].color
+    let key = (face.to_u64() << 40) | (id.to_u64() << 8) | (if color { 0u64 } else { sub.to_u64() })
+    if f.masks.contains(key) { return key }
+    if f.mask_bytes > MASK_LIMIT {
+        f.masks = Map.new()
+        f.mask_bytes = 0
+    }
+    let m = if color { color_glyph(mut f, face, id) } else { plain_glyph(f.faces[face.to_u64()].ft, id, sub) }
+    f.mask_bytes += m.px.len()
+    f.masks.insert(key, move m)
+    key
+}
+fn plain_glyph(ft: u64, id: u32, sub: u32) -> Mask needs { Sys, std.Unsafe } {
+    // FT_LOAD_TARGET_LIGHT | FT_LOAD_NO_BITMAP: sharp stems, true widths.
+    if Ft.load_glyph(ft, id, 0x10008) != 0 { return Mask { px: [] } }
+    let slot = rd64(ft + 152)
+    Ft.translate(slot + 200, sub.to_i64() * 16, 0)
+    if Ft.render(slot, 0) != 0 { return Mask { px: [] } }
+    let h = rd32(slot + 152)
+    let w = rd32(slot + 156)
+    let pitch = rd32(slot + 160).to_u64()
+    let bits = rd64(slot + 168)
+    let px: Vec<u8> = Vec.filled((w * h).to_u64(), 0)
+    for y in 0..h.to_u64() {
+        let at = y * w.to_u64()
+        let _ = C.memcpy_out(mut px.items.slice_mut(at, at + w.to_u64()), bits + y * pitch, w.to_u64())
+    }
+    Mask { w: w.to_i32(), h: h.to_i32(), left: rd32(slot + 192).to_i32(), top: rd32(slot + 196).to_i32(), px: move px }
+}
+fn color_glyph(mut f: Fonts, face: u32, id: u32) -> Mask needs { Sys, std.Unsafe } {
+    if f.painter == 0 { f.painter = Hb.paint_new() }
+    // A reset forgets this too.
+    Hb.paint_scale(f.painter, 64.0, 64.0)
+    let font = f.faces[face.to_u64()].hb
+    let ext = zalloc(24)
+    let out = Mask { color: true, px: [] }
+    if Hb.glyph_extents(font, id, ext) != 0 && Hb.paint_extents(f.painter, ext) != 0 && Hb.paint_glyph(f.painter, font, id) != 0 {
+        let im = Hb.paint_render(f.painter)
+        if im != 0 {
+            Hb.image_extents(im, ext)
+            out.left = rd32(ext).to_i32()
+            out.w = rd32(ext + 8).to_i32()
+            out.h = rd32(ext + 12).to_i32()
+            out.top = rd32(ext + 4).to_i32() + out.h
+            let stride = rd32(ext + 16).to_u64()
+            let row = (out.w * 4).to_u64()
+            let from = Hb.image_buffer(im)
+            // Rows come bottom first.
+            for y in 0..out.h.to_u64() { out.px.push_bytes(bytes_at(from + (out.h.to_u64() - 1 - y) * stride, row)) }
+            Hb.image_free(im)
+        }
+    }
+    Hb.paint_reset(f.painter)
+    C.free(ext)
+    out
+}
+
+/// Forgets every text run, so typed secrets don't stay in memory.
+pub fn Fonts.forget(mut f: Fonts) {
+    f.runs = Map.new()
+    f.breaks = Map.new()
+}

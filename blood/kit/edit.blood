@@ -1,0 +1,329 @@
+/// Text fields and the multi-line editor.
+namespace kit
+
+@derive(Copy, Eq)
+pub enum FieldKind { Text, Search, Password }
+
+/// Settings of a text field.
+pub struct Field { hint: str = "", kind: FieldKind = .Text, w: f64 = -1.0, h: f64 = 0.0, size: f64 = 18.0, focus: bool = false }
+
+@derive(Copy)
+pub struct Edited {
+    /// The text is different now.
+    changed: bool = false
+    /// Enter was pressed.
+    entered: bool = false
+    focus: bool = false
+}
+
+/// The next cursor stop from `at`.
+fn step(t: str, at: u64, by: i64) -> u64 {
+    if by > 0 { if at < t.len() { std.text.next_grapheme(t, at) } else { t.len() } } else if at > 0 { std.text.prev_grapheme(t, at) } else { 0 }
+}
+priv fn is_word(b: u8) -> bool { b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_' || b >= 128 }
+/// The next beginning or end of a word.
+fn word_step(t: str, at: u64, by: i64) -> u64 {
+    let i = at
+    if by > 0 {
+        while i < t.len() && !is_word(t.byte(i)) { i += 1 }
+        while i < t.len() && is_word(t.byte(i)) { i += 1 }
+    } else {
+        while i > 0 && !is_word(t.byte(i - 1)) { i -= 1 }
+        while i > 0 && is_word(t.byte(i - 1)) { i -= 1 }
+    }
+    i
+}
+fn replace_range(t: str, a: u64, b: u64, with: str) -> str { "${t[0..a]}$with${t[b..t.len()]}" }
+
+/// Applies one key or a paste. `lines` allows line breaks.
+fn Ui.edit(mut u: Ui, mut text: str, mut m: Mem, lines: bool, secret: bool) -> bool needs { Sys, std.Unsafe } {
+    m.cur = std.num.min(m.cur, text.len())
+    m.sel = std.num.min(m.sel, text.len())
+    let a = std.num.min(m.cur, m.sel)
+    let b = std.num.max(m.cur, m.sel)
+    let add = ""
+    let put = false
+    let to = m.cur
+    let moved = false
+    if u.input.act is .Text {
+        add = if lines { u.input.text.clone() } else { u.input.text.replace("\n", " ") }
+        put = true
+    } else if u.input.act is .Key {
+        let code = u.input.code
+        let ctrl = u.input.ctrl
+        let shift = u.input.shift
+        // Letters with Ctrl, whatever the layout calls them.
+        if ctrl && (code == 'a' || code == 0x6c6 || code == 0x6e6) {
+            m.sel = 0
+            m.cur = text.len()
+        } else if ctrl && (code == 'c' || code == 0x6d3 || code == 'x' || code == 0x6de) {
+            if !secret && a < b {
+                u.to_clipboard(text[a..b].clone())
+                put = code == 'x' || code == 0x6de
+            }
+        } else if ctrl && (code == 'v' || code == 0x6cd) {
+            u.from_clipboard()
+        } else if code == KEY_BACKSPACE || code == KEY_DELETE {
+            put = true
+            if a == b {
+                let back = code == KEY_BACKSPACE
+                let end = if ctrl { word_step(text, m.cur, if back { -1 } else { 1 }) } else { step(text, m.cur, if back { -1 } else { 1 }) }
+                a = std.num.min(m.cur, end)
+                b = std.num.max(m.cur, end)
+            }
+        } else if code == KEY_LEFT || code == KEY_RIGHT {
+            let by: i64 = if code == KEY_LEFT { -1 } else { 1 }
+            to = if a != b && !shift { if by < 0 { a } else { b } } else if ctrl { word_step(text, m.cur, by) } else { step(text, m.cur, by) }
+            moved = true
+        } else if !lines && (code == KEY_HOME || code == KEY_END) {
+            to = if code == KEY_HOME { 0 } else { text.len() }
+            moved = true
+        } else if lines && code == KEY_ENTER {
+            add = "\n"
+            put = true
+        } else if !u.input.text.is_empty() {
+            add = u.input.text.clone()
+            put = true
+        } else { return false }
+        u.input.act = .None
+        if moved {
+            m.cur = to
+            if !shift { m.sel = to }
+            return false
+        }
+    }
+    if !put || a == b && add.is_empty() { return false }
+    text = replace_range(text, a, b, add)
+    m.cur = a + add.len()
+    m.sel = m.cur
+    true
+}
+
+/// One line of text to type in.
+pub fn Ui.field(mut u: Ui, key: str, mut text: str, f: Field) -> Edited needs { Sys, std.Unsafe } {
+    let secret = f.kind is .Password
+    let tall = if f.h > 0.0 { f.h } else if u.dark { 41.0 } else { 44.0 }
+    u.keyed(key)
+    u.open(.Row, Box { w: f.w, h: tall, r: if u.dark { R_CONTROL } else { R_BUTTON }, bg: if u.dark { 0x26ffffff } else { SOFT }, line: if u.dark { 0x5cffffff } else { 0 }, pad: pad2(12.0, 0.0), gap: 8.0, cross: .Center })
+    let t = u.touch_as(true, true)
+    u.point(BEAM)
+    let id = u.nodes[u.top().to_u64()].id
+    let fresh = u.mem_of(id).seen == 0
+    if f.focus && fresh { u.take_focus() }
+    let on = t.focus || f.focus && fresh
+    if on && !u.dark { u.outline(FOCUS, 2.0) }
+    let ink = u.ink
+    let soft = fade(ink, 0.7)
+    if f.kind is .Search { u.icon("lucide-search", ICON_S, soft) }
+    let m = u.mem_of(id)
+    let was = m.cur
+    // Return is for the program.
+    let entered = on && u.input.act is .Key && u.input.code == KEY_ENTER
+    if entered { u.input.act = .None }
+    let changed = on && u.edit(mut text, mut m, false, secret)
+    let show = m.open
+    let shown = if secret && !show { bullets(text) } else { text.clone() }
+    let font = Font { size: f.size, weight: if u.dark { REGULAR } else { MEDIUM }, color: ink }
+    let k = u.surfs[u.si].scale
+    let kind = type_of(font, k)
+    let run = u.fonts.shape(shown, kind)
+    u.keyed("inner")
+    u.open(.Stack, Box { w: FILL, h: FILL, clip: true, cross: .Center })
+    let inner = u.place()
+    // Offsets of `shown` and `text` differ only for bullets, three bytes each.
+    let from_x = u.pointer().0 - inner.x + m.off
+    if t.down {
+        let at = u.fonts.offset_at(run, shown, from_x * k)
+        let real = if secret && !show { nth_char(text, at / 3) } else { at }
+        if t.pressed == 1 { m.sel = real }
+        if t.pressed != 2 { m.cur = real }
+        if t.pressed == 2 {
+            m.sel = word_step(text, step(text, real, 1), -1)
+            m.cur = word_step(text, real, 1)
+        } else if t.pressed == 3 {
+            m.sel = 0
+            m.cur = text.len()
+        }
+        if t.pressed == 0 && u.input.act is .None { m.cur = was }
+    }
+    let cx = u.fonts.x_of(run, if secret && !show { char_index(text, m.cur) * 3 } else { m.cur }) / k
+    let sx = u.fonts.x_of(run, if secret && !show { char_index(text, m.sel) * 3 } else { m.sel }) / k
+    // Keep the cursor in sight.
+    let room = inner.w - 2.0
+    if room > 0.0 { m.off = m.off.min(cx).max(cx - room).min((u.fonts.width(run) / k - room).max(0.0)).max(0.0) }
+    if on && m.sel != m.cur { u.draw_rect(Area { x: cx.min(sx) - m.off, y: inner.h / 2.0 - f.size * 0.72, w: (cx - sx).abs(), h: f.size * 1.44 }, 3.0, fade(ACCENT, 0.35), fade(ACCENT, 0.35)) }
+    if on && u.seat.keys == u.cur { u.draw_rect(Area { x: cx - m.off, y: inner.h / 2.0 - f.size * 0.65, w: 1.6, h: f.size * 1.3 }, 0.0, if u.dark { ink } else { ACCENT }, if u.dark { ink } else { ACCENT }) }
+    if text.is_empty() { u.text(f.hint, Font { size: f.size, weight: font.weight, color: soft }) } else {
+        // Wider than its box on purpose; the clip cuts it.
+        u.open(.Row, Box { w: u.fonts.width(run) / k + 4.0, x: 0.0 - m.off })
+        u.text(shown, font)
+        u.shut()
+    }
+    u.shut()
+    if secret && !text.is_empty() {
+        if u.icon_button(if show { "healthicons-no-24px" } else { "majesticons-eye" }, 18.0) { m.open = !m.open }
+    }
+    if f.kind is .Search && !text.is_empty() {
+        if u.icon_button("lucide-x", 14.0) {
+            text = ""
+            m.cur = 0
+            m.sel = 0
+            changed = true
+        }
+    }
+    u.set_mem(id, m)
+    u.shut()
+    Edited { changed, entered, focus: on }
+}
+fn bullets(t: str) -> str {
+    let out = ""
+    for _ in t.chars() { out.push("•") }
+    out
+}
+fn char_index(t: str, at: u64) -> u64 { std.text.char_count(t[0..std.num.min(at, t.len())].clone()) }
+fn nth_char(t: str, n: u64) -> u64 {
+    let at: u64 = 0
+    let left = n
+    while left > 0 && at < t.len() {
+        at += 1
+        if t.is_char_boundary(at) { left -= 1 }
+    }
+    at
+}
+/// Empties a secret and everything the toolkit remembers of it.
+pub fn Ui.wipe(mut u: Ui, mut text: str) {
+    let b = std.bytes.of_str(std.mem.replace(mut text, ""))
+    b.zeroize()
+    for s in mut u.surfs { for e in mut s.queue { e.text = "" } }
+    u.input.text = ""
+    u.fonts.forget()
+    u.redraw_all()
+}
+
+@derive(Copy)
+struct Line { from: u64, to: u64 }
+
+/// A page of text to write in, scrolling inside `b`.
+pub fn Ui.editor(mut u: Ui, key: str, mut text: str, hint: str, font: Font, b: Box) -> Edited needs { Sys, std.Unsafe } {
+    let k = u.surfs[u.si].scale
+    let f = font
+    if f.color == 0 { f.color = u.ink }
+    let kind = type_of(f, k)
+    let tall = line_height(f)
+    let scroll = u.open_scroll(key, b)
+    let view = u.mem_of(u.nodes[u.top().to_u64()].id).at
+    u.keyed("page")
+    u.open(.Col, Box { w: FILL, min_h: (view.h - b.pad.t - b.pad.b).max(tall) })
+    let t = u.touch_as(true, false)
+    u.point(BEAM)
+    let page = u.place()
+    let id = u.nodes[u.top().to_u64()].id
+    let m = u.mem_of(id)
+    let was = m.cur
+    let wide = if page.w > 0.0 { page.w } else { 400.0 }
+    let lines = u.break_lines(text, kind, wide * k)
+    let changed = false
+    if t.focus {
+        // Up, down, Home and End depend on how the lines break.
+        let row = line_of(lines, m.cur)
+        let code = if u.input.act is .Key { u.input.code } else { 0 }
+        let jump = if code == KEY_UP { -1i64 } else if code == KEY_DOWN { 1i64 } else if code == KEY_PAGE_UP { -10i64 } else if code == KEY_PAGE_DOWN { 10i64 } else { 0i64 }
+        if jump != 0 || code == KEY_HOME || code == KEY_END {
+            let to = if u.input.ctrl && code == KEY_HOME { 0u64 } else if u.input.ctrl && code == KEY_END { text.len() } else if code == KEY_HOME { lines[row].from } else if code == KEY_END { line_end(lines, row) } else {
+                let here = text[lines[row].from..lines[row].to].clone()
+                let x = u.fonts.x_of(u.fonts.shape(here, kind), m.cur - lines[row].from)
+                let next = std.num.clamp(row.to_i64() + jump, 0, lines.len().to_i64() - 1).to_u64()
+                let there = text[lines[next].from..lines[next].to].clone()
+                if next == row { if jump < 0 { 0 } else { text.len() } } else { lines[next].from + u.fonts.offset_at(u.fonts.shape(there, kind), there, x) }
+            }
+            m.cur = to
+            if !u.input.shift { m.sel = to }
+            u.input.act = .None
+        } else { changed = u.edit(mut text, mut m, true, false) }
+        if changed { lines = u.break_lines(text, kind, wide * k) }
+    }
+    if t.down && !(u.input.act is .None) {
+        let row = std.num.min((t.y / tall).max(0.0).to_u64(), lines.len() - 1)
+        let line = text[lines[row].from..lines[row].to].clone()
+        let at = lines[row].from + u.fonts.offset_at(u.fonts.shape(line, kind), line, t.x * k)
+        if t.pressed == 2 {
+            m.sel = word_step(text, step(text, at, 1), -1)
+            m.cur = word_step(text, at, 1)
+        } else if t.pressed == 3 {
+            m.sel = lines[row].from
+            m.cur = lines[row].to
+        } else {
+            m.cur = at
+            if t.pressed == 1 { m.sel = at }
+        }
+    }
+    m.cur = std.num.min(m.cur, text.len())
+    m.sel = std.num.min(m.sel, text.len())
+    let a = std.num.min(m.cur, m.sel)
+    let z = std.num.max(m.cur, m.sel)
+    let row = line_of(lines, m.cur)
+    if text.is_empty() { u.text(hint, Font { size: f.size, weight: f.weight, color: fade(f.color, 0.45), line: tall }) }
+    // Only the lines in sight are built.
+    let top = (scroll.off / tall).floor().to_u64()
+    let end = std.num.min(lines.len(), top + (view.h / tall).ceil().to_u64() + 2)
+    if top > 0 && top < lines.len() { u.space(Box { h: top.to_f64() * tall }) }
+    for i in std.num.min(top, end)..end {
+        let l = Line { from: lines[i].from, to: lines[i].to }
+        let line = text[l.from..l.to].clone()
+        let run = u.fonts.shape(line, kind)
+        u.open(.Stack, Box { w: FILL, h: tall })
+        if a < z && a <= l.to && z >= l.from {
+            let x0 = u.fonts.x_of(run, std.num.max(a, l.from) - l.from) / k
+            let x1 = if z > l.to { u.fonts.width(run) / k + 6.0 } else { u.fonts.x_of(run, z - l.from) / k }
+            u.draw_rect(Area { x: x0, w: x1 - x0, h: tall }, 0.0, fade(ACCENT, 0.3), fade(ACCENT, 0.3))
+        }
+        if t.focus && i == row && u.seat.keys == u.cur { u.draw_rect(Area { x: u.fonts.x_of(run, m.cur - l.from) / k, y: 1.0, w: 1.6, h: tall - 2.0 }, 0.0, ACCENT, ACCENT) }
+        if !line.is_empty() { u.text(line, Font { size: f.size, weight: f.weight, color: f.color, mono: f.mono, line: tall }) }
+        u.shut()
+    }
+    if end < lines.len() { u.space(Box { h: (lines.len() - end).to_f64() * tall }) }
+    u.set_mem(id, m)
+    u.shut()
+    u.shut_scroll()
+    if m.cur != was || changed { u.reveal(key, row.to_f64() * tall, tall + b.pad.t + b.pad.b) }
+    Edited { changed, focus: t.focus }
+}
+/// Where End goes: before the space a line was broken at, so the cursor stays on that line.
+fn line_end(lines: Vec<Line>, row: u64) -> u64 { if row + 1 < lines.len() && lines[row + 1].from == lines[row].to { lines[row].to - 1 } else { lines[row].to } }
+fn line_of(lines: Vec<Line>, at: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..lines.len() { if lines[i].from <= at { n = i } }
+    n
+}
+/// Byte ranges of the lines `text` breaks into. Unlike `wrap`, every byte belongs to one.
+fn Ui.break_lines(mut u: Ui, text: str, kind: Type, max: f64) -> Vec<Line> needs { Sys, std.Unsafe } {
+    let out: Vec<Line> = []
+    let at: u64 = 0
+    for part in text.split("\n") {
+        let from = at
+        let end = at + part.len()
+        while true {
+            let rest = text[from..end].clone()
+            let run = u.fonts.shape(rest, kind)
+            if u.fonts.width(run) <= max || rest.is_empty() { break }
+            let cut = fit(u.fonts, run, rest, max)
+            let back = cut
+            while back > 0 && rest.byte(back - 1) != ' ' && rest.byte(back - 1) != '-' { back -= 1 }
+            if back > 0 { cut = back }
+            out.push(Line { from, to: from + cut })
+            from += cut
+        }
+        out.push(Line { from, to: end })
+        at = end + 1
+    }
+    out
+}
+
+test "the cursor moves over whole characters and words" {
+    let t = "ab 👩‍🚀é cd"
+    assert step(t, 2, 1) == 3
+    assert step(t, 3, 1) == 14
+    assert step(t, 14, -1) == 3
+    assert word_step(t, 0, 1) == 2
+    assert nth_char(t, char_index(t, 14)) == 14
+}

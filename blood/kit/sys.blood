@@ -1,0 +1,218 @@
+/// Every C function the toolkit calls, and the raw-memory helpers around them.
+/// Pointers cross as plain `u64`.
+namespace kit
+
+pub extern service C {
+    fn open(path: std.ffi.CStr, flags: i32) -> i32 = "open";
+    fn getenv(name: std.ffi.CStr) -> u64 = "getenv";
+    fn close(fd: i32) -> i32 = "close";
+    fn read(fd: i32, mut buf: [u8]) -> i64 = "read";
+    fn write(fd: i32, buf: [u8]) -> i64 = "write";
+    fn pread(fd: i32, buf: u64, n: u64, off: i64) -> i64 = "pread";
+    fn fcntl(fd: i32, cmd: i32, ...arg: i32) -> i32 = "fcntl";
+    fn ftruncate(fd: i32, n: i64) -> i32 = "ftruncate";
+    fn pipe2(fds: u64, flags: i32) -> i32 = "pipe2";
+    fn memfd_create(name: std.ffi.CStr, flags: u32) -> i32 = "memfd_create";
+    fn mmap(addr: u64, n: u64, prot: i32, flags: i32, fd: i32, off: i64) -> u64 = "mmap";
+    fn munmap(addr: u64, n: u64) -> i32 = "munmap";
+    fn malloc(n: u64) -> u64 = "malloc";
+    fn free(p: u64) = "free";
+    fn memcpy(dst: u64, src: u64, n: u64) -> u64 = "memcpy";
+    fn memcpy_out(@ptr mut dst: [u8], src: u64, n: u64) -> u64 = "memcpy";
+    fn memcpy_in(dst: u64, @ptr src: [u8], n: u64) -> u64 = "memcpy";
+    fn memset(p: u64, v: i32, n: u64) -> u64 = "memset";
+    fn strlen(p: u64) -> u64 = "strlen";
+    fn socket(domain: i32, ty: i32, proto: i32) -> i32 = "socket";
+    fn connect(fd: i32, @ptr addr: [u8], len: u32) -> i32 = "connect";
+    fn sendmsg(fd: i32, msg: u64, flags: i32) -> i64 = "sendmsg";
+    fn recvmsg(fd: i32, msg: u64, flags: i32) -> i64 = "recvmsg";
+    fn poll(fds: u64, n: u64, timeout: i32) -> i32 = "poll";
+    fn clock_gettime(clock: i32, @ptr mut ts: [i64]) -> i32 = "clock_gettime";
+}
+
+pub extern service Xkb {
+    fn context_new(flags: i32) -> u64 = "xkb_context_new";
+    fn keymap_from_string(ctx: u64, @ptr s: [u8], fmt: i32, flags: i32) -> u64 = "xkb_keymap_new_from_string";
+    fn keymap_unref(map: u64) = "xkb_keymap_unref";
+    fn keymap_repeats(map: u64, key: u32) -> i32 = "xkb_keymap_key_repeats";
+    fn state_new(map: u64) -> u64 = "xkb_state_new";
+    fn state_unref(st: u64) = "xkb_state_unref";
+    fn state_update_mask(st: u64, d: u32, la: u32, lo: u32, dl: u32, lal: u32, lol: u32) -> u32 = "xkb_state_update_mask";
+    fn state_sym(st: u64, key: u32) -> u32 = "xkb_state_key_get_one_sym";
+    fn state_mod(st: u64, name: std.ffi.CStr, what: i32) -> i32 = "xkb_state_mod_name_is_active";
+    fn sym_to_char(sym: u32) -> u32 = "xkb_keysym_to_utf32";
+    fn compose_table(ctx: u64, locale: std.ffi.CStr, flags: i32) -> u64 = "xkb_compose_table_new_from_locale";
+    fn compose_state(table: u64, flags: i32) -> u64 = "xkb_compose_state_new";
+    fn compose_feed(st: u64, sym: u32) -> i32 = "xkb_compose_state_feed";
+    fn compose_status(st: u64) -> i32 = "xkb_compose_state_get_status";
+    fn compose_sym(st: u64) -> u32 = "xkb_compose_state_get_one_sym";
+    fn compose_text(st: u64, buf: u64, n: u64) -> i32 = "xkb_compose_state_get_utf8";
+    fn compose_reset(st: u64) = "xkb_compose_state_reset";
+}
+
+pub extern service Ft {
+    fn init(out: u64) -> i32 = "FT_Init_FreeType";
+    fn new_face(lib: u64, path: std.ffi.CStr, index: i64, out: u64) -> i32 = "FT_New_Face";
+    fn set_design(face: u64, n: u32, coords: u64) -> i32 = "FT_Set_Var_Design_Coordinates";
+    fn set_char_size(face: u64, w: i64, h: i64, xdpi: u32, ydpi: u32) -> i32 = "FT_Set_Char_Size";
+    fn load_glyph(face: u64, glyph: u32, flags: i32) -> i32 = "FT_Load_Glyph";
+    fn translate(outline: u64, x: i64, y: i64) = "FT_Outline_Translate";
+    fn embolden(outline: u64, strength: i64) -> i32 = "FT_Outline_Embolden";
+    fn render(slot: u64, mode: i32) -> i32 = "FT_Render_Glyph";
+    fn char_index(face: u64, c: u64) -> u32 = "FT_Get_Char_Index";
+}
+
+pub extern service Fc {
+    fn name_parse(@ptr name: [u8]) -> u64 = "FcNameParse";
+    fn substitute(config: u64, pattern: u64, kind: i32) -> i32 = "FcConfigSubstitute";
+    fn default_substitute(pattern: u64) = "FcDefaultSubstitute";
+    fn font_match(config: u64, pattern: u64, result: u64) -> u64 = "FcFontMatch";
+    fn get_string(pattern: u64, object: std.ffi.CStr, n: i32, out: u64) -> i32 = "FcPatternGetString";
+    fn get_integer(pattern: u64, object: std.ffi.CStr, n: i32, out: u64) -> i32 = "FcPatternGetInteger";
+    fn pattern_destroy(pattern: u64) = "FcPatternDestroy";
+}
+
+/// HarfBuzz shapes text, and paints colour emoji.
+pub extern service Hb {
+    fn font_from_ft(face: u64) -> u64 = "hb_ft_font_create_referenced";
+    fn buffer_new() -> u64 = "hb_buffer_create";
+    fn buffer_reset(b: u64) = "hb_buffer_clear_contents";
+    fn buffer_add(b: u64, @ptr text: [u8], len: i32, from: u32, n: i32) = "hb_buffer_add_utf8";
+    fn buffer_guess(b: u64) = "hb_buffer_guess_segment_properties";
+    fn shape(font: u64, b: u64, features: u64, n: u32) = "hb_shape";
+    fn infos(b: u64, len: u64) -> u64 = "hb_buffer_get_glyph_infos";
+    fn positions(b: u64, len: u64) -> u64 = "hb_buffer_get_glyph_positions";
+    fn glyph_extents(font: u64, glyph: u32, out: u64) -> i32 = "hb_font_get_glyph_extents";
+    fn blob_from_file(path: std.ffi.CStr) -> u64 = "hb_blob_create_from_file_or_fail";
+    fn face_new(blob: u64, index: u32) -> u64 = "hb_face_create";
+    fn font_new(face: u64) -> u64 = "hb_font_create";
+    fn font_scale(font: u64, x: i32, y: i32) = "hb_font_set_scale";
+    fn paint_new() -> u64 = "hb_raster_paint_create_or_fail";
+    fn paint_scale(p: u64, x: f32, y: f32) = "hb_raster_paint_set_scale_factor";
+    fn paint_extents(p: u64, ext: u64) -> i32 = "hb_raster_paint_set_glyph_extents";
+    fn paint_glyph(p: u64, font: u64, glyph: u32) -> i32 = "hb_raster_paint_glyph_or_fail";
+    fn paint_render(p: u64) -> u64 = "hb_raster_paint_render";
+    fn paint_reset(p: u64) = "hb_raster_paint_reset";
+    fn image_buffer(image: u64) -> u64 = "hb_raster_image_get_buffer";
+    fn image_extents(image: u64, out: u64) = "hb_raster_image_get_extents";
+    fn image_free(image: u64) = "hb_raster_image_destroy";
+}
+
+pub bundle Sys = { C, Xkb, Ft, Fc, Hb }
+
+@inline(always)
+pub fn rd8(p: u64) -> u8 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u8>(p).read() }
+@inline(always)
+pub fn rd16(p: u64) -> u16 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u16>(p).read() }
+@inline(always)
+pub fn rd32(p: u64) -> u32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u32>(p).read() }
+@inline(always)
+pub fn rd64(p: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(p).read() }
+@inline(always)
+pub fn wr8(p: u64, v: u8) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u8>(p).write(v) }
+@inline(always)
+pub fn wr16(p: u64, v: u16) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u16>(p).write(v) }
+@inline(always)
+pub fn wr32(p: u64, v: u32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u32>(p).write(v) }
+@inline(always)
+pub fn wr64(p: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(p).write(v) }
+
+/// Zeroed C memory; release it with `C.free`.
+pub fn zalloc(n: u64) -> u64 needs { Sys } {
+    let p = C.malloc(n)
+    let _ = C.memset(p, 0, n)
+    p
+}
+/// Copies `n` bytes at `p` into Blood memory.
+pub fn bytes_at(p: u64, n: u64) -> Vec<u8> needs { Sys } {
+    let out: Vec<u8> = Vec.filled(n, 0)
+    if n > 0 { let _ = C.memcpy_out(mut out.items.slice_mut(0, n), p, n) }
+    out
+}
+/// Text of the C string at `p`; empty for null.
+pub fn str_at(p: u64) -> str needs { Sys } {
+    if p == 0 { return "" }
+    std.text.from_utf8_lossy(bytes_at(p, C.strlen(p)))
+}
+/// An environment variable; empty when unset.
+pub fn env(name: std.ffi.CStr) -> str needs { Sys } { str_at(C.getenv(name)) }
+
+pub fn log(text: str) needs { Sys } { let _ = C.write(2, "lunaria: $text\n") }
+
+/// Monotonic nanoseconds.
+pub fn now_ns() -> u64 needs { Sys } {
+    let ts: [i64; 2] = [0, 0]
+    let _ = C.clock_gettime(1, mut ts)
+    ts[0].to_u64() * 1000000000 + ts[1].to_u64()
+}
+
+/// Opens a file with the given `O_` flags; -1 when that fails. O_CLOEXEC is always on.
+pub fn open_path(path: str, flags: i32) -> i32 needs { Sys } {
+    provide { std.mem.Arena } { try { C.open(std.ffi.CStr.from_str(path)?, flags | 0x80000) } catch { std.Malformed { .. } => -1 } }
+}
+/// The whole file, or nothing when it can't be read.
+pub fn read_file(path: str) -> Option<Vec<u8>> needs { Sys } {
+    let fd = open_path(path, 0)
+    if fd < 0 { return .None }
+    let out: Vec<u8> = []
+    let part: Vec<u8> = Vec.filled(65536, 0)
+    while true {
+        let n = C.read(fd, mut part.items.slice_mut(0, 65536))
+        if n <= 0 { break }
+        out.push_bytes(part.view_of()[0..n.to_u64()])
+    }
+    let _ = C.close(fd)
+    .Some(move out)
+}
+
+priv const CMSG_MAX: u64 = 28
+
+/// Sends `data` with `fds` attached; answers the bytes accepted, or -1 when the peer isn't reading.
+pub fn send_with_fds(sock: i32, data: [u8], fds: Vec<i32>) -> i64 needs { Sys, std.Unsafe } {
+    let mem = zalloc(256)
+    let copy = C.malloc(data.len() + 1)
+    let _ = C.memcpy_in(copy, data, data.len())
+    wr64(mem + 56, copy)
+    wr64(mem + 64, data.len())
+    wr64(mem + 16, mem + 56)
+    wr64(mem + 24, 1)
+    let n = fds.len()
+    if n > 0 {
+        wr64(mem + 32, mem + 80)
+        wr64(mem + 40, 16 + ((n * 4 + 7) & ~7u64))
+        wr64(mem + 80, 16 + n * 4)
+        wr32(mem + 88, 1)
+        wr32(mem + 92, 1)
+        for i in 0..n { wr32(mem + 96 + i * 4, fds[i].to_u32()) }
+    }
+    // MSG_NOSIGNAL | MSG_DONTWAIT
+    let sent = C.sendmsg(sock, mem, 0x4040)
+    C.free(copy)
+    C.free(mem)
+    sent
+}
+
+/// Receives into `buf`, appending any descriptors to `fds`. 0 means the peer left, negative means none now.
+pub fn recv_with_fds(sock: i32, mut buf: std.bytes.Bytes, mut fds: Vec<i32>) -> i64 needs { Sys, std.Unsafe } {
+    let room: u64 = 16384
+    let mem = zalloc(256)
+    let data = C.malloc(room)
+    wr64(mem + 56, data)
+    wr64(mem + 64, room)
+    wr64(mem + 16, mem + 56)
+    wr64(mem + 24, 1)
+    wr64(mem + 32, mem + 80)
+    wr64(mem + 40, 16 + CMSG_MAX * 4)
+    // MSG_DONTWAIT | MSG_CMSG_CLOEXEC
+    let got = C.recvmsg(sock, mem, 0x40000040)
+    if got > 0 {
+        buf.push_bytes(bytes_at(data, got.to_u64()))
+        if rd64(mem + 40) >= 16 && rd32(mem + 88) == 1 && rd32(mem + 92) == 1 {
+            let n = (rd64(mem + 80) - 16) / 4
+            for i in 0..n { fds.push(rd32(mem + 96 + i * 4).to_i32()) }
+        }
+    }
+    C.free(data)
+    C.free(mem)
+    got
+}
