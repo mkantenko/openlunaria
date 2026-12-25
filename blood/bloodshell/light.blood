@@ -1,0 +1,49 @@
+/// Screen brightness, read from the kernel and set through logind.
+namespace bloodshell
+
+pub struct Light {
+    /// Tells when the brightness changes, whoever changes it.
+    fd: i32 = -1
+    device: str = ""
+    max: i64 = 0
+    now: i64 = 0
+}
+const LIGHTS: str = "/sys/class/backlight"
+
+pub fn Light.open() -> Light needs { Sys, std.Unsafe } {
+    let l = Light {}
+    let found = try { std.sys.Fs.list(LIGHTS)? } catch { std.sys.IoError { .. } => [] }
+    for d in found {
+        let max = std.num.parse_i64(read_text("$LIGHTS/${d.name}/max_brightness").trim()) ?? 0
+        // Firmware and platform controls win over raw ones only when there are several; the first will do.
+        if max > 0 && l.max == 0 {
+            l.device = d.name.clone()
+            l.max = max
+        }
+    }
+    if l.max == 0 { return l }
+    l.fd = new_watcher()
+    // IN_MODIFY; keys on the laptop change one file, programs the other.
+    for f in ["brightness", "actual_brightness"] { let _ = watch_path(l.fd, "$LIGHTS/${l.device}/$f", 2) }
+    l.now = l.level()
+    l
+}
+priv fn Light.level(l: Light) -> i64 needs { Sys } { std.num.parse_i64(read_text("$LIGHTS/${l.device}/brightness").trim()) ?? l.now }
+pub fn Light.present(l: Light) -> bool { l.max > 0 }
+pub fn Light.fraction(l: Light) -> f64 { if l.max > 0 { l.now.to_f64() / l.max.to_f64() } else { 0.0 } }
+/// The kernel reported a change; true when the level is another one.
+pub fn Light.read(mut l: Light) -> bool needs { Sys } {
+    let events = std.bytes.Bytes.new()
+    let _ = drain(l.fd, mut events)
+    let was = l.now
+    l.now = l.level()
+    l.now != was
+}
+/// Sets the brightness, never quite to black.
+pub fn Light.set(mut l: Light, mut system: dbus.Conn, f: f64) needs { Sys, std.Unsafe } {
+    if l.max == 0 { return }
+    let v = std.num.clamp((f * l.max.to_f64()).round().to_i64(), std.num.max(l.max / 100, 1), l.max)
+    if v == l.now { return }
+    l.now = v
+    let _ = system.call(dbus.Target { dest: "org.freedesktop.login1", path: "/org/freedesktop/login1/session/auto", iface: "org.freedesktop.login1.Session" }, "SetBrightness", [.Str("backlight"), .Str(l.device.clone()), .U32(v.to_u32())])
+}

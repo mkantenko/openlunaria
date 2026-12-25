@@ -1,0 +1,35 @@
+/// Applications pinned to the taskbar, kept in `~/.config/lunaria/pins.json`.
+namespace bloodshell
+
+pub struct Pins { fd: i32 = -1, ids: Vec<str> }
+
+priv fn pins_dir() -> str needs { std.sys.Env } { "${xdg.config_dir()}/lunaria" }
+pub fn Pins.open() -> Pins needs { Sys, std.Unsafe } {
+    let p = Pins { fd: new_watcher(), ids: ["lunaria-files", "lunaria-music", "lunaria-calculator", "org.kde.gwenview", "lunaria-settings"] }
+    try { std.sys.Fs.make_dir_all(pins_dir())? } catch { std.sys.IoError { .. } => log("can't create ${pins_dir()}") }
+    // IN_CLOSE_WRITE | IN_MOVED_TO, on the folder because editors replace files.
+    let _ = watch_path(p.fd, pins_dir(), 0x88)
+    let _ = p.load()
+    p
+}
+priv fn Pins.load(mut p: Pins) -> bool needs { Sys } {
+    let text = read_text("${pins_dir()}/pins.json")
+    if text.is_empty() { return false }
+    let ids = try { std.json.decode<Vec<str>>(text)? } catch { std.json.Bad { .. } => {
+        log("pins.json is not a list of names; keeping the pins as they are")
+        return false
+    } }
+    let same = ids == p.ids
+    p.ids = ids
+    !same
+}
+pub fn Pins.read(mut p: Pins) -> bool needs { Sys } {
+    let events = std.bytes.Bytes.new()
+    let _ = drain(p.fd, mut events)
+    p.load()
+}
+pub fn Pins.toggle(mut p: Pins, id: str) needs { Sys } {
+    if p.ids.contains(id) { p.ids.retain({ x => x != id }) } else { p.ids.push(id.clone()) }
+    let text = try { std.json.format_pretty(std.json.encode(p.ids))? } catch { std.json.Bad { .. } => std.json.encode(p.ids) }
+    try { std.sys.Fs.write_atomic("${pins_dir()}/pins.json", "$text\n")? } catch { std.sys.IoError { .. } => log("can't save pins.json") }
+}

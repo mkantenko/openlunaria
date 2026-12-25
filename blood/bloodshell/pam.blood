@@ -1,0 +1,72 @@
+/// Checks the user's password. PAM blocks for seconds after a wrong one, so it runs in a second
+/// copy of this program: `bloodshell --pam` reads the password from its standard input and
+/// answers with its exit code. Anything but a clean 0 keeps the screen locked.
+namespace bloodshell
+
+pub extern service Pam {
+    fn start(service: std.ffi.CStr, user: u64, conv: u64, out: u64) -> i32 = "pam_start";
+    fn start_in(service: std.ffi.CStr, user: u64, conv: u64, dir: u64, out: u64) -> i32 = "pam_start_confdir";
+    fn authenticate(h: u64, flags: i32) -> i32 = "pam_authenticate";
+    fn account(h: u64, flags: i32) -> i32 = "pam_acct_mgmt";
+    fn end(h: u64, status: i32) -> i32 = "pam_end";
+    @c_symbol("bloodshell_pam_talk")
+    fn talk_sym() -> std.ffi.CFn<fn(i32, u64, u64, u64) -> i32>
+}
+
+@derive(Copy, Eq)
+pub enum Verdict { Right, Wrong, TooMany, Broken }
+
+/// Starts checking a password; the answer comes when `out` closes.
+pub fn check_password(password: str) -> Child needs { C, std.Unsafe } { start(["/proc/self/exe", "--pam"], std.bytes.of_str(password)) }
+pub fn verdict(c: Child) -> Verdict needs { C, std.Unsafe } {
+    match finish(c) { 0 => .Right, 1 => .Wrong, 2 => .TooMany, _ => .Broken }
+}
+
+/// Answers every question PAM asks with the password.
+@c_fn("bloodshell_pam_talk")
+pub fn pam_talk(n: i32, msgs: u64, out: u64, password: u64) -> i32 {
+    provide { std.Unsafe, C } {
+        if n <= 0 || n > 32 { return 19 }
+        let answers = zalloc(n.to_u64() * 16)
+        for i in 0..n.to_u64() {
+            let style = rd32(rd64(msgs + i * 8))
+            // PAM_PROMPT_ECHO_OFF or PAM_PROMPT_ECHO_ON
+            if style == 1 || style == 2 { wr64(answers + i * 16, C.strdup(password)) }
+        }
+        wr64(out, answers)
+        0
+    }
+}
+
+/// The `--pam` program.
+pub fn pam_main() -> u8 needs { Sys, Pam, std.Unsafe } {
+    let typed = std.bytes.Bytes.new()
+    let chunk: Vec<u8> = Vec.filled(1024, 0)
+    while typed.len() < 4096 {
+        let n = C.read(0, mut chunk.items.slice_mut(0, 1024))
+        if n <= 0 { break }
+        typed.push_bytes(chunk.view_of()[0..n.to_u64()])
+    }
+    let who = C.getpwuid(C.getuid())
+    if who == 0 { return 3 }
+    let password = c_dup(typed)
+    // struct passwd starts with the name.
+    let user = c_dup(std.bytes.of_str(str_at(rd64(who))))
+    let conv = zalloc(16)
+    wr64(conv, Pam.talk_sym().raw())
+    wr64(conv + 8, password)
+    let handle = zalloc(8)
+    let dir = env("LUNARIA_PAM_DIR")
+    if dir.is_empty() { dir = "${env("HOME")}/.local/share/lunaria/pam" }
+    let folder = c_dup(std.bytes.of_str(dir))
+    // Without its own file the shell uses the one text logins use, so nobody is locked out.
+    let r = if exists("$dir/lunaria-lock") { Pam.start_in(c"lunaria-lock", user, conv, folder, handle) } else { Pam.start(c"login", user, conv, handle) }
+    if r == 0 {
+        r = Pam.authenticate(rd64(handle), 0)
+        if r == 0 { r = Pam.account(rd64(handle), 0) }
+        let _ = Pam.end(rd64(handle), r)
+    }
+    let _ = C.memset(password, 0, typed.len())
+    // PAM_AUTH_ERR, PAM_USER_UNKNOWN, PAM_MAXTRIES
+    match r { 0 => 0, 7 | 10 => 1, 11 => 2, _ => 3 }
+}

@@ -1,0 +1,245 @@
+/// The notification server (org.freedesktop.Notifications 1.2).
+namespace bloodshell
+
+/// A small picture sent with a notification, as RGBA.
+pub struct Picture { w: u64, h: u64, rgba: Vec<u8> }
+pub struct Notice {
+    id: u32
+    app: str = "", title: str = "", body: str = ""
+    /// An icon name or a file.
+    icon: str = ""
+    picture: Option<Picture> = .None
+    /// Key and label; the key "default" stands for a click on the card and has no button.
+    actions: Vec<(str, str)>
+    urgent: bool = false
+    /// Stays after an action was chosen.
+    resident: bool = false
+    /// Is not kept once it has been shown.
+    transient: bool = false
+    /// "14:23"
+    time: str = ""
+    /// Shown as a pop-up until then; 0 when it isn't, `NEVER` when it waits for a click.
+    until: u64 = 0
+}
+const NOTICES: str = "org.freedesktop.Notifications"
+const NOTICES_PATH: str = "/org/freedesktop/Notifications"
+pub const NEVER: u64 = 0xffffffffffffffff
+const KEEP: u64 = 100
+/// Pictures are shown 39 points wide; this leaves room for a screen at twice the scale.
+const PICTURE: u64 = 96
+
+@derive(Copy) pub enum Gone { Expired, Dismissed, Closed }
+
+const INTROSPECT: str = r#"<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN" "http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd">
+<node><interface name="org.freedesktop.Notifications">
+<method name="Notify"><arg type="s"/><arg type="u"/><arg type="s"/><arg type="s"/><arg type="s"/><arg type="as"/><arg type="a{sv}"/><arg type="i"/><arg type="u" direction="out"/></method>
+<method name="CloseNotification"><arg type="u"/></method>
+<method name="GetCapabilities"><arg type="as" direction="out"/></method>
+<method name="GetServerInformation"><arg type="s" direction="out"/><arg type="s" direction="out"/><arg type="s" direction="out"/><arg type="s" direction="out"/></method>
+<signal name="NotificationClosed"><arg type="u"/><arg type="u"/></signal>
+<signal name="ActionInvoked"><arg type="u"/><arg type="s"/></signal>
+</interface></node>"#
+
+/// Answers a call from another program; true when the notifications changed.
+fn Session.notices_called(mut s: Session, m: dbus.Msg) -> bool needs { Sys, std.Unsafe } {
+    if m.member == "Introspect" {
+        s.bus.reply(m, [.Str(INTROSPECT)])
+        return false
+    }
+    if m.iface == "org.freedesktop.DBus.Peer" && m.member == "Ping" {
+        s.bus.reply(m, [])
+        return false
+    }
+    let fits = m.path == NOTICES_PATH && (m.iface.is_empty() || m.iface == NOTICES)
+    match m.member {
+        "Notify" if fits && dbus.sig_of(m.args) == "susssasa{sv}i" => {
+            let id = s.notify(m)
+            s.bus.reply(m, [.U32(id)])
+            true
+        }
+        "CloseNotification" if fits => {
+            s.drop_notice(m.arg(0).int().to_u32(), .Closed)
+            s.bus.reply(m, [])
+            true
+        }
+        "GetCapabilities" if fits => {
+            s.bus.reply(m, [dbus.strings(["actions", "body", "body-markup", "icon-static", "persistence"])])
+            false
+        }
+        "GetServerInformation" if fits => {
+            s.bus.reply(m, [.Str("bloodshell"), .Str("Lunaria"), .Str("0.1"), .Str("1.2")])
+            false
+        }
+        _ => {
+            s.bus.refuse(m, "org.freedesktop.DBus.Error.UnknownMethod", "there is no ${m.iface}.${m.member} at ${m.path}")
+            false
+        }
+    }
+}
+priv fn Session.notify(mut s: Session, m: dbus.Msg) -> u32 needs { Sys, std.Unsafe } {
+    let id = m.arg(1).int().to_u32()
+    let old = s.notices.find_index({ n => n.id == id })
+    if id == 0 || old.is_none() {
+        id = s.next_notice
+        s.next_notice = if id == 0xffffffff { 1 } else { id + 1 }
+    }
+    let n = Notice { id, app: m.arg(0).text(), icon: m.arg(2).text(), title: m.arg(3).text().trim(), body: plain(m.arg(4).text()), actions: [], time: local_time(C.time(0), "%H:%M") }
+    let words = m.arg(5).texts()
+    for i in 0..words.len() / 2 { n.actions.push((words[i * 2].clone(), words[i * 2 + 1].clone())) }
+    m.arg(6).each { k, v => match k {
+        "urgency" => n.urgent = v.int() == 2
+        "resident" => n.resident = v.truth()
+        "transient" => n.transient = v.truth()
+        "image-path" | "image_path" => n.icon = v.text()
+        "image-data" | "image_data" | "icon_data" => if n.picture.is_none() || k == "image-data" { n.picture = picture_of(v) }
+        _ => ()
+    } }
+    let wait = m.arg(7).int()
+    if n.title.is_empty() { n.title = n.app.clone() }
+    if !s.quiet || n.urgent {
+        n.until = if wait == 0 || wait < 0 && n.urgent { NEVER } else { now_ns() + (if wait > 0 { wait.to_u64() } else { 5000 }) * 1000000 }
+    }
+    if n.transient && n.until == 0 { return id }
+    s.notices.retain({ x => x.id != id })
+    let older = std.mem.replace(mut s.notices, [n])
+    s.notices.append_move(move older)
+    while s.notices.len() > KEEP {
+        let last = s.notices[s.notices.len() - 1].id
+        s.drop_notice(last, .Expired)
+    }
+    id
+}
+/// Removes a notification and tells its sender why.
+pub fn Session.drop_notice(mut s: Session, id: u32, why: Gone) needs { Sys, std.Unsafe } {
+    let count = s.notices.len()
+    s.notices.retain({ n => n.id != id })
+    if s.notices.len() == count { return }
+    s.bus.emit(at("", NOTICES_PATH, NOTICES), "NotificationClosed", [.U32(id), .U32(match why { .Expired => 1, .Dismissed => 2, .Closed => 3 })])
+}
+pub fn Session.clear_notices(mut s: Session) needs { Sys, std.Unsafe } {
+    for id in [n.id for n in s.notices] { s.drop_notice(id, .Dismissed) }
+}
+/// Chooses an action ("default" for a click on the card).
+pub fn Session.act(mut s: Session, id: u32, key: str) needs { Sys, std.Unsafe } {
+    let stays = false
+    for n in s.notices { if n.id == id { stays = n.resident } }
+    s.bus.emit(at("", NOTICES_PATH, NOTICES), "ActionInvoked", [.U32(id), .Str(key.clone())])
+    if !stays { s.drop_notice(id, .Dismissed) }
+}
+/// A click on the card: its default action, or else the pop-up only goes away.
+pub fn Session.click_notice(mut s: Session, id: u32) needs { Sys, std.Unsafe } {
+    let acts = false
+    for i in 0..s.notices.len() {
+        if s.notices[i].id != id { continue }
+        s.notices[i].until = 0
+        acts = s.notices[i].actions.any({ a => a.0 == "default" })
+    }
+    if acts { s.act(id, "default") }
+}
+/// Ends pop-ups whose time is up; answers when the next one ends, 0 for none.
+pub fn Session.expire(mut s: Session, now: u64) -> u64 needs { Sys, std.Unsafe } {
+    let next: u64 = 0
+    let gone: Vec<u32> = []
+    for n in mut s.notices {
+        if n.until == 0 || n.until == NEVER { continue }
+        if now >= n.until {
+            n.until = 0
+            if n.transient { gone.push(n.id) }
+        } else if next == 0 || n.until < next { next = n.until }
+    }
+    for id in gone { s.drop_notice(id, .Expired) }
+    next
+}
+
+const TAGS: str = " b i u a img br p span font strong em "
+/// Text without the markup the specification allows; anything else in angle brackets stays.
+priv fn plain(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '<' || b == '&' {
+            let end = std.text.find_from(s, if b == '<' { ">" } else { ";" }, i) ?? 0
+            if end > i && b == '<' {
+                let inside = s[i + 1..end].trim().lower()
+                let bare = std.text.strip_prefix(inside, "/") ?? inside
+                let name = (std.text.split_once(bare.replace("/", " "), " ") ?? std.text.Pair { before: bare.clone(), after: "" }).before
+                if TAGS.contains(" $name ") {
+                    if name == "br" { out.push_byte(10) }
+                    i = end + 1
+                    continue
+                }
+            }
+            if end > i && end - i < 10 && b == '&' {
+                let got = match s[i + 1..end].clone() {
+                    "amp" => "&", "lt" => "<", "gt" => ">", "quot" => "\"", "apos" => "'", "nbsp" => " "
+                    x => entity(x)
+                }
+                if !got.is_empty() {
+                    out.push_str(got)
+                    i = end + 1
+                    continue
+                }
+            }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    std.text.from_utf8_lossy(out).trim()
+}
+priv fn entity(x: str) -> str {
+    let digits = std.text.strip_prefix(x, "#") ?? return ""
+    let hex = std.text.strip_prefix(digits, "x") ?? ""
+    let n = if hex.is_empty() { std.num.parse_u64(digits) ?? 0 } else { std.num.parse_u64_radix(hex, 16) ?? 0 }
+    if n == 0 || n > 0x10ffff || n >= 0xd800 && n < 0xe000 { "" } else { std.text.from_scalar(n.to_u32()) }
+}
+
+/// Reads `(iiibiiay)` and shrinks it to what is shown, so a large picture isn't kept around.
+priv fn picture_of(v: dbus.Value) -> Option<Picture> {
+    let .Variant(b) = v else { return .None }
+    let .Struct(f) = b[0] else { return .None }
+    if dbus.sig_of(f) != "iiibiiay" { return .None }
+    let w = f[0].int()
+    let h = f[1].int()
+    let row = f[2].int()
+    let n = f[5].int()
+    let .Bytes(px) = f[6] else { return .None }
+    if w <= 0 || h <= 0 || w > 8192 || h > 8192 || f[4].int() != 8 || n != (if f[3].truth() { 4 } else { 3 }) || row < w * n || px.len().to_i64() < row * (h - 1) + w * n { return .None }
+    shrink(px, w.to_u64(), h.to_u64(), row.to_u64(), n.to_u64())
+}
+priv fn shrink(px: [u8], w: u64, h: u64, row: u64, n: u64) -> Option<Picture> {
+    let big = std.num.max(w, h)
+    let tw = if big <= PICTURE { w } else { std.num.max(w * PICTURE / big, 1) }
+    let th = if big <= PICTURE { h } else { std.num.max(h * PICTURE / big, 1) }
+    let out: Vec<u8> = Vec.with_capacity(tw * th * 4)
+    for y in 0..th {
+        let y0 = y * h / th
+        let y1 = std.num.max((y + 1) * h / th, y0 + 1)
+        for x in 0..tw {
+            let x0 = x * w / tw
+            let x1 = std.num.max((x + 1) * w / tw, x0 + 1)
+            let sum: [u64; 4] = [0, 0, 0, 0]
+            for sy in y0..y1 { for sx in x0..x1 {
+                let k = sy * row + sx * n
+                let a = if n == 4 { px[k + 3].to_u64() } else { 255 }
+                for c in 0u64..3 { sum[c] += px[k + c].to_u64() * a }
+                sum[3] += a
+            } }
+            for c in 0u64..3 { out.push(if sum[3] == 0 { 0 } else { (sum[c] / sum[3]).to_u8() }) }
+            out.push((sum[3] / ((y1 - y0) * (x1 - x0))).to_u8())
+        }
+    }
+    .Some(Picture { w: tw, h: th, rgba: out })
+}
+
+test "markup is removed and other text is kept" {
+    assert plain("<b>Hi</b> <a href=\"x\">there</a><br/>1 < 2 &amp;&lt;&#33;&bogus; <me@x.org>") == "Hi there\n1 < 2 &<!&bogus; <me@x.org>"
+}
+test "large pictures are shrunk" {
+    let px: Vec<u8> = Vec.filled(192 * 96 * 3, 200)
+    let .Some(p) = shrink(px, 192, 96, 192 * 3, 3) else {
+        assert false
+        return
+    }
+    assert p.w == 96 && p.h == 48 && p.rgba.len() == 96 * 48 * 4 && p.rgba[0] == 200 && p.rgba[3] == 255
+}

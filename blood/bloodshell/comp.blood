@@ -1,0 +1,75 @@
+/// The compositor's control socket, JSON lines.
+namespace bloodshell
+
+pub struct Compositor {
+    fd: i32 = -1
+    inbuf: std.bytes.Bytes
+    layout: u64 = 0
+    /// What the taskbar calls each layout.
+    layouts: Vec<str>
+}
+/// What the user asked the compositor for, by shortcut or gesture.
+@derive(Copy, Eq)
+pub enum Wish { Launcher, Notices, Controls, Power, Lock, SwitchNext, SwitchPrev, SwitchDone, SwitchCancel }
+
+pub fn Compositor.open() -> Compositor needs { Sys, std.Unsafe } {
+    let c = Compositor { fd: dial(env("LUNARIA_SOCKET")), inbuf: std.bytes.Bytes.new(), layouts: [] }
+    c.ask("{\"cmd\":\"subscribe\"}")
+    c.ask("{\"cmd\":\"layout_get\"}")
+    c
+}
+/// Sends one request. They are short and rare, so the socket always has room.
+priv fn Compositor.ask(c: Compositor, line: str) needs { C } {
+    // MSG_NOSIGNAL | MSG_DONTWAIT
+    if c.fd >= 0 { let _ = C.send(c.fd, "$line\n", 0x4040) }
+}
+pub fn Compositor.action(c: Compositor, name: str) needs { C } { c.ask("{\"cmd\":\"action\",\"name\":${std.json.encode(name)}}") }
+pub fn Compositor.next_layout(c: Compositor) needs { C } { c.ask("{\"cmd\":\"layout_next\"}") }
+pub fn Compositor.screenshot(c: Compositor, path: str) needs { C } { c.ask("{\"cmd\":\"screenshot\",\"path\":${std.json.encode(path)}}") }
+pub fn Compositor.short_layout(c: Compositor) -> str { c.layouts.get_cloned(c.layout) ?? "" }
+
+/// Reads what arrived and answers the user's wishes, oldest first. `fd` is -1 afterwards when the compositor left.
+pub fn Compositor.read(mut c: Compositor) -> Vec<Wish> needs { Sys, std.Unsafe } {
+    let out: Vec<Wish> = []
+    let alive = drain(c.fd, mut c.inbuf)
+    let buf = std.mem.replace(mut c.inbuf, std.bytes.Bytes.new())
+    let from: u64 = 0
+    for i in 0..buf.len() {
+        if buf.view_of()[i] != 10 { continue }
+        if c.line(buf.view_of()[from..i]) is .Some(w) { out.push(w) }
+        from = i + 1
+    }
+    c.inbuf.push_bytes(buf.view_of()[from..buf.len()])
+    if !alive {
+        let _ = C.close(c.fd)
+        c.fd = -1
+    }
+    out
+}
+priv fn Compositor.line(mut c: Compositor, line: [u8]) -> Option<Wish> needs { C } {
+    try {
+        let j = std.json.Cursor.new(line)
+        let event = j.str_or("event", "")?
+        if event == "layout" { c.layout = j.u64_or("index", 0)? }
+        if event == "shell" { return wish_named(j.str_or("name", "")?) }
+        if j.opt_field("short")? is .Some(names) {
+            c.layouts = names.decode<Vec<str>>()?
+            c.layout = j.u64_or("index", 0)?
+        }
+    } catch { std.json.Bad { .. } => log("the compositor sent a line that isn't JSON") }
+    .None
+}
+priv fn wish_named(name: str) -> Option<Wish> {
+    match name {
+        "launcher.toggle" => .Some(.Launcher)
+        "notifications.toggle" => .Some(.Notices)
+        "controlcenter.toggle" => .Some(.Controls)
+        "power.show" => .Some(.Power)
+        "lock" => .Some(.Lock)
+        "switcher.next" => .Some(.SwitchNext)
+        "switcher.prev" => .Some(.SwitchPrev)
+        "switcher.commit" => .Some(.SwitchDone)
+        "switcher.cancel" => .Some(.SwitchCancel)
+        _ => .None
+    }
+}
