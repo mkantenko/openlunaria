@@ -85,6 +85,7 @@ pub struct Node {
     sense: bool = false
     focus: bool = false
     grab: bool = false
+    drop: bool = false
     watch: bool = false
     cursor: u32 = 0
     x: f64 = 0.0
@@ -167,12 +168,12 @@ fn Ui.steer(mut u: Ui) {
         if u.input.code == KEY_TAB && !u.input.ctrl && !u.input.alt { u.move_focus(if u.input.shift { -1 } else { 1 }) }
         return
     }
-    if act is .Text { return }
+    if act is .Text || act is .Paste || act is .Drop { return }
     let hot: u64 = 0
     let grab = false
     let focus = false
     for h in u.surfs[i].hits { if h.at.has(u.input.x, u.input.y) {
-        if h.scroll { u.wheel = h.id } else {
+        if h.scroll { u.wheel = h.id } else if h.sense {
             hot = h.id
             grab = h.grab
             focus = h.focus
@@ -213,7 +214,7 @@ fn Ui.finish(mut u: Ui) -> bool needs { Sys, std.Unsafe } {
     u.surfs[i].hits.clear()
     for n in 0..u.nodes.len() {
         let v = u.nodes[n]
-        if !(v.sense || v.scroll || v.watch) { continue }
+        if !(v.sense || v.scroll || v.watch || v.drop) { continue }
         let at = Area { x: v.x, y: v.y, w: v.w, h: v.h }
         let seen = at
         let up = v.parent
@@ -227,18 +228,21 @@ fn Ui.finish(mut u: Ui) -> bool needs { Sys, std.Unsafe } {
         m.at = at
         m.seen = pass
         u.surfs[i].mem.insert(v.id, m)
-        if v.sense || v.scroll { u.surfs[i].hits.push(Hit { id: v.id, at: seen, focus: v.focus, scroll: v.scroll, grab: v.grab }) }
+        if v.sense || v.scroll || v.drop { u.surfs[i].hits.push(Hit { id: v.id, at: seen, sense: v.sense, focus: v.focus, scroll: v.scroll, grab: v.grab, drop: v.drop }) }
     }
+    u.aim_drop()
     u.rounds = if had_input { 0 } else { u.rounds + 1 }
     if had_input || !u.surfs[i].queue.is_empty() || u.again && u.rounds < 4 {
         u.start_pass()
         return true
     }
+    u.answer_drag()
     // Forget what is gone.
     let gone = [k for k in u.surfs[i].mem.keys_view() if u.surfs[i].mem.lookup(k) is .Some(m) && m.seen + 8 < pass]
     for k in gone { let _ = u.surfs[i].mem.remove(k) }
     if u.seat.over == u.cur { u.show_cursor() }
     if !u.fit_content() {
+        u.loaded = 0
         let ops = u.emit()
         u.surfs[i].moving = u.moving
         u.show(i, move ops)
@@ -797,7 +801,13 @@ fn Ui.pic_id(mut u: Ui, id: u64, words: u64, w: i32, h: i32) -> u64 needs { Sys 
         pic = prepare(raw.im, w, h, fit, f.color, f.weight)
     } else {
         if u.pics.contains(key) { return key }
+        if u.lazy && u.loaded > 8000000 {
+            u.moving = true
+            return 0
+        }
+        let start = now_ns()
         if load(path, w, h) is .Some(im) { pic = prepare(im, w, h, fit, f.color, f.weight) }
+        u.loaded += now_ns() - start
     }
     // An empty one, so a missing file isn't tried again every frame.
     let got = move pic ?? Pic { w: 0, h: 0, px: [] }

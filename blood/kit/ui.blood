@@ -61,13 +61,13 @@ pub struct Screen {
 }
 
 @derive(Copy, Eq)
-pub enum Kind { Window, Layer, Lock }
+pub enum Kind { Window, Layer, Lock, Carried }
 
 pub struct Buf { id: u32, p: u64, n: u64, w: i32, h: i32, busy: bool, gone: bool = false, stale: Vec<Rect> }
 
 /// Something under the pointer that wants to know.
 @derive(Copy)
-pub struct Hit { id: u64, at: Area, focus: bool, scroll: bool, grab: bool }
+pub struct Hit { id: u64, at: Area, focus: bool, sense: bool, scroll: bool, grab: bool, drop: bool }
 
 /// What a widget remembers between passes.
 @derive(Copy)
@@ -131,7 +131,7 @@ pub struct Surf {
 }
 
 @derive(Copy, Eq)
-pub enum Act { None, Move, Down, Up, Scroll, Key, Text, Leave, Active }
+pub enum Act { None, Move, Down, Up, Scroll, Key, Text, Paste, Drop, Leave, Active }
 
 /// One input event, handled by one pass.
 pub struct In {
@@ -145,6 +145,8 @@ pub struct In {
     /// A wheel step rather than a finger.
     notch: bool = false
     text: str = ""
+    /// The type of what was pasted or dropped.
+    kind: str = ""
     ctrl: bool = false
     shift: bool = false
     alt: bool = false
@@ -190,14 +192,31 @@ pub struct Seat {
     finger_win: u32 = 0
     finger_from: (f64, f64)
     finger_slid: bool = false
-    // clipboard
+    // clipboard: what others offer, by the offer's number, and what we do
+    offers: Map<u32, Vec<str>>
     offer: u32 = 0
-    offer_text: str = ""
     source: u32 = 0
-    copied: str = ""
+    copied: Vec<Clip>
+    // the descriptor being read, for whom and as what
     paste: i32 = -1
     paste_win: u32 = 0
+    paste_kind: str = ""
     pasted: Vec<u8>
+    // things dragged from here
+    carried: Vec<Clip>
+    carry: u32 = 0
+    carry_win: u32 = 0
+    carry_label: str = ""
+    carry_icon: str = ""
+    // things dragged over a window of ours, the box they are over, and what will be done with them
+    drag: u32 = 0
+    drag_win: u32 = 0
+    drag_serial: u32 = 0
+    drag_at: (f64, f64)
+    drag_over: u64 = 0
+    drag_kind: str = ""
+    drag_copy: bool = false
+    drag_told: u32 = 0
 }
 
 pub struct Ui {
@@ -233,6 +252,9 @@ pub struct Ui {
     watches: Vec<Watch>
     fonts: Fonts
     pics: Map<u64, Pic>
+    /// Spread loading pictures over several frames, for lists of many: set it at the start.
+    lazy: bool = false
+    loaded: u64 = 0
     raws: Map<str, Raw>
     versions: u64 = 0
     scratch: Scratch
@@ -267,7 +289,7 @@ pub struct Ui {
 pub fn Ui.new(app: str) -> Ui needs { Sys, std.Unsafe } {
     let u = Ui {
         app: app.clone(), inbuf: std.bytes.Bytes.new(), in_fds: [], out: std.bytes.Bytes.new(), out_fds: [], spare: [], objs: Map.new(), globals: []
-        seat: Seat { last_at: (0.0, 0.0), finger_from: (0.0, 0.0), pasted: [] }, screens: [], surfs: [], events: [], alarms: [], watches: [], fonts: Fonts.new(find_assets()), pics: Map.new(), raws: Map.new(), scratch: Scratch {}
+        seat: Seat { last_at: (0.0, 0.0), finger_from: (0.0, 0.0), offers: Map.new(), copied: [], pasted: [], carried: [], drag_at: (0.0, 0.0) }, screens: [], surfs: [], events: [], alarms: [], watches: [], fonts: Fonts.new(find_assets()), pics: Map.new(), raws: Map.new(), scratch: Scratch {}
         input: In {}, nodes: [], marks: [], texts: [], stack: [], menu: Menu { items: [] }
     }
     let name = env(c"WAYLAND_DISPLAY")
@@ -551,7 +573,7 @@ fn Ui.take(mut u: Ui, id: u32, op: u32, move r: Reader) needs { Sys, std.Unsafe 
         .Pointer => u.on_pointer(op, mut r)
         .Keyboard => u.on_keyboard(op, mut r)
         .Touch => u.on_touch(op, mut r)
-        .Device | .Offer | .Source => u.on_clipboard(id, o, op, mut r)
+        .Device | .Offer | .Source => u.on_data(id, o, op, mut r)
         .Lock => {
             u.events.push(if op == EXT_SESSION_LOCK_V1_E_LOCKED { Event.Locked } else { Event.LockEnded })
         }
@@ -682,10 +704,15 @@ pub fn Ui.next(mut u: Ui) -> Event needs { Sys, std.Unsafe } {
             let ready = u.surfs[i].ready || u.surfs[i].hug_w || u.surfs[i].hug_h
             if !u.surfs[i].queue.is_empty() && u.surfs[i].ready || u.surfs[i].dirty && ready && u.surfs[i].frame == 0 {
                 u.begin(i)
+                if u.surfs[i].kind is .Carried {
+                    u.show_carried()
+                    break
+                }
                 return Event.Draw { win: u.cur }
             }
         }
         if u.fd < 0 { return Event.Quit }
+        if u.surfs.any({ x => !x.queue.is_empty() && x.ready || x.dirty && x.ready && x.frame == 0 }) { continue }
         u.wait(std.u64.MAX)
     }
     Event.Quit

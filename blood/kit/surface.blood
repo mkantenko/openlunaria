@@ -186,6 +186,7 @@ pub fn Ui.close(mut u: Ui, win: u32) needs { Sys } {
         }
         .Layer => u.end(u.surfs[i].shell, ZWLR_LAYER_SURFACE_V1_DESTROY)
         .Lock => u.end(u.surfs[i].shell, EXT_SESSION_LOCK_SURFACE_V1_DESTROY)
+        .Carried => {}
     }
     u.end(u.surfs[i].wl, WL_SURFACE_DESTROY)
     let _ = try u.surfs.remove(i)
