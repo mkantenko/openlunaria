@@ -17,6 +17,7 @@ pub extern service C {
     fn munmap(addr: u64, n: u64) -> i32 = "munmap";
     fn malloc(n: u64) -> u64 = "malloc";
     fn free(p: u64) = "free";
+    fn malloc_trim(keep: u64) -> i32 = "malloc_trim";
     fn memcpy(dst: u64, src: u64, n: u64) -> u64 = "memcpy";
     fn memcpy_out(@ptr mut dst: [u8], src: u64, n: u64) -> u64 = "memcpy";
     fn memcpy_in(dst: u64, @ptr src: [u8], n: u64) -> u64 = "memcpy";

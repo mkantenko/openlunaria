@@ -3,7 +3,6 @@ namespace bloodshell
 
 pub extern service C {
     fn close(fd: i32) -> i32 = "close";
-    fn malloc_trim(keep: u64) -> i32 = "malloc_trim";
     fn socket(domain: i32, ty: i32, proto: i32) -> i32 = "socket";
     fn connect(fd: i32, @ptr addr: [u8], len: u32) -> i32 = "connect";
     fn read(fd: i32, mut buf: [u8]) -> i64 = "read";

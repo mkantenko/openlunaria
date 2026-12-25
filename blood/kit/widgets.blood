@@ -277,6 +277,11 @@ pub fn Ui.reveal(mut u: Ui, key: str, y: f64, h: f64) {
     if m.goal != m.off { u.moving = true }
     u.set_mem(id, m)
 }
+/// How far the box `key` is scrolled.
+pub fn Ui.scrolled(mut u: Ui, key: str) -> f64 {
+    let id = u.id(key)
+    u.mem_of(id).off
+}
 /// A scrolling list of `count` rows of equal height that only builds the ones in sight.
 /// `across` rows sit side by side, for grids.
 pub fn Ui.rows(mut u: Ui, key: str, b: Box, count: u64, tall: f64, across: u64, body: (mut Ui, u64) -> ()) {
@@ -319,6 +324,25 @@ pub fn Ui.picked(mut u: Ui, key: str) -> i32 {
     u.again = true
     n
 }
+/// While a menu is open the keyboard is its own. True when it took the key.
+fn Ui.menu_key(mut u: Ui) -> bool {
+    if u.menu.items.is_empty() || u.menu.win != u.cur || u.menu.picked >= 0 { return false }
+    let n = u.menu.items.len().to_i32()
+    let by = match u.input.code { KEY_DOWN => 1i32, KEY_UP => -1i32, _ => 0i32 }
+    if by != 0 {
+        let to = u.menu.now
+        if to < 0 && by < 0 { to = 0 }
+        for _ in 0..2 {
+            to = (to + by + n) % n
+            if u.menu.items[to.to_u64()] != "-" { break }
+        }
+        u.menu.now = to
+    } else if u.input.code == KEY_ESCAPE { u.menu = Menu { items: [] } } else if u.input.code == KEY_ENTER && u.menu.now >= 0 {
+        u.menu.picked = u.menu.now
+    }
+    u.input.act = .None
+    true
+}
 fn Ui.show_menu(mut u: Ui) {
     if u.menu.items.is_empty() || u.menu.win != u.cur || u.menu.picked >= 0 { return }
     u.stack.truncate(1)
@@ -327,10 +351,7 @@ fn Ui.show_menu(mut u: Ui) {
     u.keyed("menu-back")
     u.open(.Stack, Box { w: FILL, h: FILL })
     let _ = u.touch()
-    let gone = u.input.act is .Down && u.active == u.nodes[u.top().to_u64()].id || u.pressed(KEY_ESCAPE, false)
-    let n = u.menu.items.len().to_i32()
-    if u.pressed(KEY_DOWN, false) { u.menu.now = if u.menu.now + 1 >= n { 0 } else { u.menu.now + 1 } }
-    if u.pressed(KEY_UP, false) { u.menu.now = if u.menu.now <= 0 { n - 1 } else { u.menu.now - 1 } }
+    let gone = u.input.act is .Down && u.active == u.nodes[u.top().to_u64()].id
     u.shut()
     // Kept inside the window, from its size last time.
     let at = u.mem_of(u.id("menu")).at
@@ -350,7 +371,7 @@ fn Ui.show_menu(mut u: Ui) {
         let t = u.touch()
         if t.hover && u.input.act is .Move { u.menu.now = i.to_i32() }
         let on = u.menu.now == i.to_i32()
-        if t.clicked || on && u.pressed(KEY_ENTER, false) {
+        if t.clicked {
             u.menu.picked = i.to_i32()
             u.again = true
         }

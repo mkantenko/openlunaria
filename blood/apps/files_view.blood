@@ -1,0 +1,603 @@
+/// The window of Files.
+namespace apps
+
+priv const CELL_W: f64 = 174.0
+priv const CELL_H: f64 = 176.0
+priv const ROW_H: f64 = 46.0
+priv const PICK_TOP: u32 = 0xffd1e8fc
+priv const PICK_BOTTOM: u32 = 0xffcde3f4
+
+fn Files.draw(mut f: Files, mut u: kit.Ui) needs { Sys, std.Unsafe } {
+    for kind in [kit.FILES, "x-special/gnome-copied-files"] { if u.pasted(kind) is .Some(text) && f.now.at is .Folder {
+        f.bring(mut u, paths_in(text), f.now.path.clone(), if text.starts_with("cut\n") { .Move } else { .Copy })
+    } }
+    let picked = u.picked("menu")
+    if picked >= 0 && picked.to_u64() < f.menu.len() { f.act(mut u, f.menu[picked.to_u64()].clone()) }
+    u.window_frame({ mut u =>
+        u.sidebar({ mut u => f.places(mut u) })
+        u.panel({ mut u =>
+            f.bar(mut u)
+            f.list(mut u)
+            f.foot(mut u)
+        })
+    })
+    f.questions(mut u)
+    if f.ask is .None { f.keys(mut u) }
+    f.thumbs.work(mut u)
+}
+/// Opens a menu where the pointer is.
+priv fn Files.menu_at(mut f: Files, mut u: kit.Ui, move items: Vec<str>) {
+    f.menu = items.clone()
+    // The whole window answers for it.
+    let back = u.stack.clone()
+    u.stack.truncate(1)
+    u.open_menu("menu", move items, u.input.x, u.input.y)
+    u.stack = move back
+}
+
+// ---- sidebar ----
+
+priv fn Files.places(mut f: Files, mut u: kit.Ui) needs { Sys, std.Unsafe } {
+    u.scroll("places", kit.Box { w: kit.FILL, h: kit.FILL, gap: 2.0 }, { mut u =>
+        if u.side_item("Recents", "folder-recents", 0, f.now.at is .Recent) { f.go(mut u, Stop { at: .Recent }) }
+        u.side_header("Favorites")
+        for p in f.own.clone() { f.place(mut u, p, false) }
+        for path in f.set.favorites.clone() { f.place(mut u, Place { name: name_of(path), path: path.clone(), icon: "material-symbols-folder-outline-rounded" }, true) }
+        u.side_header("Tags")
+        for l in f.set.labels.clone() {
+            u.keyed("tag${l.name}")
+            u.open(.Col, kit.Box { w: kit.FILL, r: kit.R_CONTROL })
+            let d = u.drops(kit.FILES)
+            if d.over { u.look(kit.fade(l.color, 0.25), 0) }
+            if d.done { f.label(l.name, paths_in(d.text)) }
+            if u.right_in() {
+                f.aim = l.name.clone()
+                f.menu_at(mut u, ["Remove Tag"])
+            }
+            if u.side_item(l.name, "", l.color, f.now.at is .Tag && f.now.path == l.name) { f.go(mut u, Stop { at: .Tag, path: l.name.clone() }) }
+            u.shut()
+        }
+        if u.side_item("Add", "", 0xffbdbdbd, false) {
+            f.name = ""
+            f.color = f.set.labels.len() % HUES.len()
+            f.ask = .NewTag
+        }
+        u.side_header("Locations")
+        f.place(mut u, Place { name: "Computer", path: "/", icon: "clarity-hard-disk-solid" }, false)
+        for p in f.disks.clone() { f.place(mut u, p, false) }
+        u.keyed("bin")
+        u.open(.Col, kit.Box { w: kit.FILL, r: kit.R_CONTROL })
+        let d = u.drops(kit.FILES)
+        if d.over { u.look(kit.fade(kit.DANGER, 0.2), 0) }
+        if d.done { f.drop_in_trash(mut u, paths_in(d.text)) }
+        if u.right_in() { f.menu_at(mut u, ["Empty Trash…"]) }
+        if u.side_item("Trash", "lucide-trash-2", 0, f.now.at is .Trash) { f.go(mut u, Stop { at: .Trash }) }
+        u.shut()
+    })
+}
+priv fn Files.place(mut f: Files, mut u: kit.Ui, p: Place, own: bool) needs { Sys, std.Unsafe } {
+    u.keyed("at${p.path}")
+    u.open(.Col, kit.Box { w: kit.FILL, r: kit.R_CONTROL })
+    f.takes(mut u, p.path)
+    if own && u.right_in() {
+        f.aim = p.path.clone()
+        f.menu_at(mut u, ["Remove from Favorites"])
+    }
+    if u.side_item(p.name, p.icon, 0, f.now.at is .Folder && f.now.path == p.path) { f.enter(mut u, p.path) }
+    u.shut()
+}
+/// Lets files be dropped into a folder on the box being built.
+priv fn Files.takes(mut f: Files, mut u: kit.Ui, dir: str) needs { Sys, std.Unsafe } {
+    let d = u.drops(kit.FILES)
+    if d.over {
+        u.look(kit.fade(kit.ACCENT, 0.18), 0)
+        u.outline(kit.ACCENT, 2.0)
+    }
+    if d.done { f.bring(mut u, paths_in(d.text), dir, if d.copy { .Copy } else { .Move }) }
+}
+
+// ---- the bar ----
+
+priv fn Files.bar(mut f: Files, mut u: kit.Ui) needs { Sys, std.Unsafe } {
+    u.title_bar({ mut u =>
+        u.pill({ mut u =>
+            u.keyed("back")
+            u.open(.Stack, kit.Box { alpha: if f.back.is_empty() { 0.35 } else { 1.0 } })
+            if u.icon_button("material-symbols-arrow-back-2-rounded", 22.0) { f.turn(mut u, -1) }
+            u.shut()
+            u.keyed("ahead")
+            u.open(.Stack, kit.Box { alpha: if f.ahead.is_empty() { 0.35 } else { 1.0 } })
+            if u.icon_button("solar-play-bold", 17.0) { f.turn(mut u, 1) }
+            u.shut()
+        })
+        if f.seek {
+            u.row(kit.Box { w: kit.FILL }, { mut u =>
+                let e = u.field("find", mut f.find, kit.Field { hint: "Search in ${f.title()}", kind: .Search, focus: true, h: kit.TITLE_BAR, size: 16.0 })
+                if e.changed { u.timer(T_FIND, u.now + 200 * MS) }
+                if u.pressed(kit.KEY_ESCAPE, false) { f.leave_search(mut u) }
+            })
+        } else { u.bar_title(f.title(), .Start) }
+        u.pill({ mut u =>
+            if u.icon_button_in("iconamoon-search-bold", 20.0, f.seek) { if f.seek { f.leave_search(mut u) } else { f.seek = true } }
+            if u.icon_button(if f.set.list { "tabler-apps-filled" } else { "material-symbols-menu-rounded" }, 22.0) {
+                f.set.list = !f.set.list
+                f.show = true
+                f.save()
+            }
+            if u.icon_button("material-symbols-sell-outline", 22.0) {
+                if f.picks.is_empty() {
+                    f.name = ""
+                    f.ask = .NewTag
+                } else { f.ask = .Tags }
+            }
+            if u.icon_button("material-symbols-more-horiz", 22.0) { f.more(mut u) }
+        })
+    })
+}
+priv fn Files.leave_search(mut f: Files, mut u: kit.Ui) needs { Sys, std.Unsafe } {
+    f.stop_finding(mut u)
+    f.seek = false
+    f.find = ""
+    f.load(mut u)
+}
+priv fn ticked(name: str, yes: bool) -> str { if yes { "✓ $name" } else { name.clone() } }
+/// The menu of the place itself.
+priv fn Files.more(mut f: Files, mut u: kit.Ui) {
+    let items: Vec<str> = []
+    if f.now.at is .Folder && !f.closed {
+        items.push("New Folder…")
+        if u.clipboard_has(kit.FILES) || u.clipboard_has("x-special/gnome-copied-files") { items.push("Paste") }
+        items.push("Open in Terminal")
+    }
+    if f.now.at is .Trash && !f.all.is_empty() { items.push("Empty Trash…") }
+    items.push("New Window")
+    items.push("-")
+    if !(f.now.at is .Recent) {
+        let names = ["By Name", "By Date", "By Size", "By Kind"]
+        for i in 0..4u64 { items.push(ticked(names[i], f.set.sort.to_u64() == i)) }
+        items.push("-")
+    }
+    items.push("Select All")
+    if f.now.at is .Folder {
+        items.push(ticked("Hidden Files", f.set.hidden))
+        items.push("Get Info")
+    }
+    f.menu_at(mut u, move items)
+}
+/// The menu of what is picked.
+priv fn Files.menu_of_picks(mut f: Files, mut u: kit.Ui) {
+    if f.now.at is .Trash {
+        f.menu_at(mut u, ["Put Back", "-", "Delete Forever…"])
+        return
+    }
+    let one = f.one()
+    let dir = if one is .Some(i) { f.all[i].kind is .Folder } else { false }
+    let items: Vec<str> = ["Open"]
+    if dir {
+        items.push("Open in New Window")
+        items.push("Open in Terminal")
+    } else { items.push("Open With…") }
+    for x in ["-", "Cut", "Copy"] { items.push(x.clone()) }
+    if one is .Some(_) { items.push("Rename…") }
+    items.push("Tags…")
+    if dir { items.push("Add to Favorites") }
+    for x in ["Get Info", "-", "Move to Trash"] { items.push(x.clone()) }
+    f.menu_at(mut u, move items)
+}
+
+// ---- the files ----
+
+priv fn Files.across(f: Files, u: kit.Ui) -> u64 {
+    if f.set.list { return 1 }
+    let w = u.size(f.win).0 - kit.SIDEBAR - 3.0 * kit.FRAME - 24.0
+    std.num.max((w / CELL_W).floor().to_u64(), 1)
+}
+priv fn Files.tall(f: Files) -> f64 { if f.set.list { ROW_H } else { CELL_H } }
+
+priv fn Files.list(mut f: Files, mut u: kit.Ui) needs { Sys, std.Unsafe } {
+    if f.set.list { f.columns(mut u) }
+    u.keyed("list")
+    u.open(.Stack, kit.Box { w: kit.FILL, h: kit.FILL, clip: true })
+    // Under everything: an empty spot to click, to begin a frame or to drop on.
+    let t = u.touch_as(false, true)
+    let off = u.scrolled("files")
+    if f.now.at is .Folder && !f.seek {
+        let d = u.drops(kit.FILES)
+        if d.over { u.draw_rect(kit.Area { x: 3.0, y: 3.0, w: t.w - 6.0, h: t.h - 6.0 }, kit.R_CONTENT - 3.0, kit.fade(kit.ACCENT, 0.08), kit.fade(kit.ACCENT, 0.08)) }
+        if d.done { f.bring(mut u, paths_in(d.text), f.now.path.clone(), if d.copy { .Copy } else { .Move }) }
+    }
+    if t.pressed > 0 {
+        f.held = if u.input.ctrl { f.picks.clone() } else { Set.new() }
+        f.picks = f.held.clone()
+        f.fx = t.x
+        f.fy = t.y + off
+        f.frame = true
+        u.drop_focus()
+    }
+    if t.right {
+        f.picks = Set.new()
+        f.more(mut u)
+    }
+    if !t.down { f.frame = false }
+    let across = f.across(u)
+    let n = f.all.len()
+    if n == 0 { f.nothing(mut u) }
+    let tall = f.tall()
+    if f.show && n > 0 {
+        f.show = false
+        u.reveal("files", (f.cur / across).to_f64() * tall, tall + 12.0)
+    }
+    u.rows("files", kit.Box { w: kit.FILL, h: kit.FILL, pad: kit.Pad { l: 12.0, t: 4.0, r: 12.0, b: 12.0 } }, n, tall, across, { mut u, i => if f.set.list { f.line(mut u, i) } else { f.cell(mut u, i) } })
+    if f.frame && ((t.x - f.fx).abs() > 4.0 || (t.y + off - f.fy).abs() > 4.0) {
+        let at = kit.Area { x: t.x.min(f.fx), y: (t.y + off).min(f.fy), w: (t.x - f.fx).abs(), h: (t.y + off - f.fy).abs() }
+        f.catch_in(at, across, t.w)
+        u.space(kit.Box { x: at.x, y: at.y - off, w: at.w, h: at.h, r: 4.0, bg: kit.fade(kit.ACCENT, 0.14), line: kit.fade(kit.ACCENT, 0.6) })
+    }
+    u.shut()
+}
+/// Picks what a frame touches.
+priv fn Files.catch_in(mut f: Files, at: kit.Area, across: u64, w: f64) {
+    f.picks = f.held.clone()
+    let step = (w - 24.0) / across.to_f64()
+    let tall = f.tall()
+    for i in 0..f.all.len() {
+        let x = 12.0 + (i % across).to_f64() * step + (if f.set.list { 0.0 } else { (step - 157.0) / 2.0 })
+        let y = 4.0 + (i / across).to_f64() * tall
+        let wide = if f.set.list { step } else { 157.0 }
+        if x < at.x + at.w && x + wide > at.x && y < at.y + at.h && y + tall - 8.0 > at.y { f.picks.insert(f.all[i].path.clone()) }
+    }
+}
+priv fn Files.nothing(f: Files, mut u: kit.Ui) {
+    let text = if f.closed { "This folder can't be opened" } else if f.seek && !f.find.is_empty() { if f.finder.pid != 0 { "Searching…" } else { "Nothing found" } } else { match f.now.at { .Trash => "The trash is empty", .Recent => "No recent files", .Tag => "Nothing has this tag yet", .Folder => "This folder is empty" } }
+    u.row(kit.Box { w: kit.FILL, h: kit.FILL, main: .Center, cross: .Center }, { mut u => u.text(text, kit.Font { size: kit.T_LABEL, color: kit.TEXT_MUTED }) })
+}
+
+/// Clicks, drags and drops on file `i`, whose box is being built. True when it is picked.
+priv fn Files.handle(mut f: Files, mut u: kit.Ui, i: u64) -> (bool, bool) needs { Sys, std.Unsafe } {
+    let path = f.all[i].path.clone()
+    let t = u.touch()
+    let on = f.picks.contains(path)
+    if t.pressed > 0 {
+        u.drop_focus()
+        if u.input.shift { f.stretch(i, u.input.ctrl) } else {
+            if u.input.ctrl { if on { let _ = f.picks.remove(path) } else { f.picks.insert(path.clone()) } } else if !on { f.pick(i) }
+            f.cur = i
+            f.end = i
+        }
+        f.grip = i
+        f.gx = t.x
+        f.gy = t.y
+        if t.pressed == 2 && !u.input.ctrl && !u.input.shift {
+            f.pick(i)
+            f.grip = 0xffffffff
+            f.open(mut u)
+        }
+    } else if t.clicked && f.grip == i && !u.input.ctrl && !u.input.shift && f.picks.len() > 1 { f.pick(i) }
+    if t.down && f.grip == i && std.f64.hypot(t.x - f.gx, t.y - f.gy) > 7.0 && !(f.now.at is .Trash) {
+        f.grip = 0xffffffff
+        let list = f.picked()
+        if !list.is_empty() { u.carry(clips_of(list, false), if list.len() == 1 { f.all[i].name.clone() } else { "${list.len()} items" }, f.art_of(f.all[i])) }
+    }
+    if t.right {
+        if !on { f.pick(i) }
+        f.cur = i
+        f.menu_of_picks(mut u)
+    }
+    if f.all[i].kind is .Folder && !(f.now.at is .Trash) && !on { f.takes(mut u, path) }
+    (f.picks.contains(path), t.hover)
+}
+priv fn Files.pick(mut f: Files, i: u64) {
+    f.picks = Set.new()
+    if i >= f.all.len() { return }
+    f.picks.insert(f.all[i].path.clone())
+    f.cur = i
+    f.end = i
+}
+/// Picks everything from the other end to `i`.
+priv fn Files.stretch(mut f: Files, i: u64, add: bool) {
+    if !add { f.picks = Set.new() }
+    for k in std.num.min(i, f.end)..std.num.min(std.num.max(i, f.end) + 1, f.all.len()) { f.picks.insert(f.all[k].path.clone()) }
+    f.cur = i
+}
+
+/// The picture for a kind of file.
+priv fn Files.art_of(f: Files, e: Entry) -> str {
+    let name = match e.kind { .Folder => "folder.svg", .Audio => "audio.png", .Video => "video.png", .Package => "package.png", .Archive => "archive.svg", .Text => "text.svg", _ => "file.svg" }
+    "${f.art}/$name"
+}
+/// A thumbnail, or the picture for its kind with the ending on it.
+priv fn Files.face(mut f: Files, mut u: kit.Ui, i: u64, size: f64) needs { Sys, std.Unsafe } {
+    let small = f.thumbs.of(f.all[i])
+    u.keyed("face")
+    u.open(.Stack, kit.Box { w: size, h: size, main: .Center, cross: .Center })
+    if !small.is_empty() {
+        let fit: kit.Fit = if f.all[i].kind is .Document || f.all[i].kind is .Audio || ending(f.all[i].name) == "svg" || size < 60.0 { .Contain } else { .Cover }
+        u.image(small, kit.Box { w: size, h: size, r: if size < 60.0 { 3.0 } else { kit.R_SMALL } }, fit, 0)
+    } else {
+        u.image(f.art_of(f.all[i]), kit.Box { w: size, h: size }, .Contain, 0)
+        let end = ending(f.all[i].name)
+        if size > 60.0 && !end.is_empty() && end.len() < 6 && (f.all[i].kind is .Other || f.all[i].kind is .Document || f.all[i].kind is .Picture) {
+            u.text_at(0.0, size * 0.2, std.text.ascii_upper_str(end), kit.Font { size: size * 0.15, weight: kit.BOLD, color: 0xff7f8da0 })
+        }
+    }
+    if f.all[i].kind is .Video && !small.is_empty() && size > 60.0 {
+        u.row(kit.Box { w: 34.0, h: 34.0, r: 17.0, bg: 0x99000000, main: .Center, cross: .Center }, { mut u => u.icon("solar-play-bold", 16.0, kit.WHITE) })
+    }
+    u.shut()
+}
+priv fn Files.dots(f: Files, mut u: kit.Ui, i: u64) {
+    if f.all[i].tags.is_empty() { return }
+    let n = std.num.min(f.all[i].tags.len(), 3)
+    u.open(.Stack, kit.Box { w: 13.0 + (n - 1).to_f64() * 5.0, h: 13.0 })
+    for k in 0..n { u.space(kit.Box { x: (n - 1 - k).to_f64() * 5.0, w: 13.0, h: 13.0, r: 6.5, bg: f.hue(f.all[i].tags[n - 1 - k]), line: if n > 1 { kit.PANEL } else { 0 } }) }
+    u.shut()
+}
+priv fn Files.cell(mut f: Files, mut u: kit.Ui, i: u64) needs { Sys, std.Unsafe } {
+    u.row(kit.Box { w: kit.FILL, main: .Center }, { mut u =>
+        u.keyed("tile")
+        u.open(.Col, kit.Box { w: 157.0, h: CELL_H - 6.0, r: kit.R_CONTROL, pad: kit.pad2(6.0, 6.0), gap: 8.0, cross: .Center })
+        let (on, over) = f.handle(mut u, i)
+        if on { u.look(PICK_TOP, PICK_BOTTOM) } else if over { u.look(0x14000000, 0) }
+        f.face(mut u, i, 106.0)
+        u.row(kit.Box { max_w: 145.0, gap: 5.0 }, { mut u =>
+            if !f.all[i].tags.is_empty() { u.row(kit.Box { pad: kit.Pad { t: 4.0 } }, { mut u => f.dots(mut u, i) }) }
+            let (name, room) = (f.all[i].name.clone(), if f.all[i].tags.is_empty() { 145.0 } else { 127.0 - std.num.min(f.all[i].tags.len() - 1, 2).to_f64() * 5.0 })
+            let font = kit.Font { size: 16.0, line: 21.0, color: 0xcc000000 }
+            // As wide as it needs, so the dot stays beside it.
+            let w = u.measure(name, font)
+            // A long name breaks before its ending rather than inside it.
+            let end = ending(name)
+            if w > room && !end.is_empty() {
+                let head = name[0..name.len() - end.len()].clone()
+                if u.measure(head, font) <= room { name = "$head\n$end" }
+            }
+            u.text(name, kit.Font { size: 16.0, line: 21.0, lines: 2, align: .Center, color: if f.closed { kit.TEXT_MUTED } else { 0xcc000000 }, w: if w + 2.0 < room { 0.0 } else { room } })
+        })
+        u.shut()
+    })
+}
+priv fn Files.columns(mut f: Files, mut u: kit.Ui) needs { Sys, std.Unsafe } {
+    u.row(kit.Box { w: kit.FILL, h: 28.0, pad: kit.Pad { l: 66.0, r: 24.0 }, gap: 12.0, cross: .Center }, { mut u =>
+        for (n, name, w) in [(0u32, "Name", kit.FILL), (1u32, "Changed", 178.0), (2u32, "Size", 78.0)] {
+            u.keyed(name)
+            u.open(.Row, kit.Box { w, h: kit.FILL, gap: 4.0, cross: .Center, main: if n == 2 { .End } else { .Start } })
+            let t = u.touch()
+            let on = f.set.sort == n && !(f.now.at is .Recent)
+            u.text(name, kit.Font { size: kit.T_SMALL, weight: if on { kit.STRONG } else { kit.MEDIUM }, color: if on || t.hover { kit.TEXT } else { kit.TEXT_MUTED } })
+            if on { u.icon_turned("material-symbols-arrow-back-2-rounded", 10.0, kit.TEXT_MUTED, if f.set.down { 3 } else { 1 }) }
+            u.shut()
+            if t.clicked && !(f.now.at is .Recent) { f.sort_by(n) }
+        }
+    })
+}
+priv fn Files.line(mut f: Files, mut u: kit.Ui, i: u64) needs { Sys, std.Unsafe } {
+    u.keyed("tile")
+    u.open(.Row, kit.Box { w: kit.FILL, h: ROW_H - 2.0, r: kit.R_CONTROL, pad: kit.pad2(12.0, 0.0), gap: 12.0, cross: .Center })
+    let (on, over) = f.handle(mut u, i)
+    if on { u.look(PICK_TOP, PICK_BOTTOM) } else if over { u.look(0x0d000000, 0) }
+    f.face(mut u, i, 30.0)
+    u.text(f.all[i].name, kit.Font { size: 16.0, w: kit.FILL })
+    f.dots(mut u, i)
+    u.text(when_text(f.all[i].changed), kit.Font { size: kit.T_SMALL, color: kit.TEXT_MUTED, w: 178.0 })
+    u.text(if f.all[i].kind is .Folder { "" } else { size_text(f.all[i].len) }, kit.Font { size: kit.T_SMALL, color: kit.TEXT_MUTED, w: 78.0, align: .End })
+    u.shut()
+}
+
+priv fn Files.foot(mut f: Files, mut u: kit.Ui) needs { Sys, std.Unsafe } {
+    u.row(kit.Box { w: kit.FILL, h: 32.0, pad: kit.pad2(20.0, 0.0), gap: 10.0, cross: .Center }, { mut u =>
+        let font = kit.Font { size: kit.T_SMALL, color: kit.TEXT_MUTED }
+        let n = f.all.len()
+        let k = f.picks.len()
+        let sum: u64 = 0
+        for e in f.all { if f.picks.contains(e.path) && !(e.kind is .Folder) { sum += e.len } }
+        let text = if k > 0 { "$k of $n selected${if sum > 0 { " · ${size_text(sum)}" } else { "" }}" } else if n == 1 { "1 item" } else { "$n items" }
+        if f.seek && n >= 500 { text = "The first 500 matches" }
+        u.text(text, font)
+        u.spring()
+        if !f.tasks.is_empty() && f.tasks[0].child.pid != 0 {
+            let at = f.tasks[0].at
+            let all = f.tasks[0].from.len()
+            let verb = match f.tasks[0].deed { .Copy => "Copying", .Move => "Moving", .Trash => "Moving to the trash", .Delete => "Deleting" }
+            let what = if f.tasks[0].deed is .Copy || f.tasks[0].deed is .Move { " “${name_of(f.tasks[0].from[at])}”${if all > 1 { ", ${at + 1} of $all" } else { "" }}" } else { "" }
+            // A dot that goes round while there is work.
+            u.row(kit.Box { w: 16.0, h: 16.0 }, { mut u =>
+                let a = (u.now / 1000000 % 900).to_f64() / 900.0 * std.f64.TAU
+                u.draw_arc(8.0, 8.0, 6.0, 2.5, a, a + 4.2, kit.ACCENT, kit.ACCENT)
+                u.moving = true
+            })
+            u.text("$verb$what", kit.Font { size: kit.T_SMALL, w: 0.0 })
+            if u.icon_button("lucide-x", 14.0) { f.stop_task() }
+        } else if f.now.at is .Folder { u.text("${size_text(free_room(f.now.path))} free", font) }
+    })
+}
+
+// ---- keyboard ----
+
+priv fn Files.keys(mut f: Files, mut u: kit.Ui) needs { Sys, std.Unsafe } {
+    if !(u.input.act is .Key) { return }
+    if u.input.alt && u.pressed(kit.KEY_LEFT, false) { f.turn(mut u, -1) }
+    if u.input.alt && u.pressed(kit.KEY_RIGHT, false) { f.turn(mut u, 1) }
+    if u.input.alt && u.pressed(kit.KEY_UP, false) || u.pressed(kit.KEY_BACKSPACE, false) {
+        if f.now.at is .Folder && f.now.path != "/" {
+            f.then = [f.now.path.clone()]
+            f.enter(mut u, folder_of(f.now.path))
+        }
+    }
+    if u.input.ctrl {
+        if u.input.shift && (u.pressed('N', true) || u.pressed('n', true)) && f.now.at is .Folder { f.act(mut u, "New Folder…") }
+        for (key, what) in [(97u32, "Select All"), (99u32, "Copy"), (120u32, "Cut"), (118u32, "Paste"), (104u32, "Hidden Files"), (110u32, "New Window"), (105u32, "Get Info")] { if u.pressed(key, true) { f.act(mut u, what) } }
+        if u.pressed('f', true) { f.seek = true }
+    }
+    if u.pressed(kit.KEY_ESCAPE, false) { f.picks = Set.new() }
+    // F2
+    if u.pressed(0xffbf, false) { f.act(mut u, "Rename…") }
+    if u.pressed(kit.KEY_DELETE, false) && !f.picks.is_empty() { f.act(mut u, if f.now.at is .Trash { "Delete Forever…" } else { "Move to Trash" }) }
+    if u.pressed(kit.KEY_ENTER, false) { f.open(mut u) }
+    let n = f.all.len()
+    if n == 0 { return }
+    let across = f.across(u).to_i64()
+    let page = std.num.max((u.size(f.win).1 / f.tall()).to_i64() - 1, 1) * across
+    let shift = u.input.shift
+    for (key, by) in [(kit.KEY_LEFT, -1i64), (kit.KEY_RIGHT, 1i64), (kit.KEY_UP, 0 - across), (kit.KEY_DOWN, across), (kit.KEY_PAGE_UP, 0 - page), (kit.KEY_PAGE_DOWN, page), (kit.KEY_HOME, -1000000000i64), (kit.KEY_END, 1000000000i64)] {
+        if !u.pressed(key, false) { continue }
+        let to = std.num.min(std.num.max(f.cur.to_i64() + by, 0), n.to_i64() - 1).to_u64()
+        if f.picks.is_empty() && by.abs() <= across { to = std.num.min(f.cur, n - 1) }
+        if shift { f.stretch(to, false) } else { f.pick(to) }
+        f.show = true
+    }
+    let text = u.typed()
+    if text.is_empty() || f.seek { return }
+    f.typed = if u.now > f.typed_at + 900 * MS { text } else { "${f.typed}$text" }
+    f.typed_at = u.now
+    let want = std.text.lower(f.typed)
+    if f.all.find_index({ e => std.text.lower(e.name).starts_with(want) }) is .Some(i) {
+        f.pick(i)
+        f.show = true
+    }
+}
+
+// ---- questions ----
+
+priv fn Files.questions(mut f: Files, mut u: kit.Ui) needs { Sys, std.Unsafe } {
+    let ask = f.ask
+    if ask is .None { return }
+    let done = false
+    let enter = false
+    let shut = match ask {
+        .None => true
+        .Folder | .Rename => u.dialog(if ask is .Folder { "New Folder" } else { "Rename" }, "", 480.0, { mut u =>
+            let e = u.field("name", mut f.name, kit.Field { hint: "Name", focus: true, stem: ask is .Rename, h: 52.0, size: 20.0 })
+            let ok = !f.name.trim().is_empty() && !f.name.contains("/") && f.name.trim() != "." && f.name.trim() != ".."
+            enter = e.entered
+            if answers(mut u, if ask is .Folder { "Create" } else { "Rename" }, .Primary, enter, mut done) && ok {
+                f.ask = .None
+                if ask is .Folder { f.make_folder(mut u) } else { f.rename(mut u) }
+            }
+        })
+        .NewTag => u.dialog("New Tag", "", 480.0, { mut u =>
+            let e = u.field("name", mut f.name, kit.Field { hint: "Tag name", focus: true, h: 61.0, size: 20.0 })
+            enter = e.entered
+            u.row(kit.Box { gap: 17.0 }, { mut u => for i in 0..HUES.len() {
+                u.keyed("hue$i")
+                u.open(.Row, kit.Box { w: 37.0, h: 37.0, r: 18.5, bg: HUES[i], line: 0x26000000, line_w: 3.0, main: .Center, cross: .Center })
+                if u.touch_as(true, false).clicked { f.color = i }
+                if f.color == i { u.icon("lucide-check", 24.0, kit.WHITE) }
+                u.shut()
+            } })
+            let name = std.text.replace(f.name.trim(), ",", " ")
+            if answers(mut u, "Create", .Primary, enter, mut done) && !name.is_empty() && !f.has_label(name) {
+                f.set.labels.push(Label { name: name.clone(), color: HUES[f.color], files: [] })
+                f.save()
+                f.ask = .None
+                if !f.picks.is_empty() { f.label(name, f.picked()) }
+            }
+        })
+        .Tags => u.dialog("Tags", "", 400.0, { mut u =>
+            let list = f.picked()
+            for l in f.set.labels.clone() {
+                let on = f.have(l.name)
+                let hit = u.item(l.name, "", "", false, { mut u =>
+                    if on { u.icon("lucide-check", 22.0, kit.ACCENT) }
+                    u.space(kit.Box { w: 18.0, h: 18.0, r: 9.0, bg: l.color })
+                })
+                if hit {
+                    f.label(l.name, list)
+                    // Return means Done, not this line again.
+                    u.drop_focus()
+                }
+            }
+            u.row(kit.Box { w: kit.FILL, gap: 12.0, main: .End }, { mut u =>
+                if u.button("New Tag", .Neutral) {
+                    f.name = ""
+                    f.ask = .NewTag
+                }
+                if u.button("Done", .Primary) || u.pressed(kit.KEY_ENTER, false) { done = true }
+            })
+        })
+        .Delete | .Empty => {
+            let what = if ask is .Empty { "everything in the trash" } else if f.picks.len() == 1 { "“${f.all[f.one() ?? 0].name}”" } else { "${f.picks.len()} items" }
+            u.dialog("Delete $what?", "This can't be undone.", 460.0, { mut u => if answers(mut u, "Delete", .Danger, false, mut done) {
+                f.ask = .None
+                let list: Vec<str> = []
+                for e in (if ask is .Empty { read_trash() } else { [e.clone() for e in f.all if f.picks.contains(e.path)] }) {
+                    list.push(e.path.clone())
+                    list.push("${trash_dir()}/info/${name_of(e.path)}.trashinfo")
+                }
+                if !list.is_empty() {
+                    f.tasks.push(Task { deed: .Delete, from: move list, to: [] })
+                    f.step_soon(mut u)
+                }
+            } })
+        }
+        .Clash => {
+            let t = f.tasks.len() - 1
+            let both = [name_of(p) for p in f.tasks[t].to if exists(p)]
+            let what = if both.len() == 1 { "“${both[0]}” is already there" } else { "${both.len()} of these are already there" }
+            let out = u.dialog(what, "Replacing moves the old ones to the trash.", 570.0, { mut u => u.row(kit.Box { w: kit.FILL, gap: 12.0, main: .End }, { mut u =>
+                if u.button("Cancel", .Neutral) { done = true }
+                if u.button("Replace", .Neutral) {
+                    f.ask = .None
+                    f.settle_clash(mut u, true)
+                }
+                if u.button("Keep Both", .Primary) || u.pressed(kit.KEY_ENTER, false) {
+                    f.ask = .None
+                    f.settle_clash(mut u, false)
+                }
+            }) })
+            if done || out { let _ = try f.tasks.pop() }
+            out
+        }
+        .Info => f.info(mut u, mut done)
+        .With => u.dialog("Open With", "", 440.0, { mut u =>
+            let list = f.picked()
+            if f.apps.is_empty() { u.text("No app says it can open this (${f.note}).", kit.Font { color: kit.TEXT_MUTED, lines: 0, w: kit.FILL }) }
+            u.scroll("apps", kit.Box { w: kit.FILL, h: (f.apps.len().to_f64() * 62.0).min(310.0), gap: 6.0, pad: kit.pad(3.0) }, { mut u => for a in f.apps.clone() {
+                if u.item(a.name, a.comment, "", false, { mut _u => () }) {
+                    kit.launch(a.command(list), "")
+                    done = true
+                }
+            } })
+        })
+        .Trouble => u.dialog("That didn't work", f.note.clone(), 460.0, { mut u => u.row(kit.Box { w: kit.FILL, main: .End }, { mut u => if u.button("OK", .Primary) || u.pressed(kit.KEY_ENTER, false) { done = true } }) })
+    }
+    if (done || shut) && f.ask == ask { f.ask = .None }
+}
+priv fn Files.has_label(f: Files, name: str) -> bool { f.set.labels.any({ l => l.name == name }) }
+/// Whether everything picked has a tag.
+priv fn Files.have(f: Files, tag: str) -> bool {
+    for e in f.all { if f.picks.contains(e.path) && !e.tags.contains(tag) { return false } }
+    !f.picks.is_empty()
+}
+/// "Cancel" and the answer; true when it was given. `done` is set by the first.
+priv fn answers(mut u: kit.Ui, yes: str, look: kit.Look, enter: bool, mut done: bool) -> bool {
+    let go = false
+    u.row(kit.Box { w: kit.FILL, gap: 12.0, main: .End }, { mut u =>
+        if u.button("Cancel", .Neutral) { done = true }
+        if u.button(yes, look) || enter || u.pressed(kit.KEY_ENTER, false) { go = true }
+    })
+    go
+}
+priv fn Files.info(mut f: Files, mut u: kit.Ui, mut done: bool) -> bool needs { Sys, std.Unsafe } {
+    let e = entry(f.menu.get_cloned(0) ?? f.now.path)
+    let many = f.menu.len() > 1
+    let (size, name, icon) = (f.note.clone(), if many { "${f.menu.len()} items" } else { e.name.clone() }, f.thumbs.of(e))
+    if icon.is_empty() { icon = f.art_of(e) }
+    u.dialog("", "", 460.0, { mut u =>
+        u.row(kit.Box { w: kit.FILL, gap: 16.0, cross: .Center }, { mut u =>
+            u.image(icon, kit.Box { w: 64.0, h: 64.0 }, .Contain, 0)
+            u.text(name, kit.Font { size: 22.0, weight: kit.STRONG, lines: 2, w: kit.FILL })
+        })
+        let lines: Vec<(str, str)> = [("Size", size.clone())]
+        if !many {
+            lines.push(("Kind", kind_name(e)))
+            lines.push(("Changed", when_text(e.changed)))
+        }
+        lines.push(("Where", folder_of(e.path)))
+        if !e.tags.is_empty() { lines.push(("Tags", std.text.join(e.tags, ", "))) }
+        u.col(kit.Box { w: kit.FILL, gap: 7.0 }, { mut u => for (k, v) in lines { u.row(kit.Box { w: kit.FILL, gap: 12.0 }, { mut u =>
+            u.text(k, kit.Font { size: 16.0, color: kit.TEXT_MUTED, w: 80.0 })
+            u.text(v, kit.Font { size: 16.0, w: kit.FILL, lines: 3 })
+        }) } })
+        u.row(kit.Box { w: kit.FILL, main: .End }, { mut u => if u.button("Done", .Primary) || u.pressed(kit.KEY_ENTER, false) { done = true } })
+    })
+}

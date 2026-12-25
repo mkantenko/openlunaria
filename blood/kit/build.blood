@@ -165,6 +165,7 @@ fn Ui.steer(mut u: Ui) {
         return
     }
     if act is .Key {
+        if u.menu_key() { return }
         if u.input.code == KEY_TAB && !u.input.ctrl && !u.input.alt { u.move_focus(if u.input.shift { -1 } else { 1 }) }
         return
     }
@@ -807,7 +808,9 @@ fn Ui.pic_id(mut u: Ui, id: u64, words: u64, w: i32, h: i32) -> u64 needs { Sys 
         }
         let start = now_ns()
         if load(path, w, h) is .Some(im) { pic = prepare(im, w, h, fit, f.color, f.weight) }
-        u.loaded += now_ns() - start
+        let end = now_ns()
+        u.loaded += end - start
+        u.tidy_at = end + 1000000000
     }
     // An empty one, so a missing file isn't tried again every frame.
     let got = move pic ?? Pic { w: 0, h: 0, px: [] }
@@ -839,4 +842,9 @@ fn Ui.emit_text(mut u: Ui, mut out: Vec<Op>, base: Op, v: Node, k: f64) needs { 
         o.c0 = premul(f.color)
         out.push(o)
     }
+}
+/// Whether the secondary button just went down anywhere in the box being built.
+pub fn Ui.right_in(mut u: Ui) -> bool {
+    let at = u.place()
+    u.input.act is .Down && u.input.code == RIGHT && at.has(u.input.x, u.input.y)
 }

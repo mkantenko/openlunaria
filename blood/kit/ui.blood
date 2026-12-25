@@ -255,6 +255,8 @@ pub struct Ui {
     /// Spread loading pictures over several frames, for lists of many: set it at the start.
     lazy: bool = false
     loaded: u64 = 0
+    /// When to give memory back that decoding pictures left behind.
+    tidy_at: u64 = 0
     raws: Map<str, Raw>
     versions: u64 = 0
     scratch: Scratch
@@ -656,6 +658,7 @@ fn Ui.wait(mut u: Ui, limit: u64) needs { Sys, std.Unsafe } {
     let due = std.u64.MAX
     for a in u.alarms { due = std.num.min(due, a.at) }
     if u.seat.repeat_at != 0 { due = std.num.min(due, u.seat.repeat_at) }
+    if u.tidy_at != 0 { due = std.num.min(due, u.tidy_at) }
     let now = now_ns()
     let left = if due == std.u64.MAX { limit } else if due > now { std.num.min(due - now, limit) } else { 0 }
     let n = u.watches.len() + 2
@@ -685,6 +688,10 @@ fn Ui.wait(mut u: Ui, limit: u64) needs { Sys, std.Unsafe } {
     C.free(p)
     let then = now_ns()
     if u.seat.repeat_at != 0 && u.seat.repeat_at <= then { u.repeat_key(then) }
+    if u.tidy_at != 0 && u.tidy_at <= then {
+        u.tidy_at = 0
+        let _ = C.malloc_trim(0)
+    }
     let k: u64 = 0
     while k < u.alarms.len() {
         if u.alarms[k].at > then {

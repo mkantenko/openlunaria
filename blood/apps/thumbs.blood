@@ -1,0 +1,194 @@
+/// Small pictures of files, kept where all desktops keep them: `~/.cache/thumbnails`.
+/// A process of its own makes each one, so a broken file can't take the window down.
+namespace apps
+
+priv const THUMB: u32 = 256
+/// How many are made at a time.
+priv const HANDS: u64 = 3
+
+struct Thumbs {
+    dir: str
+    own: str
+    /// By file and time of change: the picture, or "" when there is none.
+    known: Map<str, str>
+    wanted: Vec<Wish>
+    busy: Vec<Work>
+    next_tag: u32 = 1000
+}
+priv struct Wish { key: str, path: str, out: str }
+priv struct Work { wish: Wish, child: kit.Child, tag: u32 }
+
+fn Thumbs.new() -> Thumbs needs { Sys } {
+    let base = env("XDG_CACHE_HOME")
+    if base.is_empty() { base = "${env("HOME")}/.cache" }
+    Thumbs { dir: "$base/thumbnails/large", own: own_path(), known: Map.new(), wanted: [], busy: [] }
+}
+/// The picture for a file; "" while there is none. Asking puts it in line, the last one first.
+fn Thumbs.of(mut t: Thumbs, e: Entry) -> str needs { Sys } {
+    if !(e.kind is .Picture || e.kind is .Video || e.kind is .Audio || e.kind is .Document && ending(e.name) == "pdf") || e.len == 0 { return "" }
+    let key = "${e.changed}${e.path}"
+    if t.known.lookup(key) is .Some(p) { return p }
+    let out = "${t.dir}/${std.enc.hex_str(std.crypto.md5(uri_of(e.path)))}.png"
+    let age: i64 = try { std.sys.Fs.stat(out)?.modified.ns / 1000000000 } catch { std.sys.IoError { .. } => -1 }
+    if age >= e.changed {
+        t.known.insert(key, out.clone())
+        return out
+    }
+    t.known.insert(key.clone(), "")
+    t.wanted.push(Wish { key, path: e.path.clone(), out })
+    ""
+}
+/// Starts what is in line.
+fn Thumbs.work(mut t: Thumbs, mut u: kit.Ui) needs { Sys, std.Unsafe } {
+    while t.busy.len() < HANDS && !t.wanted.is_empty() {
+        let .Some(w) = (try t.wanted.pop()).ok() else { return }
+        let c = kit.start([t.own.clone(), "--thumb", w.path.clone(), w.out.clone()], [])
+        if c.pid == 0 { continue }
+        t.next_tag += 1
+        u.watch(c.out, t.next_tag, 1)
+        t.busy.push(Work { wish: move w, child: c, tag: t.next_tag })
+    }
+}
+/// A worker is done. True when it was one of ours.
+fn Thumbs.done(mut t: Thumbs, mut u: kit.Ui, tag: u32) -> bool needs { Sys, std.Unsafe } {
+    let .Some(i) = t.busy.find_index({ w => w.tag == tag }) else { return false }
+    u.unwatch(t.busy[i].child.out)
+    if kit.finish(t.busy[i].child) == 0 { t.known.insert(t.busy[i].wish.key.clone(), t.busy[i].wish.out.clone()) }
+    let _ = try t.busy.remove(i)
+    true
+}
+/// Forgets what nobody looks at any more.
+fn Thumbs.drop_wishes(mut t: Thumbs) {
+    for w in t.wanted { let _ = t.known.remove(w.key) }
+    t.wanted = []
+}
+
+/// `lunaria-app --thumb FILE PICTURE`
+fn make_thumb(path: str, out: str) -> bool needs { Sys, std.Unsafe } {
+    let changed: i64 = try { std.sys.Fs.stat(path)?.modified.ns / 1000000000 } catch { std.sys.IoError { .. } => return false }
+    let .Some(im) = small_picture(path) else { return false }
+    let png = (try image.png_encode(im)).ok() ?? []
+    if png.len() < 33 { return false }
+    // The header first, then whose picture this is.
+    let all = std.bytes.Bytes.new()
+    all.push_bytes(png.view_of()[0..33])
+    for (name, value) in [("Thumb::URI", uri_of(path)), ("Thumb::MTime", "$changed"), ("Software", "Lunaria")] {
+        let body = std.bytes.Bytes.new()
+        body.push_str("tEXt$name")
+        body.push_byte(0)
+        body.push_str(value)
+        all.push_u32_be((body.len() - 4).to_u32())
+        all.push_bytes(body)
+        all.push_u32_be(crc(body))
+    }
+    all.push_bytes(png.view_of()[33..png.len()])
+    try {
+        std.sys.Fs.make_dir_all(folder_of(out))?
+        std.sys.Fs.write_atomic(out, all)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+priv fn crc(b: [u8]) -> u32 {
+    let c: u32 = 0xffffffff
+    for x in b {
+        c = c ^ x.to_u32()
+        for _ in 0..8 { c = if c & 1 != 0 { (c >> 1) ^ 0xedb88320 } else { c >> 1 } }
+    }
+    c ^ 0xffffffff
+}
+test "the checksum of a PNG's last chunk" { assert crc("IEND") == 0xae426082 }
+
+priv fn small_picture(path: str) -> Option<image.Image> needs { Sys, std.Unsafe } {
+    let end = ending(path)
+    if kind_of(path) is .Picture {
+        if end == "svg" { return shrink(kit.picture_file(path, THUMB.to_i32()), 1) }
+        let data = kit.read_file(path) ?? []
+        if (try image.decode(data, image.Caps { max_pixels: 150000000 })).ok() is .Some(im) { return shrink(.Some(im), turn_of(data)) }
+    }
+    let size = "$THUMB"
+    if end == "pdf" { return shown_by(["pdftoppm", "-png", "-singlefile", "-scale-to", size, path.clone(), "-"]) }
+    let scale = "scale=$THUMB:$THUMB:force_original_aspect_ratio=decrease"
+    let tail = ["-i", path.clone(), "-an", "-frames:v", "1", "-vf", scale, "-f", "image2pipe", "-c:v", "png", "-"]
+    // A video's first picture is often black.
+    let later: Vec<str> = ["ffmpeg", "-v", "quiet", "-ss", "3"]
+    let first: Vec<str> = ["ffmpeg", "-v", "quiet"]
+    for a in tail {
+        later.push(a.clone())
+        first.push(a.clone())
+    }
+    if kind_of(path) is .Video && shown_by(later) is .Some(im) { return .Some(im) }
+    shown_by(first)
+}
+/// The picture a program prints.
+priv fn shown_by(argv: Vec<str>) -> Option<image.Image> needs { Sys, std.Unsafe } {
+    let c = kit.start(argv, [])
+    if c.pid == 0 { return .None }
+    // F_SETFL: wait for it.
+    let _ = kit.C.fcntl(c.out, 4, 0)
+    let data: Vec<u8> = []
+    let _ = kit.drain(c.out, mut data)
+    if kit.finish(c) != 0 { return .None }
+    (try image.decode(data, image.Caps.default())).ok()
+}
+priv fn shrink(im: Option<image.Image>, turn: u32) -> Option<image.Image> {
+    let .Some(src) = im else { return .None }
+    if src.w == 0 || src.h == 0 { return .None }
+    let k = (THUMB.to_f64() / std.num.max(src.w, src.h).to_f64()).min(1.0)
+    let w = std.num.max((src.w.to_f64() * k).round().to_u32(), 1)
+    let h = std.num.max((src.h.to_f64() * k).round().to_u32(), 1)
+    let .Some(out) = (try image.resample(src, w, h, .Lanczos)).ok() else { return .None }
+    .Some(turned(move out, turn))
+}
+/// Undoes how the camera was held; `turn` is the Exif orientation.
+priv fn turned(move im: image.Image, turn: u32) -> image.Image {
+    if turn < 2 || turn > 8 { return im }
+    let (w, h) = if turn >= 5 { (im.h, im.w) } else { (im.w, im.h) }
+    let px: Vec<u8> = Vec.with_capacity((w * h * 4).to_u64())
+    let b: [u8] = im.pixels
+    for y in 0..h { for x in 0..w {
+        let (sx, sy) = match turn {
+            2 => (im.w - 1 - x, y)
+            3 => (im.w - 1 - x, im.h - 1 - y)
+            4 => (x, im.h - 1 - y)
+            5 => (y, x)
+            6 => (y, im.h - 1 - x)
+            7 => (im.w - 1 - y, im.h - 1 - x)
+            _ => (im.w - 1 - y, x)
+        }
+        let i = ((sy * im.w + sx) * 4).to_u64()
+        px.push_bytes(b[i..i + 4])
+    } }
+    image.Image { w, h, pixels: move px }
+}
+/// The Exif orientation of a JPEG; 1 when it doesn't say.
+priv fn turn_of(b: [u8]) -> u32 {
+    if b.len() < 4 || b[0] != 255 || b[1] != 0xd8 { return 1 }
+    let i: u64 = 2
+    while i + 12 < b.len() && b[i] == 255 {
+        let n = b[i + 2].to_u64() * 256 + b[i + 3].to_u64()
+        if b[i + 1] != 0xe1 || b[i + 4] != 'E' || b[i + 5] != 'x' {
+            // The picture itself starts here.
+            if b[i + 1] == 0xda { return 1 }
+            i += n + 2
+            continue
+        }
+        let t = i + 10
+        let end = std.num.min(i + 2 + n, b.len())
+        if t + 8 > end { return 1 }
+        let little = b[t] == 'I'
+        let dir = t + num(b, t + 4, 4, little)
+        if dir + 2 > end { return 1 }
+        for k in 0..num(b, dir, 2, little) {
+            let at = dir + 2 + k * 12
+            if at + 12 > end { return 1 }
+            if num(b, at, 2, little) == 0x112 { return num(b, at + 8, 2, little).to_u32() }
+        }
+        return 1
+    }
+    1
+}
+priv fn num(b: [u8], at: u64, n: u64, little: bool) -> u64 {
+    let v: u64 = 0
+    for k in 0..n { v = v * 256 + b[at + (if little { n - 1 - k } else { k })].to_u64() }
+    v
+}

@@ -21,6 +21,8 @@ fn load(path: str, w: i32, h: i32) -> Option<image.Image> needs { Sys } {
     }
     (try image.decode(data, image.Caps.default())).ok()
 }
+/// A picture from a file; drawings come out `size` pixels along their longer side.
+pub fn picture_file(path: str, size: i32) -> Option<image.Image> needs { Sys } { load(path, size, size) }
 fn draw_svg(data: [u8], w: i32, h: i32) -> image.Image fails { svg.Error } {
     // Fit by the longer side.
     let v = svg.probe_svg_viewport(data, 0, 0)?

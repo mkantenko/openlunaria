@@ -10,13 +10,11 @@ fn Shell.start_lock(mut s: Shell, mut u: kit.Ui) needs { Sys } {
     s.goal = .None
     s.switcher = Switcher { wins: [] }
     s.osd_until = 0
-    tidy_soon(mut u)
 }
 fn Shell.end_lock(mut s: Shell, mut u: kit.Ui) needs { Sys } {
     u.unlock(true)
     u.wipe(mut s.lock.typed)
     s.lock = LockState {}
-    tidy_soon(mut u)
     s.refresh(mut u)
 }
 fn Shell.submit(mut s: Shell, mut u: kit.Ui) needs { Sys, std.Unsafe } {

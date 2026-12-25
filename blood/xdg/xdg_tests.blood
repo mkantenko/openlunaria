@@ -15,7 +15,7 @@ test "applications are found, translated, matched to windows and started" {
         assert std.text.join([a.id.clone() for a in all], " ") == "sub-two org.x.View"
         assert search(all, "PHOTO") == [1u64] && search(all, "two").is_empty()
         assert std.text.join(all[1].command(["/f 1", "/f2"]), "|") == "view|--title|my \"q\" 100%|/f 1|/f2|--name=Перегляд"
-        let ids = ["${(app_of_window(w) ?? Entry { categories: [], keywords: [] }).id}" for w in ["twowin", "view", "org.x.view", "other"]]
+        let ids = ["${(app_of_window(w) ?? Entry { categories: [], keywords: [], mimes: [] }).id}" for w in ["twowin", "view", "org.x.view", "other"]]
         assert std.text.join(ids, ",") == "sub-two,org.x.View,org.x.View,"
     }
 }

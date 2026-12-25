@@ -4,8 +4,8 @@ Package {
     name: "apps"
     version: "0.1.0"
     entry: "apps.main"
-    deps: [Dep { name: "kit", allow_ffi: true }]
+    deps: [Dep { name: "kit", allow_ffi: true }, Dep { name: "xdg", caps: [.Env, .Fs] }, Dep { name: "image", source: .Blood }]
     ffi: .Some { value: Ffi {
-        symbols: ["chdir", "grantpt", "ioctl", "posix_openpt", "ptsname", "unlockpt", "flock", "mkfifo", "timerfd_*", "localtime_r", "setenv", "snprintf", "time", "tzset", "unsetenv"]
+        symbols: ["chdir", "grantpt", "ioctl", "posix_openpt", "ptsname", "unlockpt", "flock", "mkfifo", "timerfd_*", "localtime_r", "setenv", "snprintf", "time", "tzset", "unsetenv", "getxattr", "setxattr", "removexattr", "statvfs", "inotify_*"]
     } }
 }

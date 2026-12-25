@@ -198,6 +198,7 @@ pub fn Ui.close(mut u: Ui, win: u32) needs { Sys } {
     }
     if u.seat.finger_win == win { u.seat.finger_win = 0 }
     u.drop_large()
+    u.tidy_at = now_ns() + 1000000000
     // `events` may still name it; the program ignores windows it doesn't know.
 }
 /// Asks for a surface to be built again.
