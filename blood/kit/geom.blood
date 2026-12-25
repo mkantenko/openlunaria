@@ -43,11 +43,11 @@ pub fn Area.clip(a: Area, b: Area) -> Area {
     Area { x, y, w: ((a.x + a.w).min(b.x + b.w) - x).max(0.0), h: ((a.y + a.h).min(b.y + b.h) - y).max(0.0) }
 }
 pub fn Area.scaled(a: Area, k: f64) -> Area { Area { x: a.x * k, y: a.y * k, w: a.w * k, h: a.h * k } }
-/// The nearest whole pixels, so edges stay sharp at any scale.
+/// The nearest whole pixels, so edges stay sharp at any scale. A line thinner than a pixel keeps one.
 pub fn Area.snapped(a: Area) -> Area {
     let x = a.x.round()
     let y = a.y.round()
-    Area { x, y, w: (a.x + a.w).round() - x, h: (a.y + a.h).round() - y }
+    Area { x, y, w: ((a.x + a.w).round() - x).max(if a.w > 0.0 { 1.0 } else { 0.0 }), h: ((a.y + a.h).round() - y).max(if a.h > 0.0 { 1.0 } else { 0.0 }) }
 }
 /// Every pixel it touches.
 pub fn Area.outer(a: Area) -> Rect {

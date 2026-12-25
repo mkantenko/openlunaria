@@ -48,7 +48,7 @@ width = 2
 # Window frame look, exact Figma values (Files window, node 248:305; docs/design-tokens.md).
 # Colours are #RRGGBB or #AARRGGBB. Durations are in milliseconds (animations.enabled = false skips them).
 [decoration]
-radius = 29 # Theme.radius.window
+radius = 12 # 0 to 12, for apps that don't round their own corners
 shadow_radius = 68 # Theme.shadow.radius
 shadow_spread = 2
 shadow_offset_y = 0
@@ -56,7 +56,7 @@ shadow_color = "#21000000" # #000000 @ 13%
 outer_shadow_radius = 45 # group shadow
 outer_shadow_spread = 1
 outer_shadow_color = "#21000000"
-titlebar_color = "#CCF6FBFF" # #F6FBFF @ 80%, the app window body
+titlebar_color = "#CCF6FBFF" # #F6FBFF @ 80%, the app window body; as it is here, it turns dark with the dark look
 titlebar_text_color = "#1C1C1C"
 open_ms = 180
 close_ms = 140
@@ -87,7 +87,7 @@ shadow = true
 
 [[layer_rule]]
 namespace = "lunaria-launcher"
-radius = 22 # 19 collapsed, 22 open
+radius = 22
 blur = true
 shadow = true
 
@@ -186,7 +186,7 @@ action = "shell:power.show"
 
 [[bind]]
 keys = "Super+Return"
-action = "spawn:lunaria-app terminal"
+action = "spawn:lunaria-terminal"
 
 [[bind]]
 keys = "Super+Shift+E"

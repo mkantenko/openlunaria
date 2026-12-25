@@ -2,16 +2,23 @@
 namespace bloodshell
 
 const COLUMNS: u64 = 7
+/// Boxes 12 inside the launcher's own corner of 22.
+const R_INNER: f64 = 10.0
 const GROUPS: [(str, str); 8] = [
     ("All Apps", ""), ("Productivity", "Office"), ("Developing", "Development"), ("Multimedia", "AudioVideo")
     ("Games", "Game"), ("Social", "Network"), ("Utilities", "Utility"), ("System", "System")
 ]
 
-/// Reads the installed applications; they are kept only while the launcher is open.
-fn Shell.fill_launcher(mut s: Shell) needs { Sys } {
-    s.icons.refresh()
-    s.known = Map.new()
-    s.launcher = Launcher { apps: [e.clone() for e in xdg.apps() if !e.hidden], shown: [] }
+fn Shell.fill_launcher(mut s: Shell, mut u: kit.Ui) needs { Sys, std.Unsafe } {
+    // What was installed since shows up a moment later: looking takes longer than opening should.
+    if s.catalog.seen != 0 { u.timer(T_CATALOG_CHECK, u.now + 400 * MS) } else { while s.catalog.seen == 0 { s.check_catalog(mut u) } }
+    s.fill_catalog()
+    s.launcher = Launcher { shown: [], apps: [] }
+    s.list_apps()
+}
+fn Shell.list_apps(mut s: Shell) {
+    s.launcher.apps = [e.clone() for e in s.catalog.apps if !e.hidden]
+    s.launcher.search()
 }
 fn Launcher.search(mut l: Launcher) {
     l.at = 0
@@ -32,35 +39,28 @@ fn Shell.app_icon(mut s: Shell, u: kit.Ui, n: u64, size: f64) -> str needs { Sys
 
 fn Shell.draw_launcher(mut s: Shell, mut u: kit.Ui) needs { Sys, std.Unsafe } {
     let found = !s.launcher.typed.trim().is_empty()
-    let grid = s.launcher.all && !found
     let count = s.launcher.shown.len()
     let rows = std.num.clamp(count, 1, 5).to_f64()
-    let wide = u.ease("wide", if found { 404.0 } else if grid { 516.0 } else { 381.0 }, kit.NORMAL)
-    let tall = u.ease("tall", if found { 76.0 + rows * 52.0 - 7.0 } else if grid { 309.0 } else { 106.0 }, kit.NORMAL)
-    let side = if found || grid { 12.0 } else { 9.0 }
-    u.open(.Col, kit.Box { w: wide.round(), h: tall.round(), r: if found || grid { 22.0 } else { 19.0 }, bg: 0x8f000000, line: kit.GLASS_LINE, pad: kit.Pad { l: side, t: if found { 13.0 } else if grid { 12.0 } else { 10.0 }, r: side }, clip: true })
+    let wide = u.ease("wide", if found { 404.0 } else { 516.0 }, kit.NORMAL)
+    let tall = u.ease("tall", if found { 77.0 + rows * 52.0 - 7.0 } else { 309.0 }, kit.NORMAL)
+    u.open(.Col, kit.Box { w: wide.round(), h: tall.round(), r: 22.0, bg: 0x8f000000, line: kit.GLASS_LINE, pad: kit.Pad { l: 12.0, t: 12.0, r: 12.0 }, clip: true })
     if u.pressed(kit.KEY_ESCAPE, false) { s.goal = .None }
-    let step: i64 = if grid { COLUMNS.to_i64() } else { 1 }
-    let by: i64 = if u.pressed(kit.KEY_DOWN, false) { step } else if u.pressed(kit.KEY_UP, false) { -step } else if grid && s.launcher.typed.is_empty() && u.pressed(kit.KEY_RIGHT, false) { 1 } else if grid && s.launcher.typed.is_empty() && u.pressed(kit.KEY_LEFT, false) { -1 } else { 0 }
-    if by != 0 && count > 0 && (found || grid) {
+    let step: i64 = if found { 1 } else { COLUMNS.to_i64() }
+    let by: i64 = if u.pressed(kit.KEY_DOWN, false) { step } else if u.pressed(kit.KEY_UP, false) { -step } else if s.launcher.typed.is_empty() && u.pressed(kit.KEY_RIGHT, false) { 1 } else if s.launcher.typed.is_empty() && u.pressed(kit.KEY_LEFT, false) { -1 } else { 0 }
+    if by != 0 && count > 0 {
         s.launcher.at = std.num.clamp(s.launcher.at.to_i64() + by, 0, count.to_i64() - 1).to_u64()
         if found { u.reveal("results", s.launcher.at.to_f64() * 52.0, 45.0) } else { u.reveal("grid", (s.launcher.at / COLUMNS).to_f64() * 85.0, 85.0) }
     }
-    let e = u.field("search", mut s.launcher.typed, kit.Field { hint: "Search", kind: .Search, size: kit.T_SMALL, focus: true })
+    let e = u.field("search", mut s.launcher.typed, kit.Field { hint: "Search", kind: .Search, size: kit.T_SMALL, focus: true, hold: std.mem.replace(mut s.launcher.pick, false), r: R_INNER })
     if e.changed {
         s.launcher.search()
         u.reveal("results", 0.0, 1.0)
     }
-    if e.entered {
-        if found || grid { s.launch_shown(s.launcher.at) } else {
-            s.launcher.all = true
-            s.launcher.search()
-        }
-    }
+    if e.entered { s.launch_shown(s.launcher.at) }
     // Typing, or another category, has just changed the list.
     let count = s.launcher.shown.len()
     if found {
-        u.space(kit.Box { h: 11.0 })
+        u.space(kit.Box { h: 12.0 })
         if count == 0 {
             u.open(.Row, kit.Box { w: kit.FILL, h: 45.0, main: .Center, cross: .Center })
             u.text("No apps found", kit.Font { size: 13.0, color: white(0.7) })
@@ -69,7 +69,7 @@ fn Shell.draw_launcher(mut s: Shell, mut u: kit.Ui) needs { Sys, std.Unsafe } {
         let picked: Option<u64> = .None
         u.rows("results", kit.Box { w: kit.FILL, h: rows * 52.0 - 7.0, gap: 7.0 }, count, 45.0, 1, { mut u, i => if s.draw_result(mut u, i) { picked = .Some(i) } })
         if picked is .Some(i) { s.launch_shown(i) }
-    } else if grid {
+    } else {
         u.space(kit.Box { h: 10.0 })
         s.draw_groups(mut u)
         u.space(kit.Box { h: 10.0 })
@@ -77,33 +77,20 @@ fn Shell.draw_launcher(mut s: Shell, mut u: kit.Ui) needs { Sys, std.Unsafe } {
         let picked: Option<u64> = .None
         u.rows("grid", kit.Box { w: kit.FILL, h: 197.0 }, count, 85.0, COLUMNS, { mut u, i => if s.draw_cell(mut u, i) { picked = .Some(i) } })
         if picked is .Some(i) { s.launch_shown(i) }
-    } else {
-        u.space(kit.Box { w: kit.FILL, h: 1.0, y: 7.0, bg: kit.GLASS_TILE_LINE })
-        u.keyed("all")
-        u.open(.Row, kit.Box { w: kit.FILL, h: 30.0, y: 14.0, r: kit.R_CONTROL, pad: kit.pad2(11.0, 0.0), gap: 8.0, cross: .Center })
-        let t = u.touch()
-        u.look(white(u.ease("lit", if t.hover { 0.1 } else { 0.0 }, kit.FAST)), 0)
-        u.icon("apps-grid", 21.0, 0)
-        u.text("View all apps", kit.Font { size: kit.T_SMALL, weight: kit.REGULAR, color: white(0.7) })
-        u.shut()
-        if t.clicked {
-            s.launcher.all = true
-            s.launcher.search()
-        }
     }
     u.shut()
 }
 fn Shell.draw_result(mut s: Shell, mut u: kit.Ui, i: u64) -> bool needs { Sys, std.Unsafe } {
     let n = s.launcher.shown[i]
     let on = i == s.launcher.at
-    u.open(.Row, kit.Box { w: kit.FILL, h: kit.FILL, r: kit.R_CONTROL, line: if on { white(0.7) } else { kit.GLASS_LINE }, pad: kit.pad2(8.0, 0.0), gap: 7.0, cross: .Center })
+    u.open(.Row, kit.Box { w: kit.FILL, h: kit.FILL, r: R_INNER, line: if on { white(0.7) } else { kit.GLASS_LINE }, pad: kit.pad2(8.0, 0.0), gap: 7.0, cross: .Center })
     let t = u.touch()
-    u.look(white(if on || t.hover { 0.47 } else { 0.3 }), 0)
+    u.look(if on { kit.fade(kit.ACCENT, 0.9) } else { white(if t.hover { 0.2 } else { 0.12 }) }, 0)
     u.image(s.app_icon(u, n, 26.0), kit.Box { w: 26.0, h: 26.0 }, .Contain, 0)
     u.open(.Col, kit.Box { w: kit.FILL })
-    u.text(s.launcher.apps[n].name.clone(), kit.Font { size: 13.0, w: kit.FILL })
+    u.text(s.launcher.apps[n].name.clone(), kit.Font { size: 13.0, w: kit.FILL, color: if on { kit.ON_ACCENT } else { 0 } })
     let note = if s.launcher.apps[n].generic.is_empty() { s.launcher.apps[n].comment.clone() } else { s.launcher.apps[n].generic.clone() }
-    if !note.is_empty() { u.text(note, kit.Font { size: 11.0, weight: kit.REGULAR, color: white(0.6), w: kit.FILL, line: 14.0 }) }
+    if !note.is_empty() { u.text(note, kit.Font { size: 11.0, weight: kit.REGULAR, color: if on { kit.fade(kit.ON_ACCENT, 0.85) } else { white(0.6) }, w: kit.FILL, line: 14.0 }) }
     u.shut()
     u.shut()
     t.clicked
@@ -121,6 +108,8 @@ fn Shell.draw_groups(mut s: Shell, mut u: kit.Ui) {
         if t.clicked && !on {
             s.launcher.group = i
             s.launcher.search()
+            // Back to the search field, for the arrows and Enter.
+            s.launcher.pick = true
             u.reveal("grid", 0.0, 1.0)
         }
     }
@@ -128,7 +117,7 @@ fn Shell.draw_groups(mut s: Shell, mut u: kit.Ui) {
 }
 fn Shell.draw_cell(mut s: Shell, mut u: kit.Ui, i: u64) -> bool needs { Sys, std.Unsafe } {
     let n = s.launcher.shown[i]
-    u.open(.Col, kit.Box { w: kit.FILL, h: 83.0, r: kit.R_CONTROL, pad: kit.Pad { t: 4.0, l: 2.0, r: 2.0 }, gap: 3.0, cross: .Center })
+    u.open(.Col, kit.Box { w: kit.FILL, h: 83.0, r: R_INNER, pad: kit.Pad { t: 4.0, l: 2.0, r: 2.0 }, gap: 3.0, cross: .Center })
     let t = u.touch()
     u.look(white(if i == s.launcher.at { 0.18 } else if t.hover { 0.1 } else { 0.0 }), 0)
     u.image(s.app_icon(u, n, 47.0), kit.Box { w: 47.0, h: 47.0 }, .Contain, 0)

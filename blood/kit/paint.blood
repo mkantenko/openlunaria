@@ -36,8 +36,12 @@ pub struct Ends { a: f64 = 0.0, b: f64 = 0.0, c: f64 = 0.0, d: f64 = 0.0 }
 @derive(Copy)
 pub struct Canvas { p: u64, w: i32, h: i32 }
 
-/// Memory for one row of coverage.
-pub struct Scratch { p: u64 = 0, n: i32 = 0 }
+/// Memory for one row of coverage, and the corners of boxes drawn before.
+pub struct Scratch { p: u64 = 0, n: i32 = 0, corners: Map<Corner, u64> }
+/// All corners of one shape, radius and width look the same, but for turning them.
+@derive(Copy, Eq, Hash)
+priv struct Corner { shape: u8, r: u64, w: u64 }
+priv const CORNERS: u64 = 100
 
 /// Scales all four channels of a premultiplied colour by `k` of 255.
 @inline @overflow(wrap)
@@ -142,20 +146,50 @@ pub fn Scratch.need(mut s: Scratch, n: i32) needs { Sys } {
     s.n = n
 }
 
-/// Draws every operation that touches `part`.
-pub fn paint(cv: Canvas, mut s: Scratch, mut f: Fonts, pics: Map<u64, Pic>, ops: Vec<Op>, part: Rect) needs { Sys, std.Unsafe } {
-    s.need(cv.w)
+/// Draws every operation that touches `part`; `blank` when nothing was ever drawn there.
+pub fn paint(cv: Canvas, mut s: Scratch, mut f: Fonts, pics: Map<u64, Pic>, ops: Vec<Op>, part: Rect, blank: bool) needs { Sys, std.Unsafe } {
     let all = part.clip(Rect { w: cv.w, h: cv.h })
-    for y in all.y..all.y + all.h { C.memset(cv.p + ((y * cv.w + all.x) * 4).to_u64(), 0, (all.w * 4).to_u64()) }
-    for o in ops {
+    if all.empty() { return }
+    f.trim()
+    s.need(cv.w)
+    if blank {
+        // MADV_POPULATE_WRITE: one call instead of a fault for every page.
+        let from = (cv.p + (all.y * cv.w * 4).to_u64()) & 0xfffffffffffff000
+        let _ = C.madvise(from, cv.p + ((all.y + all.h) * cv.w * 4).to_u64() - from, 23)
+    } else { for y in all.y..all.y + all.h { C.memset(cv.p + ((y * cv.w + all.x) * 4).to_u64(), 0, (all.w * 4).to_u64()) } }
+    for i in 0..ops.len() {
+        let o = ops[i]
         let z = o.bounds.clip(o.clip).clip(all)
         if z.empty() || o.k == 0 { continue }
         match o.shape {
             .Glyphs => glyphs(cv, s, mut f, o, z)
             .Image => picture(cv, s, pics, o, z)
-            _ => shape(cv, s, o, z)
+            _ => shape(cv, mut s, o, z, if z.w * z.h > LARGE { covers(ops, i + 1, z) } else { [] })
         }
     }
+}
+
+/// Boxes from this many pixels on aren't painted where others hide them.
+priv const LARGE: i32 = 60000
+/// Where the operations from `from` on hide what is under them in `z`, from left to right.
+priv fn covers(ops: Vec<Op>, from: u64, z: Rect) -> Vec<Rect> {
+    let out: Vec<Rect> = []
+    for i in from..ops.len() {
+        let o = ops[i]
+        if !(o.shape is .Fill) || o.k != 255 || o.c0 >> 24 != 255 || o.c1 >> 24 != 255 || o.at != o.at.snapped() { continue }
+        // Without the rows of the corners.
+        let r = o.r.ceil().to_i32()
+        let c = Rect { x: o.at.x.to_i32(), y: o.at.y.to_i32() + r, w: o.at.w.to_i32(), h: o.at.h.to_i32() - r * 2 }.clip(o.clip).clip(z)
+        if o.round_r > 0.0 {
+            let k = o.round_r.ceil().to_i32()
+            c = c.clip(Rect { x: o.round.x.ceil().to_i32(), y: o.round.y.ceil().to_i32() + k, w: o.round.w.floor().to_i32(), h: o.round.h.floor().to_i32() - k * 2 })
+        }
+        if c.empty() || c.w * c.h < LARGE { continue }
+        let at = out.len()
+        while at > 0 && out[at - 1].x > c.x { at -= 1 }
+        let _ = try out.insert(at, c)
+    }
+    out
 }
 
 /// Multiplies a row of coverage by the rounded clip. Only the corners differ from the plain one.
@@ -187,7 +221,40 @@ priv fn cover_at(o: Op, inner: Area, inner_r: f64, px: f64, py: f64) -> u8 {
         _ => 0.0
     }).max(0.0))
 }
-priv fn shape(cv: Canvas, s: Scratch, o: Op, z: Rect) needs { Sys, std.Unsafe } {
+/// The coverage of the upper left corner, `n` pixels wide and high; every row is followed by its mirror image.
+priv fn Scratch.corner(mut s: Scratch, o: Op, inner: Area, inner_r: f64, x: i32, y: i32, n: i32) -> u64 needs { Sys, std.Unsafe } {
+    let key = Corner { shape: match o.shape { .Fill => 0, .Stroke => 1, _ => 2 }, r: o.r.to_bits(), w: o.w.to_bits() }
+    if s.corners.lookup(key) is .Some(p) { return p }
+    if s.corners.len() >= CORNERS {
+        for p in s.corners.values_view() { C.free(p) }
+        s.corners = Map.new()
+    }
+    let p = C.malloc((n * n * 2).to_u64())
+    for j in 0..n { for i in 0..n {
+        let v = cover_at(o, inner, inner_r, (x + i).to_f64() + 0.5, (y + j).to_f64() + 0.5)
+        wr8(p + (j * n * 2 + i).to_u64(), v)
+        wr8(p + (j * n * 2 + n * 2 - 1 - i).to_u64(), v)
+    } }
+    s.corners.insert(key, p)
+    p
+}
+/// A box on whole pixels: corners from the store, and between them the same value from side to side.
+priv fn box_row(cv: Canvas, corner: u64, n: i32, x: i32, y: i32, w: i32, h: i32, at: i32, z: Rect, c: u32) needs { std.Unsafe } {
+    let j = imin(imin(at - y, y + h - 1 - at), n - 1)
+    if j < 0 { return }
+    let row = cv.p + (at * cv.w * 4).to_u64()
+    let cov = corner + (j * n * 2).to_u64()
+    let a = imax(z.x, x)
+    let b = imin(z.x + z.w, x + n)
+    if b > a { span_cov(row + (a * 4).to_u64(), cov + (a - x).to_u64(), b - a, c) }
+    a = imax(z.x, x + n)
+    b = imin(z.x + z.w, x + w - n)
+    if b > a { span(row + (a * 4).to_u64(), b - a, scale(c, rd8(cov + (n - 1).to_u64()).to_u32())) }
+    a = imax(z.x, x + w - n)
+    b = imin(z.x + z.w, x + w)
+    if b > a { span_cov(row + (a * 4).to_u64(), cov + (a - (x + w - n * 2)).to_u64(), b - a, c) }
+}
+priv fn shape(cv: Canvas, mut s: Scratch, o: Op, z: Rect, hidden: Vec<Rect>) needs { Sys, std.Unsafe } {
     let c0 = scale(o.c0, o.k)
     let c1 = scale(o.c1, o.k)
     let inner = o.at.grow(0.0 - o.w)
@@ -198,13 +265,29 @@ priv fn shape(cv: Canvas, s: Scratch, o: Op, z: Rect) needs { Sys, std.Unsafe } 
     let edge = o.r + o.w + 2.0
     let left = if boxed { iclamp((o.at.x + edge).ceil().to_i32() - z.x, 0, z.w) } else { z.w }
     let right = if boxed { iclamp((o.at.x + o.at.w - edge).floor().to_i32() - z.x, left, z.w) } else { z.w }
+    // Shadows reach outside.
+    let out = if o.shape is .Shadow { o.w.ceil().to_i32() } else { 0 }
+    let n = out + edge.ceil().to_i32()
+    let (x, y0, w, h) = (o.at.x.to_i32() - out, o.at.y.to_i32() - out, o.at.w.to_i32() + out * 2, o.at.h.to_i32() + out * 2)
+    let whole = boxed && sharp && w >= n * 2 && h >= n * 2
+    let corner = if whole { s.corner(o, inner, inner_r, x, y0, n) } else { 0 }
     for y in z.y..z.y + z.h {
         let row = cv.p + ((y * cv.w + z.x) * 4).to_u64()
         let py = y.to_f64() + 0.5
         let c = if c0 == c1 { c0 } else { blend_row(c0, c1, (py - o.at.y) / o.at.h) }
         let cut = in_corner(o.round, o.round_r, y)
-        if o.shape is .Fill && sharp && !cut && !in_corner(o.at, o.r, y) {
+        if o.shape is .Fill && sharp && !cut && hidden.is_empty() && !in_corner(o.at, o.r, y) {
             span(row, z.w, c)
+            continue
+        }
+        if whole && !cut {
+            let from = z.x
+            for r in hidden {
+                if y < r.y || y >= r.y + r.h || r.x + r.w <= from { continue }
+                if r.x > from { box_row(cv, corner, n, x, y0, w, h, y, Rect { x: from, w: r.x - from }, c) }
+                from = r.x + r.w
+            }
+            box_row(cv, corner, n, x, y0, w, h, y, Rect { x: from, w: z.x + z.w - from }, c)
             continue
         }
         for i in 0..left { wr8(s.p + i.to_u64(), cover_at(o, inner, inner_r, (z.x + i).to_f64() + 0.5, py)) }
@@ -249,8 +332,7 @@ priv fn glyphs(cv: Canvas, s: Scratch, mut f: Fonts, o: Op, z: Rect) needs { Sys
         let x = o.p.a + g.x
         let whole = x.floor()
         // A quarter of a pixel is as fine as anyone can see.
-        let sub = ((x - whole) * 4.0).to_u32()
-        let key = f.mask(g.face, g.id, sub)
+        let key = f.mask(g.face, g.id, ((x - whole) * 4.0).to_u32())
         let .Some(m) = f.masks.get_view(key) else { continue }
         if m.w == 0 { continue }
         let left = whole.to_i32() + m.left
@@ -283,34 +365,32 @@ priv fn picture(cv: Canvas, s: Scratch, pics: Map<u64, Pic>, o: Op, z: Rect) nee
     let left = o.at.x.to_i32()
     let top = o.at.y.to_i32()
     let r = z.clip(Rect { x: left, y: top, w: m.w, h: m.h })
-    let px: [u32] = m.px
     for y in r.y..r.y + r.h {
         let row = cv.p + ((y * cv.w + r.x) * 4).to_u64()
         let from = ((y - top) * m.w + r.x - left).to_u64()
         let cut = in_corner(o.round, o.round_r, y)
         let own = in_corner(o.at, o.r, y)
         if !cut && !own {
-            blend_pixels(row, px[from..from + r.w.to_u64()], o.k)
+            if m.solid && o.k == 255 { let _ = C.memcpy(row, m.at + from * 4, r.w.to_u64() * 4) } else { blend_pixels(row, m.at + from * 4, r.w.to_u64(), o.k) }
             continue
         }
         for i in 0..r.w.to_u64() { wr8(s.p + i, if own { byte_of(cover(distance(o.at, o.r, (r.x + i.to_i32()).to_f64() + 0.5, y.to_f64() + 0.5))) } else { 255 }) }
         if cut { clip_row(o, s.p, y, r) }
-        for i in 0..r.w.to_u64() { put(row + i * 4, scale(px[from + i], div255(rd8(s.p + i).to_u32() * o.k))) }
+        for i in 0..r.w.to_u64() { put(row + i * 4, scale(rd32(m.at + (from + i) * 4), div255(rd8(s.p + i).to_u32() * o.k))) }
     }
 }
 @overflow(wrap)
-priv fn blend_pixels(at: u64, src: [u32], k: u32) needs { std.Unsafe } {
-    let n = src.len()
+priv fn blend_pixels(at: u64, src: u64, n: u64, k: u32) needs { std.Unsafe } {
     let all = std.simd.u32x8.splat(k)
     let i: u64 = 0
     while i + 8 <= n {
-        let c = std.simd.u32x8.load_slice(src, i)
+        let c = load8(src + i * 4)
         let p = at + i * 4
         store8(p, over8(load8(p), if k == 255 { c } else { scale8(c, all) }))
         i += 8
     }
     while i < n {
-        put(at + i * 4, scale(src[i], k))
+        put(at + i * 4, scale(rd32(src + i * 4), k))
         i += 1
     }
 }

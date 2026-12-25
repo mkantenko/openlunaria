@@ -1,6 +1,7 @@
 PREFIX_BIN  ?= $(HOME)/.local/bin
 SHARE       ?= $(HOME)/.local/share/lunaria
 APPS_DIR    ?= $(HOME)/.local/share/applications
+ICONS_DIR   ?= $(HOME)/.local/share/icons/hicolor/256x256/apps
 CONF_DIR    ?= $(HOME)/.config/lunaria
 SYSTEMD_DIR ?= $(HOME)/.config/systemd/user
 # The Blood toolchain, pinned in blood/workspace.blood (https://blood-lang.org).
@@ -21,10 +22,10 @@ shell:
 	mkdir -p blood/build
 	cd blood && $(BLOOD) build bloodshell --release -o build/bloodshell
 
-# Every app is in one program: `lunaria-app NAME`.
+# Every app is a program of its own: lunaria-files, lunaria-notes..
 apps:
 	mkdir -p blood/build
-	cd blood && $(BLOOD) build apps --release -o build/lunaria-app
+	cd blood && for a in $(APP_NAMES); do $(BLOOD) build apps/$$a --release -o build/lunaria-$$a || exit 1; done
 
 # The configuration file is built into the compositor for the first start.
 blood-defaults: blood/compositor/defaults.blood
@@ -53,7 +54,7 @@ lint:
 install: build
 	install -Dm755 blood/build/lunaria-comp $(PREFIX_BIN)/lunaria-comp
 	install -Dm755 blood/build/bloodshell $(PREFIX_BIN)/bloodshell
-	install -Dm755 blood/build/lunaria-app $(PREFIX_BIN)/lunaria-app
+	for a in $(APP_NAMES); do install -Dm755 blood/build/lunaria-$$a $(PREFIX_BIN)/lunaria-$$a; done
 	install -Dm755 session/lunaria-session $(PREFIX_BIN)/lunaria-session
 	install -Dm755 session/lunaria-session-start $(PREFIX_BIN)/lunaria-session-start
 	install -Dm644 session/lunaria-session.target $(SYSTEMD_DIR)/lunaria-session.target
@@ -66,6 +67,7 @@ install: build
 	fc-cache -f $(HOME)/.local/share/fonts >/dev/null || true
 	mkdir -p $(APPS_DIR)
 	for a in $(APP_NAMES); do install -m644 apps/$$a/lunaria-$$a.desktop $(APPS_DIR)/; done
+	for a in $(APP_NAMES); do install -Dm644 assets/icons/apps/$$a.png $(ICONS_DIR)/lunaria-$$a.png; done
 	mkdir -p $(CONF_DIR)
 	test -e $(CONF_DIR)/compositor.toml || install -m644 config/compositor.toml $(CONF_DIR)/compositor.toml
 	systemctl --user daemon-reload || true
@@ -75,7 +77,7 @@ install-session:
 	pkexec sh -c 'install -Dm755 "$(CURDIR)/session/lunaria-session" /usr/local/bin/lunaria-session && install -Dm644 "$(CURDIR)/session/lunaria.desktop" /usr/share/wayland-sessions/lunaria.desktop'
 
 uninstall:
-	rm -f $(PREFIX_BIN)/lunaria-comp $(PREFIX_BIN)/bloodshell $(PREFIX_BIN)/lunaria-app $(PREFIX_BIN)/lunaria-session $(PREFIX_BIN)/lunaria-session-start
+	rm -f $(PREFIX_BIN)/lunaria-comp $(PREFIX_BIN)/bloodshell $(PREFIX_BIN)/lunaria-session $(PREFIX_BIN)/lunaria-session-start
 	rm -f $(SYSTEMD_DIR)/lunaria-session.target
-	for a in $(APP_NAMES); do rm -f $(APPS_DIR)/lunaria-$$a.desktop; done
+	for a in $(APP_NAMES); do rm -f $(PREFIX_BIN)/lunaria-$$a $(APPS_DIR)/lunaria-$$a.desktop $(ICONS_DIR)/lunaria-$$a.png; done
 	rm -rf $(SHARE)

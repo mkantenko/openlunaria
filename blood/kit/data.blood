@@ -112,7 +112,8 @@ pub fn Ui.carry(mut u: Ui, move clips: Vec<Clip>, label: str, icon: str) needs {
     let from = u.surfs[u.si].wl
     let i = u.add_surface(.Carried)
     u.surfs[i].scale = u.surfs[u.si].scale
-    u.sized(i, 280, 72)
+    u.surfs[i].zoom = u.surfs[u.si].zoom
+    u.sized(i, u.outer(i, 280), u.outer(i, 72))
     u.seat.carry = id
     u.seat.carried = move clips
     u.seat.carry_win = u.surfs[i].id
@@ -209,8 +210,8 @@ fn Ui.on_data(mut u: Ui, id: u32, o: Obj, op: u32, mut r: Reader) needs { Sys, s
             WL_DATA_DEVICE_E_ENTER => {
                 u.seat.drag_serial = r.u()
                 u.seat.drag_win = u.win_of(r.u())
-                let x = r.f()
-                u.seat.drag_at = (x, r.f())
+                let x = u.inner(u.seat.drag_win, r.f())
+                u.seat.drag_at = (x, u.inner(u.seat.drag_win, r.f()))
                 u.seat.drag = r.u()
                 u.seat.drag_over = 0
                 u.seat.drag_told = 0
@@ -218,8 +219,8 @@ fn Ui.on_data(mut u: Ui, id: u32, o: Obj, op: u32, mut r: Reader) needs { Sys, s
             }
             WL_DATA_DEVICE_E_MOTION => {
                 let _ = r.u()
-                let x = r.f()
-                u.seat.drag_at = (x, r.f())
+                let x = u.inner(u.seat.drag_win, r.f())
+                u.seat.drag_at = (x, u.inner(u.seat.drag_win, r.f()))
                 u.redraw(u.seat.drag_win)
             }
             WL_DATA_DEVICE_E_LEAVE => u.forget_drag()

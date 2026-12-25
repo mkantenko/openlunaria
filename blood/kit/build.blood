@@ -148,6 +148,7 @@ fn Ui.start_pass(mut u: Ui) {
     u.stack.clear()
     u.again = false
     u.clicked = 0
+    u.modal = 0
     u.wheel = 0
     u.key = 0
     u.cursor = 1
@@ -210,6 +211,7 @@ fn Ui.finish(mut u: Ui) -> bool needs { Sys, std.Unsafe } {
     let i = u.si
     if u.input.act is .Up { u.active = 0 }
     u.show_menu()
+    let built = now_ns()
     u.lay_out()
     let had_input = u.last_input
     let pass = u.surfs[i].pass
@@ -231,7 +233,13 @@ fn Ui.finish(mut u: Ui) -> bool needs { Sys, std.Unsafe } {
         m.at = at
         m.seen = pass
         u.surfs[i].mem.insert(v.id, m)
-        if v.sense || v.scroll || v.drop { u.surfs[i].hits.push(Hit { id: v.id, at: seen, sense: v.sense, focus: v.focus, scroll: v.scroll, grab: v.grab, drop: v.drop }) }
+        if v.sense || v.scroll || v.drop { u.surfs[i].hits.push(Hit { id: v.id, at: seen, sense: v.sense, focus: v.focus && n >= u.modal, scroll: v.scroll, grab: v.grab, drop: v.drop }) }
+    }
+    // A dialog has the keyboard to itself.
+    let on = u.surfs[i].focus
+    if u.modal > 0 && on != 0 && !u.surfs[i].hits.any({ h => h.id == on && h.focus }) {
+        u.surfs[i].focus = 0
+        u.again = true
     }
     u.aim_drop()
     u.rounds = if had_input { 0 } else { u.rounds + 1 }
@@ -246,9 +254,16 @@ fn Ui.finish(mut u: Ui) -> bool needs { Sys, std.Unsafe } {
     if u.seat.over == u.cur { u.show_cursor() }
     if !u.fit_content() {
         u.loaded = 0
+        u.surfs[i].lacks = false
+        let laid = now_ns()
         let ops = u.emit()
+        let emitted = now_ns()
         u.surfs[i].moving = u.moving
-        u.show(i, move ops)
+        // A wallpaper stays as it was until the new one is whole.
+        if !(u.surfs[i].opaque && u.surfs[i].lacks) { u.show(i, move ops) }
+        let end = now_ns()
+        if u.trace && end > u.now + 2000000 { log("${u.app}: drew ${u.surfs[i].w.to_i64()}x${u.surfs[i].h.to_i64()}: build ${(built - u.now) / 1000}, layout ${(laid - built) / 1000}, contents ${(emitted - laid) / 1000}, paint ${(end - emitted) / 1000} us") }
+        u.start_helpers()
     }
     if !u.surfs[i].keep && !u.surfs[i].moving && u.surfs[i].queue.is_empty() { u.drop_large() }
     if u.fonts.runs.len() > 3000 || u.pics.len() > 300 { u.sweep() }
@@ -259,15 +274,15 @@ fn Ui.finish(mut u: Ui) -> bool needs { Sys, std.Unsafe } {
 fn Ui.fit_content(mut u: Ui) -> bool {
     let i = u.si
     if !u.surfs[i].hug_w && !u.surfs[i].hug_h { return false }
-    let w = if u.surfs[i].hug_w { u.nodes[0].w.ceil().to_i32() } else { u.surfs[i].asked.0 }
-    let h = if u.surfs[i].hug_h { u.nodes[0].h.ceil().to_i32() } else { u.surfs[i].asked.1 }
+    let w = if u.surfs[i].hug_w { (u.nodes[0].w * u.surfs[i].zoom).ceil().to_i32() } else { u.surfs[i].asked.0 }
+    let h = if u.surfs[i].hug_h { (u.nodes[0].h * u.surfs[i].zoom).ceil().to_i32() } else { u.surfs[i].asked.1 }
     if (w, h) == u.surfs[i].asked && u.surfs[i].ready { return false }
     if (w, h) != u.surfs[i].asked {
         u.surfs[i].asked = (w, h)
         u.q(u.surfs[i].shell, ZWLR_LAYER_SURFACE_V1_SET_SIZE, [w.to_u32(), h.to_u32()])
         u.q(u.surfs[i].wl, WL_SURFACE_COMMIT, [])
     }
-    !u.surfs[i].ready || u.surfs[i].w != w.to_f64() || u.surfs[i].h != h.to_f64()
+    !u.surfs[i].ready || u.surfs[i].size != (w, h)
 }
 fn Ui.show_cursor(mut u: Ui) {
     if u.cursor == u.seat.cursor || u.seat.shape == 0 { return }
@@ -275,20 +290,20 @@ fn Ui.show_cursor(mut u: Ui) {
     u.q(u.seat.shape, WP_CURSOR_SHAPE_DEVICE_V1_SET_SHAPE, [u.seat.entered, u.cursor])
 }
 /// Drops text and pictures that nothing on screen uses.
-fn Ui.sweep(mut u: Ui) {
+fn Ui.sweep(mut u: Ui) needs { Sys } {
     let used: Set<u64> = Set.new()
     for s in u.surfs { for o in s.ops { if o.id != 0 { used.insert(o.id) } } }
     let runs = [k for k in u.fonts.runs.keys_view() if !used.contains(k)]
     for k in runs { let _ = u.fonts.runs.remove(k) }
     let pics = [k for k in u.pics.keys_view() if !used.contains(k) && u.pics.get_view(k) is .Some(p) && !p.own]
-    for k in pics { let _ = u.pics.remove(k) }
+    for k in pics { u.drop_pic(k) }
 }
 /// Lets go of large pictures, such as wallpapers, that no surface with `keep` shows. Icons stay for next time.
-fn Ui.drop_large(mut u: Ui) {
+fn Ui.drop_large(mut u: Ui) needs { Sys } {
     let used: Set<u64> = Set.new()
     for s in u.surfs { if s.keep { for o in s.ops { if o.shape is .Image { used.insert(o.id) } } } }
-    let large = [k for k in u.pics.keys_view() if !used.contains(k) && u.pics.get_view(k) is .Some(p) && !p.own && p.px.len() > 65536]
-    for k in large { let _ = u.pics.remove(k) }
+    let large = [k for k in u.pics.keys_view() if !used.contains(k) && u.pics.get_view(k) is .Some(p) && !p.own && p.w * p.h > 65536]
+    for k in large { u.drop_pic(k) }
 }
 
 // ---- building ----
@@ -371,7 +386,9 @@ pub fn Ui.place(mut u: Ui) -> Area {
 /// Makes the box being built react to the pointer.
 pub fn Ui.touch(mut u: Ui) -> Touch { u.touch_as(false, false) }
 /// `focus`: the keyboard can go here. `grab`: sliding a finger drags it instead of scrolling.
-pub fn Ui.touch_as(mut u: Ui, focus: bool, grab: bool) -> Touch {
+pub fn Ui.touch_as(mut u: Ui, focus: bool, grab: bool) -> Touch { u.touch_with(focus, grab, false) }
+/// `writes`: Enter and the space bar are text here, not a click.
+fn Ui.touch_with(mut u: Ui, focus: bool, grab: bool, writes: bool) -> Touch {
     let t = u.top().to_u64()
     u.nodes[t].sense = true
     u.nodes[t].focus = focus
@@ -379,7 +396,9 @@ pub fn Ui.touch_as(mut u: Ui, focus: bool, grab: bool) -> Touch {
     let id = u.nodes[t].id
     let at = u.mem_of(id).at
     let has = u.surfs[u.si].focus == id
-    let typed = has && u.input.act is .Key && !u.input.again && (u.input.code == KEY_ENTER || u.input.code == 32) && !u.input.ctrl && !u.input.alt
+    let typed = has && !writes && u.input.act is .Key && !u.input.again && (u.input.code == KEY_ENTER || u.input.code == 32) && !u.input.ctrl && !u.input.alt
+    // Used up, or the dialog around a "Cancel" would take the same Enter for a yes.
+    if typed { u.input.act = .None }
     Touch {
         hover: u.hot == id && (u.active == 0 || u.active == id)
         down: u.active == id && (u.hot == id || grab)
@@ -404,9 +423,12 @@ pub fn Ui.take_focus(mut u: Ui) {
     }
 }
 pub fn Ui.drop_focus(mut u: Ui) { u.surfs[u.si].focus = 0 }
-/// True once for a key press nobody has used yet, and uses it up.
+/// True once for a key press nobody has used yet, and uses it up. Enter and the space bar belong
+/// to the control that has the keyboard, if there is one.
 pub fn Ui.pressed(mut u: Ui, code: u32, ctrl: bool) -> bool {
     if !(u.input.act is .Key) || u.input.code != code || u.input.ctrl != ctrl { return false }
+    let on = u.surfs[u.si].focus
+    if (code == KEY_ENTER || code == 32) && !ctrl && on != 0 && u.surfs[u.si].hits.any({ h => h.id == on && h.focus }) { return false }
     u.input.act = .None
     true
 }
@@ -428,6 +450,7 @@ pub fn Ui.text(mut u: Ui, text: str, font: Font) {
     let f = font
     if f.color == 0 { f.color = u.ink }
     let n = u.add(.Stack, Box { w: f.w })
+    f.size = f.size.max(T_LEAST / u.surfs[u.si].zoom)
     u.texts.push(Words { text: text.clone(), font: f, lines: [] })
     u.nodes[n.to_u64()].text = u.texts.len().to_u32()
 }
@@ -472,33 +495,36 @@ fn Ui.image_turned(mut u: Ui, path: str, b: Box, fit: Fit, tint: u32, turns: i32
     u.nodes[n.to_u64()].mark = u.marks.len().to_u32()
 }
 /// Keeps pixels under a name for `image`, which scales them. Straight RGBA. Replacing them repaints where they show.
-pub fn Ui.add_image(mut u: Ui, name: str, move im: image.Image) {
+pub fn Ui.add_image(mut u: Ui, name: str, move im: image.Image) needs { Sys } {
     u.drop_image(name)
     u.versions += 1
     u.raws.insert(name.clone(), Raw { im: move im, version: u.versions })
 }
 /// Keeps finished pixels under a name: premultiplied, and drawn one to one in the middle of the box.
-pub fn Ui.set_pixels(mut u: Ui, name: str, w: i32, h: i32, move px: Vec<u32>) {
+pub fn Ui.set_pixels(mut u: Ui, name: str, w: i32, h: i32, move px: Vec<u32>) needs { Sys } {
     if w <= 0 || h <= 0 || px.len() != w.to_u64() * h.to_u64() { return }
     u.drop_image(name)
     u.versions += 1
     u.raws.insert(name.clone(), Raw { im: image.Image { w: 0, h: 0, pixels: [] }, version: u.versions, exact: true })
-    u.pics.insert(u.versions, Pic { w, h, px: move px, from: std.hash.xxh64("mem:$name", 0), own: true })
+    let got = Pic.of(w, h, px)
+    got.from = std.hash.xxh64("mem:$name", 0)
+    got.own = true
+    u.pics.insert(u.versions, move got)
 }
 /// Forgets the pixels under a name.
-pub fn Ui.drop_image(mut u: Ui, name: str) {
+pub fn Ui.drop_image(mut u: Ui, name: str) needs { Sys } {
     let _ = u.raws.remove(name)
     let from = std.hash.xxh64("mem:$name", 0)
     let old = [k for k in u.pics.keys_view() if u.pics.get_view(k) is .Some(p) && p.from == from]
     if old.is_empty() { return }
     for s in mut u.surfs { for o in s.ops { if o.shape is .Image && old.contains(o.id) { s.dirty = true } } }
-    for k in old { let _ = u.pics.remove(k) }
+    for k in old { u.drop_pic(k) }
 }
 /// Reads a picture file again, which has another content now.
-pub fn Ui.forget_image(mut u: Ui, path: str) {
+pub fn Ui.forget_image(mut u: Ui, path: str) needs { Sys } {
     let from = std.hash.xxh64(path, 0)
     let old = [k for k in u.pics.keys_view() if u.pics.get_view(k) is .Some(p) && p.from == from]
-    for k in old { let _ = u.pics.remove(k) }
+    for k in old { u.drop_pic(k) }
     u.redraw_all()
 }
 /// One of our own icons, by file name without the ending.
@@ -798,12 +824,12 @@ fn Ui.emit_marks(mut u: Ui, mut out: Vec<Op>, base: Op, v: Node, k: f64, own: bo
     }
 }
 /// The key in `pics` of a picture at this size, loading it if it is new.
-fn Ui.pic_id(mut u: Ui, id: u64, words: u64, w: i32, h: i32, own: bool) -> u64 needs { Sys } {
+fn Ui.pic_id(mut u: Ui, id: u64, words: u64, w: i32, h: i32, own: bool) -> u64 needs { Sys, std.Unsafe } {
     let path = u.texts[words].text.clone()
     let f = u.texts[words].font
     if f.color != 0 { f.color = u.tone(f.color, own) }
     let fit: Fit = if f.lines == 1 { .Cover } else { .Contain }
-    let key = id ^ (w.to_u64() << 40) ^ (h.to_u64() << 20) ^ f.color.to_u64().wrapping_mul(0x9e3779b97f4a7c15)
+    let key = pic_key(id, w, h, f.color)
     let pic: Option<Pic> = .None
     if path.starts_with("mem:") {
         let .Some(raw) = u.raws.get_view(path[4..path.len()].clone()) else { return 0 }
@@ -818,13 +844,20 @@ fn Ui.pic_id(mut u: Ui, id: u64, words: u64, w: i32, h: i32, own: bool) -> u64 n
             return 0
         }
         let start = now_ns()
-        if load(path, w, h) is .Some(im) { pic = prepare(im, w, h, fit, f.color, f.weight) }
+        if u.lazy { if load(path, w, h) is .Some(im) { pic = prepare(im, w, h, fit, f.color, f.weight) } } else {
+            pic = u.fetch(Wish { key, path: path.clone(), w, h, fit, tint: f.color, turns: f.weight })
+            if pic.is_none() {
+                u.surfs[u.si].lacks = true
+                return 0
+            }
+        }
         let end = now_ns()
         u.loaded += end - start
+        if u.trace && end > start + 1000000 { log("${u.app}: ${w}x$h $path took ${(end - start) / 1000} us at ${end / 1000}") }
         u.tidy_at = end + 1000000000
     }
     // An empty one, so a missing file isn't tried again every frame.
-    let got = move pic ?? Pic { w: 0, h: 0, px: [] }
+    let got = move pic ?? Pic {}
     got.from = std.hash.xxh64(path, 0)
     u.pics.insert(key, move got)
     key

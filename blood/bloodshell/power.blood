@@ -29,7 +29,7 @@ fn Shell.draw_power(mut s: Shell, mut u: kit.Ui) needs { Sys, std.Unsafe } {
     if u.pressed(kit.KEY_RIGHT, false) || u.pressed(kit.KEY_TAB, false) { s.power_at = (s.power_at + 1) % 4 }
     if u.pressed(kit.KEY_LEFT, false) { s.power_at = (s.power_at + 3) % 4 }
     let chosen: Option<u64> = if enter { .Some(s.power_at) } else { .None }
-    u.open(.Stack, kit.Box { w: 744.0, h: 266.0, r: 32.0, bg: kit.GLASS, line: kit.GLASS_LINE })
+    u.open(.Stack, kit.Box { w: 744.0, h: 266.0, r: corner(32.0), bg: kit.GLASS, line: kit.GLASS_LINE })
     u.text("Power Options", kit.Font { size: 25.0, weight: kit.STRONG, w: kit.FILL, align: .Center, line: 78.0 })
     u.open(.Stack, kit.Box { x: 683.0, y: 14.0, w: 49.0, h: 49.0, r: 24.5, main: .Center, cross: .Center })
     let t = u.touch()
@@ -61,14 +61,14 @@ fn Shell.draw_power(mut s: Shell, mut u: kit.Ui) needs { Sys, std.Unsafe } {
 fn Shell.draw_question(mut s: Shell, mut u: kit.Ui, enter: bool) needs { Sys, std.Unsafe } {
     let i = s.power_ask - 1
     if u.pressed(kit.KEY_ESCAPE, false) { s.power_ask = 0 }
-    u.open(.Col, kit.Box { w: 465.0, h: 397.0, r: 32.0, bg: kit.GLASS, line: kit.GLASS_LINE, pad: kit.Pad { l: 17.0, t: 19.0, r: 17.0, b: 13.0 }, cross: .Center })
+    u.open(.Col, kit.Box { w: 465.0, h: 397.0, r: corner(32.0), bg: kit.GLASS, line: kit.GLASS_LINE, pad: kit.Pad { l: 17.0, t: 19.0, r: 17.0, b: 17.0 }, cross: .Center })
     u.image("${u.assets()}/icons/ui/warning-color.svg", kit.Box { w: 100.0, h: 100.0 }, .Contain, 0)
     u.space(kit.Box { h: 16.0 })
     u.text(CHOICES[i].3, kit.Font { size: kit.T_TITLE, weight: kit.STRONG })
     u.space(kit.Box { h: 14.0 })
     u.text(ENDS, kit.Font { w: kit.FILL, align: .Center, lines: 3, line: 24.0 })
     u.spring()
-    let b = kit.Box { w: kit.FILL, h: 51.0, r: 10.0 }
+    let b = kit.Box { w: kit.FILL, h: 51.0, r: corner(32.0) - 17.0 }
     if u.button_in(CHOICES[i].4, .Primary, b) || enter { s.choose(mut u, i) }
     u.space(kit.Box { h: 12.0 })
     if u.button_in("Cancel", .Outline, b) { s.power_ask = 0 }

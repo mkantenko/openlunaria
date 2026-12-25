@@ -121,24 +121,24 @@ uniform vec4 color;
 uniform vec3 par1;
 uniform vec4 col2;
 uniform vec3 par2;
-float erf_approx(float x) {
-    float x2 = x * x;
-    float t = x2 * (1.2732395 + 0.147 * x2) / (1.0 + 0.147 * x2);
-    float s = sqrt(1.0 - exp(-t));
-    return x < 0.0 ? -s : s;
+// Half of erfc(x), within 0.0003, without the slow exp and sqrt.
+float falloff(float x) {
+    float a = abs(x);
+    float t = 1.0 + a * (0.278393 + a * (0.230389 + a * (0.000972 + a * 0.078108)));
+    t *= t;
+    float s = 0.5 / (t * t);
+    return x < 0.0 ? 1.0 - s : s;
 }
-float shade(vec2 at, vec2 hs, vec3 par) {
-    float sigma = max(par.x * 0.5, 0.01);
-    float d = round_box(at - vec2(0.0, par.z), hs + par.y, radius + par.y);
-    return 0.5 * (1.0 - erf_approx(d / (sigma * 1.4142136)));
-}
+// `d` is the distance to the body; growing a rounded box by its spread only shifts that.
+float shade(float d, vec3 par) { return falloff((d - par.y) / (max(par.x, 0.02) * 0.70710678)); }
 void main() {
     vec2 hs = clip.zw * 0.5;
     vec2 at = p - clip.xy - hs;
-    float a1 = shade(at, hs, par1) * color.a;
-    float a2 = shade(at, hs, par2) * col2.a;
+    float d = round_box(at, hs, radius);
+    float a1 = shade(par1.z == 0.0 ? d : round_box(at - vec2(0.0, par1.z), hs, radius), par1) * color.a;
+    float a2 = col2.a > 0.0 ? shade(d, par2) * col2.a : 0.0;
     vec3 rgb = color.rgb * a1 + col2.rgb * a2 * (1.0 - a1);
-    float outside = clamp(0.5 + round_box(at, hs, radius), 0.0, 1.0);
+    float outside = clamp(0.5 + d, 0.0, 1.0);
     o = vec4(rgb, a1 + a2 * (1.0 - a1)) * outside * alpha;
 }
 "

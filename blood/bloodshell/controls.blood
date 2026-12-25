@@ -3,7 +3,7 @@ namespace bloodshell
 
 fn Shell.draw_controls(mut s: Shell, mut u: kit.Ui) needs { Sys, std.Unsafe } {
     if u.pressed(kit.KEY_ESCAPE, false) { s.goal = .None }
-    u.open(.Col, kit.Box { w: kit.FILL, h: kit.FILL, r: kit.R_PANEL, bg: kit.GLASS, line: kit.GLASS_LINE, pad: kit.Pad { l: 16.0, t: 17.0, r: 16.0 } })
+    u.open(.Col, kit.Box { w: kit.FILL, h: kit.FILL, r: corner(24.0), bg: kit.GLASS, line: kit.GLASS_LINE, pad: kit.Pad { l: 16.0, t: 16.0, r: 16.0 } })
     u.open(.Row, kit.Box { gap: 16.0 })
     let wifi = s.machine.network.wifi
     if tile(mut u, "Wi-Fi", s.machine.wifi_label(), "material-symbols-wifi-rounded", wifi, !s.machine.network.card.is_empty()) { s.machine.set_wifi(!wifi) }
@@ -41,16 +41,18 @@ fn Shell.draw_controls(mut s: Shell, mut u: kit.Ui) needs { Sys, std.Unsafe } {
     if round_button(mut u, "ic-round-do-disturb-on", 24.0, s.session.quiet) { s.set_quiet(mut u, !s.session.quiet) }
     u.spring()
     u.open(.Row, kit.Box { h: 40.0, r: 20.0, line: kit.GLASS_TILE_LINE, pad: kit.pad2(5.0, 0.0), cross: .Center })
-    if u.icon_button("boxicons-terminal-filled", 24.0) { s.open_app("terminal") }
+    if u.icon_button("boxicons-terminal-filled", 24.0) { s.open_app("terminal", []) }
     u.space(kit.Box { w: 1.0, h: 19.0, bg: kit.ON_DARK })
-    if u.icon_button("lsicon-setting-filled", 24.0) { s.open_app("settings") }
+    if u.icon_button("lsicon-setting-filled", 24.0) { s.open_app("settings", []) }
     u.shut()
     u.shut()
     u.shut()
 }
-fn Shell.open_app(mut s: Shell, name: str) needs { Sys, std.Unsafe } {
+fn Shell.open_app(mut s: Shell, name: str, args: Vec<str>) needs { Sys, std.Unsafe } {
     s.goal = .None
-    kit.launch(["lunaria-app", name.clone()], "")
+    let all: Vec<str> = ["lunaria-$name"]
+    for a in args { all.push(a.clone()) }
+    kit.launch(all, "")
 }
 /// Saves the screen to the pictures folder once the control centre has gone.
 fn Shell.take_screenshot(mut s: Shell, mut u: kit.Ui) needs { Sys, std.Unsafe } {
@@ -66,7 +68,7 @@ fn Shell.save_screenshot(mut s: Shell) needs { Sys, std.Unsafe } {
 /// A switch with an icon, a title and what it is about.
 priv fn tile(mut u: kit.Ui, title: str, note: str, icon: str, on: bool, can: bool) -> bool {
     u.keyed(title)
-    u.open(.Row, kit.Box { w: 206.0, h: 66.0, r: kit.R_BUTTON, line: if on { 0 } else { kit.GLASS_TILE_LINE }, pad: kit.pad2(18.0, 0.0), gap: 16.0, cross: .Center, alpha: if can { 1.0 } else { 0.5 } })
+    u.open(.Row, kit.Box { w: 206.0, h: 66.0, r: corner(24.0) - 16.0, line: if on { 0 } else { kit.GLASS_TILE_LINE }, pad: kit.pad2(18.0, 0.0), gap: 16.0, cross: .Center, alpha: if can { 1.0 } else { 0.5 } })
     let t = u.touch_as(can, false)
     let k = u.ease("on", if on { 1.0 } else { 0.0 }, kit.FAST)
     let lit = u.ease("lit", if t.hover && can { 1.0 } else { 0.0 }, kit.FAST)
@@ -117,7 +119,7 @@ priv fn round_button(mut u: kit.Ui, icon: str, size: f64, on: bool) -> bool {
 fn Shell.draw_level(mut s: Shell, mut u: kit.Ui) {
     let loud = s.osd == .Volume
     let v = if !loud { s.light.fraction() } else if s.sound.muted { 0.0 } else { s.sound.volume }
-    u.open(.Row, kit.Box { w: kit.FILL, h: kit.FILL, r: 26.0, bg: kit.GLASS, line: kit.GLASS_LINE, pad: kit.Pad { l: 24.0 }, gap: 15.0, cross: .Center })
+    u.open(.Row, kit.Box { w: kit.FILL, h: kit.FILL, r: corner(26.0), bg: kit.GLASS, line: kit.GLASS_LINE, pad: kit.Pad { l: 24.0 }, gap: 15.0, cross: .Center })
     u.icon(if !loud { "lucide-sun-medium" } else if v <= 0.0 { "volume-mute" } else if v < 0.34 { "gravity-ui-volume-low-fill" } else { "gravity-ui-volume-fill" }, 32.0, 0)
     u.open(.Stack, kit.Box { w: 214.0, h: 12.0, r: 6.0, bg: kit.GLASS_TRACK, clip: true })
     let wide = u.ease("wide", v.min(1.0) * 214.0, kit.FAST)

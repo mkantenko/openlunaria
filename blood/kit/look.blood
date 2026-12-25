@@ -80,11 +80,22 @@ fn Ui.style_changed(mut u: Ui) needs { Sys } {
     u.events.push(Event.Restyled)
 }
 
+/// Whether white is hard to read on a colour: less than 2.6 times as bright.
+priv fn pale(c: u32) -> bool {
+    let sum: f64 = 0.0
+    for (shift, k) in [(16u32, 0.2126f64), (8u32, 0.7152f64), (0u32, 0.0722f64)] {
+        let v = (c >> shift & 255).to_f64() / 255.0
+        sum += k * v * v
+    }
+    sum > 0.36
+}
+
 /// `c` as this user wants it: accents in their colour, and light windows dark in the dark look.
 /// The rest of a colour's meaning is in its lightness, so greys turn over and colours stay.
 pub fn tone(c: u32, accent: u32, dark: bool) -> u32 {
     let a = c & 0xff000000
     let rgb = c & 0xffffff
+    if rgb == 0xfffffd { return a | if accent != 0 && pale(accent) { 0x0a1a2c } else { 0xffffff } }
     if accent != 0 {
         let own = accent | 0xff000000
         match rgb {
@@ -112,6 +123,7 @@ test "the dark look turns greys over and keeps colours" {
     assert tone(TEXT, 0, true) & 0xff > 0xe0 && tone(PANEL, 0, true) & 0xff < 0x30
     assert tone(DANGER, 0, true) == DANGER && tone(WHITE, 0, true) == WHITE && tone(TEXT, 0, false) == TEXT
     assert tone(ACCENT, 0xff30d158, false) == 0xff30d158
+    assert tone(ON_ACCENT, 0, true) == WHITE && tone(ON_ACCENT, 0xff30d158, true) != WHITE
 }
 
 // ---- the lock screen's clock ----

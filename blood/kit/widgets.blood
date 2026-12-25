@@ -4,7 +4,8 @@ namespace kit
 @derive(Copy, Eq)
 pub enum Look { Neutral, Primary, Danger, Outline }
 
-fn Ui.show_ring(mut u: Ui, t: Touch) { if t.focus && u.ring { u.outline(FOCUS, 2.0) } }
+/// Outlines the box being built while the keyboard is on it.
+pub fn Ui.show_ring(mut u: Ui, t: Touch) { if t.focus && u.ring { u.outline(FOCUS, 2.0) } }
 
 /// A push button. In a dark dialog the main one takes the system blue.
 pub fn Ui.button(mut u: Ui, label: str, look: Look) -> bool { u.button_in(label, look, Box { h: 52.0, min_w: 120.0, pad: pad2(40.0, 0.0) }) }
@@ -24,7 +25,7 @@ pub fn Ui.button_in(mut u: Ui, label: str, look: Look, b: Box) -> bool {
             let low = if look is .Danger { shade(DANGER, 0.9) } else if u.dark { SYSTEM_BOTTOM } else { ACCENT_BOTTOM }
             let k = if t.down { 0.93 } else { 1.0 + lit * 0.08 }
             u.look(shade(top, k), shade(low, k))
-            ink = WHITE
+            ink = if look is .Danger { WHITE } else { ON_ACCENT }
         }
         .Neutral => u.look(if u.dark { fade(WHITE, 0.10 + lit * 0.10) } else { fade(TEXT, 0.15 + lit * 0.05) }, 0)
         .Outline => {
@@ -48,7 +49,7 @@ pub fn Ui.icon_button_in(mut u: Ui, icon: str, size: f64, on: bool) -> bool {
     let lit = u.ease("lit", if t.down { 1.0 } else if t.hover { 0.7 } else { 0.0 }, FAST)
     u.look(if on { ACCENT } else { fade(if u.dark { WHITE } else { TEXT }, lit * 0.14) }, 0)
     u.show_ring(t)
-    u.icon(icon, size, if on { WHITE } else { 0 })
+    u.icon(icon, size, if on { ON_ACCENT } else { 0 })
     u.shut()
     t.clicked
 }
@@ -159,7 +160,7 @@ pub fn Ui.item(mut u: Ui, title: str, note: str, icon: str, chosen: bool, body: 
     let plain = if u.dark { fade(WHITE, 0.08 + lit * 0.08) } else { mix(SURFACE, 0xffeef2f7, lit) }
     u.look(if chosen { ACCENT } else { plain }, 0)
     u.show_ring(t)
-    let ink = if chosen { WHITE } else { u.ink }
+    let ink = if chosen { ON_ACCENT } else { u.ink }
     if !icon.is_empty() { u.any_icon(icon, 24.0, ink) }
     u.open(.Col, Box { w: FILL })
     u.text(title, Font { color: ink, w: FILL })
@@ -189,7 +190,7 @@ pub fn Ui.stepper(mut u: Ui, key: str, value: str) -> i32 {
     for more in [false, true] {
         if more { u.text(value, Font { size: 16.0, w: 62.0, align: .Center }) }
         u.keyed(if more { "more" } else { "less" })
-        u.open(.Stack, Box { w: 28.0, h: 28.0, r: R_SMALL })
+        u.open(.Stack, Box { w: 28.0, h: 28.0, r: R_CONTROL - 4.0 })
         let t = u.touch_as(true, false)
         let lit = u.ease("lit", if t.hover { 1.0 } else { 0.0 }, FAST)
         u.look(if u.dark { fade(WHITE, 0.1 + 0.1 * lit) } else { mix(SURFACE, 0xffeef2f7, lit) }, 0)
@@ -210,13 +211,13 @@ pub fn Ui.any_icon(mut u: Ui, icon: str, size: f64, color: u32) {
 /// A sidebar row. `dot` shows a coloured tag instead of the icon.
 pub fn Ui.side_item(mut u: Ui, text: str, icon: str, dot: u32, chosen: bool) -> bool {
     u.keyed(text)
-    u.open(.Row, Box { w: FILL, h: 40.0, r: R_CONTROL, pad: pad2(9.0, 0.0), gap: 12.0, cross: .Center })
+    u.open(.Row, Box { w: FILL, h: 40.0, r: R_SIDE, pad: pad2(9.0, 0.0), gap: 12.0, cross: .Center })
     let t = u.touch_as(true, false)
     let lit = u.ease("lit", if t.hover { 1.0 } else { 0.0 }, FAST)
     u.look(if chosen { ACCENT } else { fade(SOFT, lit) }, 0)
     if chosen { u.outline(0x4dffffff, 1.0) }
     u.show_ring(t)
-    let ink = if chosen { WHITE } else { u.ink }
+    let ink = if chosen { ON_ACCENT } else { u.ink }
     if dot != 0 {
         u.open(.Stack, Box { w: ICON_M, h: ICON_M, main: .Center, cross: .Center })
         u.space(Box { w: 16.0, h: 16.0, r: 8.0, bg: dot })
@@ -243,7 +244,8 @@ pub fn Ui.scroll(mut u: Ui, key: str, b: Box, body: (mut Ui) -> ()) {
 fn Ui.open_scroll(mut u: Ui, key: str, b: Box) -> Mem {
     let own = b
     own.clip = true
-    if own.h == 0.0 { own.h = FILL }
+    // With a greatest height it is as tall as what is in it, up to that.
+    if own.h == 0.0 && own.max_h == 0.0 { own.h = FILL }
     u.keyed(key)
     u.open(.Col, own)
     let t = u.top().to_u64()
@@ -384,10 +386,9 @@ fn Ui.show_menu(mut u: Ui) {
     u.dark = u.menu.dark
     u.ink = if u.dark { ON_DARK } else { TEXT }
     u.keyed("menu-back")
-    u.open(.Stack, Box { w: FILL, h: FILL })
+    u.open(.Stack, Box { w: FILL, h: FILL, r: u.frame_corner(), clip: true })
     let _ = u.touch()
     let gone = u.input.act is .Down && u.active == u.nodes[u.top().to_u64()].id
-    u.shut()
     // Kept inside the window, from its size last time.
     let at = u.mem_of(u.id("menu")).at
     let x = u.menu.x.min(u.surfs[u.si].w - at.w - 8.0).max(8.0)
@@ -402,7 +403,7 @@ fn Ui.show_menu(mut u: Ui) {
             continue
         }
         u.keyed("item$i")
-        u.open(.Row, Box { w: FILL, h: 38.0, r: R_SMALL + 2.0, pad: pad2(12.0, 0.0), cross: .Center })
+        u.open(.Row, Box { w: FILL, h: 38.0, r: R_BUTTON - 6.0, pad: pad2(12.0, 0.0), cross: .Center })
         let t = u.touch()
         if t.hover && u.input.act is .Move { u.menu.now = i.to_i32() }
         let on = u.menu.now == i.to_i32()
@@ -411,9 +412,10 @@ fn Ui.show_menu(mut u: Ui) {
             u.again = true
         }
         if on { u.look(ACCENT, 0) }
-        u.text(u.menu.items[i].clone(), Font { size: 16.0, color: if on { WHITE } else { u.ink } })
+        u.text(u.menu.items[i].clone(), Font { size: 16.0, color: if on { ON_ACCENT } else { u.ink } })
         u.shut()
     }
+    u.shut()
     u.shut()
     if gone { u.menu = Menu { items: [] } }
 }
@@ -477,7 +479,7 @@ pub fn Ui.sidebar_of(mut u: Ui, w: f64, body: (mut Ui) -> ()) {
 }
 pub fn Ui.panel(mut u: Ui, body: (mut Ui) -> ()) {
     u.keyed("panel")
-    u.open(.Col, Box { w: FILL, h: FILL, r: R_CONTENT, bg: PANEL, clip: true })
+    u.open(.Col, Box { w: FILL, h: FILL, r: R_PANEL, bg: PANEL, clip: true })
     body(mut u)
     u.shut()
 }
@@ -526,16 +528,16 @@ fn Ui.window_button(mut u: Ui, icon: str, close: bool) -> bool {
 fn Ui.resize_edges(mut u: Ui, win: u32) {
     let w = u.surfs[u.si].w
     let h = u.surfs[u.si].h
-    let n: f64 = 5.0
+    let n: f64 = 8.0
     // Edges, then corners on top of them. Bits: 1 top, 2 bottom, 4 left, 8 right.
     u.edge(win, 1, 27, Area { x: n, w: w - 2.0 * n, h: n })
     u.edge(win, 2, 27, Area { x: n, y: h - n, w: w - 2.0 * n, h: n })
     u.edge(win, 4, 26, Area { y: n, w: n, h: h - 2.0 * n })
     u.edge(win, 8, 26, Area { x: w - n, y: n, w: n, h: h - 2.0 * n })
-    u.edge(win, 5, 29, Area { w: 14.0, h: 14.0 })
-    u.edge(win, 9, 28, Area { x: w - 14.0, w: 14.0, h: 14.0 })
-    u.edge(win, 6, 28, Area { y: h - 14.0, w: 14.0, h: 14.0 })
-    u.edge(win, 10, 29, Area { x: w - 14.0, y: h - 14.0, w: 14.0, h: 14.0 })
+    u.edge(win, 5, 29, Area { w: 18.0, h: 18.0 })
+    u.edge(win, 9, 28, Area { x: w - 18.0, w: 18.0, h: 18.0 })
+    u.edge(win, 6, 28, Area { y: h - 18.0, w: 18.0, h: 18.0 })
+    u.edge(win, 10, 29, Area { x: w - 18.0, y: h - 18.0, w: 18.0, h: 18.0 })
 }
 fn Ui.edge(mut u: Ui, win: u32, bits: u32, shape: u32, at: Area) {
     u.keyed("edge$bits")
@@ -546,12 +548,17 @@ fn Ui.edge(mut u: Ui, win: u32, bits: u32, shape: u32, at: Area) {
     u.shut()
 }
 
+/// The corner of what the window is made of, which lies right in the root. What covers the window
+/// has to keep inside it, shadows included.
+fn Ui.frame_corner(u: Ui) -> f64 { if u.nodes.len() > 1 { u.nodes[1].b.r } else { 0.0 } }
+
 /// A dialog over the whole window. Clicking beside it or Escape answers true: close it.
 pub fn Ui.dialog(mut u: Ui, title: str, message: str, w: f64, body: (mut Ui) -> ()) -> bool {
     let back = u.stack.clone()
     u.stack.truncate(1)
     u.keyed("dialog$title")
-    u.open(.Stack, Box { w: FILL, h: FILL, main: .Center, cross: .Center })
+    u.modal = u.nodes.len()
+    u.open(.Stack, Box { w: FILL, h: FILL, main: .Center, cross: .Center, r: u.frame_corner(), clip: true })
     let k = u.enter("in", 0.0, 1.0, NORMAL)
     // Not quite black, which would turn white in the dark look.
     u.look(fade(0xff01001c, 0.25 * k), 0)

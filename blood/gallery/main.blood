@@ -19,6 +19,7 @@ struct State {
 pub fn main() needs { std.sys.Host } { provide { std.Unsafe } { provide { kit.Sys } { run() } } }
 
 fn run() needs { kit.Sys, std.Unsafe } {
+    if kit.drew_pictures() { return }
     let u = kit.Ui.new("lunaria-gallery")
     let s = State {}
     let _ = u.window(kit.Window { title: "Gallery", w: 1000, h: 720 })

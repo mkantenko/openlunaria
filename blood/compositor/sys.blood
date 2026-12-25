@@ -12,6 +12,7 @@ pub extern service C {
     fn read_raw(fd: i32, buf: u64, n: u64) -> i64 = "read";
     fn write(fd: i32, buf: [u8]) -> i64 = "write";
     fn pread(fd: i32, buf: u64, n: u64, off: i64) -> i64 = "pread";
+    fn pread_into(fd: i32, @ptr mut buf: [u8], n: u64, off: i64) -> i64 = "pread";
     fn pwrite(fd: i32, buf: u64, n: u64, off: i64) -> i64 = "pwrite";
     fn fcntl(fd: i32, cmd: i32, ...arg: i32) -> i32 = "fcntl";
     fn flock(fd: i32, op: i32) -> i32 = "flock";

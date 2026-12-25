@@ -6,6 +6,8 @@ pub struct Picture { w: u64, h: u64, rgba: Vec<u8> }
 pub struct Notice {
     id: u32
     app: str = "", title: str = "", body: str = ""
+    /// The desktop entry of the sender, if it said so.
+    entry: str = ""
     /// An icon name or a file.
     icon: str = ""
     picture: Option<Picture> = .None
@@ -16,8 +18,8 @@ pub struct Notice {
     resident: bool = false
     /// Is not kept once it has been shown.
     transient: bool = false
-    /// "14:23"
-    time: str = ""
+    /// When it came.
+    hour: u64 = 0, min: u64 = 0
     /// Shown as a pop-up until then; 0 when it isn't, `NEVER` when it waits for a click.
     until: u64 = 0
 }
@@ -83,10 +85,12 @@ priv fn Session.notify(mut s: Session, m: dbus.Msg) -> u32 needs { Sys, std.Unsa
         id = s.next_notice
         s.next_notice = if id == 0xffffffff { 1 } else { id + 1 }
     }
-    let n = Notice { id, app: m.arg(0).text(), icon: m.arg(2).text(), title: m.arg(3).text().trim(), body: plain(m.arg(4).text()), actions: [], time: local_time(C.time(0), "%H:%M") }
+    let now = C.time(0)
+    let n = Notice { id, app: m.arg(0).text(), icon: m.arg(2).text(), title: m.arg(3).text().trim(), body: plain(m.arg(4).text()), actions: [], hour: std.num.parse_u64(local_time(now, "%H")) ?? 0, min: std.num.parse_u64(local_time(now, "%M")) ?? 0 }
     let words = m.arg(5).texts()
     for i in 0..words.len() / 2 { n.actions.push((words[i * 2].clone(), words[i * 2 + 1].clone())) }
     m.arg(6).each { k, v => match k {
+        "desktop-entry" => n.entry = v.text()
         "urgency" => n.urgent = v.int() == 2
         "resident" => n.resident = v.truth()
         "transient" => n.transient = v.truth()

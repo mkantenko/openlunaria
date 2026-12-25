@@ -2,7 +2,9 @@
 /// blurred backdrops have to be computed again.
 namespace lunaria
 
-struct Scene { out: u32, sc: f64, ox: f64, oy: f64, draws: Vec<Draw>, blur: bool }
+/// `own` is set while the surfaces added draw their corners themselves; their pictures are
+/// only cropped, and cut at a radius of `least`.
+struct Scene { out: u32, sc: f64, ox: f64, oy: f64, draws: Vec<Draw>, blur: bool, own: bool = false, least: f64 = 0.0 }
 
 priv fn Scene.px(s: Scene, r: RectF) -> Rect {
     let x = round_i((r.x - s.ox) * s.sc)
@@ -111,6 +113,7 @@ priv fn surfaces(c: Comp, mut p: Scene, root: u32, x: f64, y: f64, pose: Pose, a
             d.changed = shown.grow(if exact { 0 } else { 2 }).clip(dst)
         }
         if c.surfaces.items[i].solid is .Some(color) {
+            if color.a <= 0.0 { continue }
             d.kind = .Solid
             d.color = color
         } else {
@@ -121,7 +124,7 @@ priv fn surfaces(c: Comp, mut p: Scene, root: u32, x: f64, y: f64, pose: Pose, a
             d.buf = c.surfaces.items[i].buf
             texture_window(c, i, mut d)
         }
-        let r = masked(d, clip, radius)
+        let r = masked(d, clip, if p.own { p.least } else { radius })
         if !r.dst.empty() { p.draws.push(r) }
     }
 }
@@ -173,6 +176,37 @@ priv fn shadow(mut p: Scene, id: u64, body: Rect, radius: f64, sh: Shade, alpha:
 
 // ---- windows ----
 
+/// The corners Lunaria's own applications draw: kit.R_WINDOW at kit.DENSITY.
+const OWN_CORNER: i32 = 24
+/// The corner radius an application gives its own frame, 0 when it tells of none. Applications
+/// that round their corners leave them out of the area they declare opaque.
+priv fn told_corner(c: Comp, w: u32) -> i32 {
+    let i = ix(w)
+    if c.windows.items[i].server_deco { return 0 }
+    if c.windows.items[i].app_id.starts_with("lunaria-") { return OWN_CORNER }
+    region_corner(c.surfaces.items[ix(c.windows.items[i].surf)].opaque, xdg_geom(c, c.windows.items[i].xdg))
+}
+/// How far down the left edge of `frame` the region starts.
+priv fn region_corner(ops: Vec<RegionOp>, frame: Rect) -> i32 {
+    let gap = frame.h
+    let inset = frame.w
+    for op in ops { if op.add {
+        if op.r.x <= frame.x && op.r.x + op.r.w > frame.x { gap = imin(gap, op.r.y - frame.y) }
+        if op.r.y <= frame.y && op.r.y + op.r.h > frame.y { inset = imin(inset, op.r.x - frame.x) }
+    } }
+    // A corner takes about as much from the top edge as from the side. Otherwise it is something
+    // else, such as a title bar that one can see through.
+    if gap > 0 && gap <= 64 && inset > 0 && (inset - gap).abs() <= gap / 2 + 2 { gap } else { 0 }
+}
+test "a frame's corners are read from its opaque region" {
+    let frame = Rect { x: 10, y: 10, w: 200, h: 100 }
+    let cross: Vec<RegionOp> = [RegionOp { add: true, r: Rect { x: 22, y: 10, w: 176, h: 100 } }, RegionOp { add: true, r: Rect { x: 10, y: 22, w: 200, h: 76 } }]
+    assert region_corner(cross, frame) == 12
+    assert region_corner([RegionOp { add: true, r: frame }], frame) == 0
+    assert region_corner([], frame) == 0
+    assert region_corner([RegionOp { add: true, r: Rect { x: 10, y: 56, w: 200, h: 54 } }], frame) == 0
+}
+
 priv fn window(mut c: Comp, mut p: Scene, w: u32, pose: Pose, shade: bool) needs { Sys, std.Unsafe } {
     let i = ix(w)
     let s = c.windows.items[i].surf
@@ -180,7 +214,8 @@ priv fn window(mut c: Comp, mut p: Scene, w: u32, pose: Pose, shade: bool) needs
     let k = pose.show.w / pose.base.w.max(1.0)
     let body = p.px(pose.show)
     let square = c.windows.items[i].maximized || c.windows.items[i].fullscreen
-    let radius = if square { 0.0 } else { c.cfg.radius.to_f64() * k * p.sc }
+    let told = told_corner(c, w)
+    let radius = if square { 0.0 } else { (if told > 0 { told } else { c.cfg.radius }).to_f64() * k * p.sc }
     let alpha = pose.alpha
     let wants_blur = false
     for r in c.cfg.window_rules {
@@ -207,7 +242,11 @@ priv fn window(mut c: Comp, mut p: Scene, w: u32, pose: Pose, shade: bool) needs
         titlebar(mut c, mut p, w, pose, alpha)
     }
     let g = xdg_geom(c, c.windows.items[i].xdg)
+    // Lunaria's applications draw their corners. Others may only claim to, so they are cut all the same.
+    p.own = told > 0
+    p.least = if square || c.windows.items[i].app_id.starts_with("lunaria-") { 0.0 } else { c.cfg.radius.to_f64() * k * p.sc }
     surfaces(c, mut p, s, (c.windows.items[i].x - g.x).to_f64(), (c.windows.items[i].y - g.y).to_f64(), pose, alpha, body, radius)
+    p.own = false
     if c.cfg.border && !square && shade && c.focused == w {
         let n = c.cfg.border_width.to_f64() * p.sc
         p.draws.push(Draw { kind: .Ring, id: did(D_RING, w, 0), dst: body.grow(n.ceil().to_i32() + 1), alpha: alpha.to_f32(), color: c.cfg.border_color, color2: Rgba {}, clip: body, radius: radius.to_f32(), blur1: n.to_f32(), changed: Rect {} })
@@ -219,17 +258,17 @@ priv fn surface_solid(c: Comp, s: u32) -> bool {
     (c.texs.ok(t) && !c.texs.items[ix(t)].alpha) || region_covers(c.surfaces.items[i].opaque, Rect { x: 0, y: 0, w: c.surfaces.items[i].w, h: c.surfaces.items[i].h })
 }
 
-const PILL_W: f64 = 146.0
-const PILL_H: f64 = 44.0
-const PILL_MARGIN: f64 = 12.0
-const ICON: f64 = 22.0
-const ICON_STEP: f64 = 51.0
-const HOVER_R: f64 = 18.0
-const TITLE_X: f64 = 24.0
-const TITLE_PX: f64 = 22.0
+const PILL_W: f64 = 96.0
+const PILL_H: f64 = 28.0
+const PILL_MARGIN: f64 = 4.0
+const ICON: f64 = 14.0
+const ICON_STEP: f64 = 32.0
+const HOVER_R: f64 = 12.0
+const TITLE_X: f64 = 14.0
+const TITLE_PX: f64 = 15.0
 
 /// Centre of titlebar button `n`, from the frame's left edge.
-pub fn button_x(frame_w: i32, n: u32) -> f64 { frame_w.to_f64() - PILL_MARGIN - PILL_W + 11.0 + ICON / 2.0 + n.to_f64() * ICON_STEP }
+pub fn button_x(frame_w: i32, n: u32) -> f64 { frame_w.to_f64() - PILL_MARGIN - PILL_W + 9.0 + ICON / 2.0 + n.to_f64() * ICON_STEP }
 
 priv fn titlebar(mut c: Comp, mut p: Scene, w: u32, pose: Pose, alpha: f64) needs { Sys, std.Unsafe } {
     let i = ix(w)
@@ -258,7 +297,9 @@ priv fn titlebar(mut c: Comp, mut p: Scene, w: u32, pose: Pose, alpha: f64) need
         p.draws.push(picture(did(D_TITLE, w, 1), c.texs.items[ix(t)].gl, p.px(pose.map(at)), ink))
     }
     let pill = p.px(pose.map(RectF { x: pill_x, y: mid - PILL_H / 2.0, w: PILL_W, h: PILL_H }))
-    let bg = solid(did(D_TITLE, w, 2), pill, premul(1.0, 1.0, 1.0, 1.0), alpha)
+    // Pale text means a dark titlebar.
+    let night = c.cfg.title_text.r > 0.5
+    let bg = solid(did(D_TITLE, w, 2), pill, if night { premul(0.165, 0.176, 0.2, 1.0) } else { premul(1.0, 1.0, 1.0, 1.0) }, alpha)
     bg.clip = pill
     bg.radius = pill.h.to_f32() / 2.0
     p.draws.push(bg)
@@ -267,7 +308,7 @@ priv fn titlebar(mut c: Comp, mut p: Scene, w: u32, pose: Pose, alpha: f64) need
         let hot = c.hover is .Some((hw, hn)) && hw == w && hn == n
         if hot {
             let r = p.px(pose.map(RectF { x: cx - HOVER_R, y: mid - HOVER_R, w: HOVER_R * 2.0, h: HOVER_R * 2.0 }))
-            let d = solid(did(D_TITLE, w, 3 + n.to_u64()), r, if n == 2 { premul(1.0, 0.271, 0.227, 1.0) } else { premul(0.11, 0.11, 0.11, 0.1) }, alpha)
+            let d = solid(did(D_TITLE, w, 3 + n.to_u64()), r, if n == 2 { premul(1.0, 0.271, 0.227, 1.0) } else if night { premul(1.0, 1.0, 1.0, 0.14) } else { premul(0.11, 0.11, 0.11, 0.1) }, alpha)
             d.clip = r
             d.radius = r.h.to_f32() / 2.0
             p.draws.push(d)
@@ -662,6 +703,10 @@ pub fn render_output(mut c: Comp, o: u32) needs { Sys, std.Unsafe } {
     }
     for n in 0..c.outputs.items[i].chain.len() { for r in damage { add_damage(mut c.outputs.items[i].chain[n].stale, r) } }
     let todo = std.mem.replace(mut c.outputs.items[i].chain[k].stale, [])
+    let area: i64 = 0
+    for r in todo { area += r.w.to_i64() * r.h.to_i64() }
+    let percent = std.num.min(area * 100 / (w.to_i64() * h.to_i64()), 100).to_u64()
+    c.outputs.items[i].wait = period(c, o) * 2 / 5 * (100 - percent) / 100
     let v = Canvas { fbo: c.outputs.items[i].chain[k].fbo, tex: c.outputs.items[i].chain[k].tex, w: bw, h: bh, turn, out: o }
     paint(mut c, v, draws, todo, Rgba { a: 1.0 })
     c.outputs.items[i].frame_seq += 1
@@ -671,9 +716,7 @@ pub fn render_output(mut c: Comp, o: u32) needs { Sys, std.Unsafe } {
     c.outputs.items[i].prev = draws.clone()
     c.outputs.items[i].busy = true
     if c.trace {
-        let area: i64 = 0
-        for r in todo { area += r.w.to_i64() * r.h.to_i64() }
-        log("frame ${c.outputs.items[i].frame_seq}: ${draws.len()} quads, ${todo.len()} areas, ${area * 100 / (w.to_i64() * h.to_i64())}% of the screen, ${(now_ns() - now) / 1000} us")
+        log("frame ${c.outputs.items[i].frame_seq}: ${draws.len()} quads, ${todo.len()} areas, $percent% of the screen, ${(now_ns() - now) / 1000} us")
     }
     present(mut c, o, k, todo, turn)
     sent_frame(mut c, o, draws, now)
@@ -712,8 +755,9 @@ pub fn presented(mut c: Comp, o: u32, at: u64, seq: u64, flags: u32) needs { Sys
     c.outputs.items[i].busy = false
     c.outputs.items[i].last_present = at
     check_locked(mut c)
-    // Start late enough to pick up fresh client content, early enough to make the next refresh.
-    c.outputs.items[i].due = at + period(c, o) * 2 / 5
+    // Start late enough to pick up fresh client content, early enough to make the next refresh:
+    // while large areas change, the graphics card needs that time to draw.
+    c.outputs.items[i].due = at + c.outputs.items[i].wait
     let list = std.mem.replace(mut c.outputs.items[i].feedback, [])
     for f in list {
         for r in c.outputs.items[i].res.clone() { if r.cl == f.cl { ev(mut c, f, WP_PRESENTATION_FEEDBACK_E_SYNC_OUTPUT, [r.id]) } }

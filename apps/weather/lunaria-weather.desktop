@@ -2,7 +2,7 @@
 Type=Application
 Name=Weather
 Comment=Weather forecast
-Exec=lunaria-app weather
-Icon=weather-few-clouds
+Exec=lunaria-weather
+Icon=lunaria-weather
 Categories=Utility;
 StartupWMClass=lunaria-weather

@@ -1,8 +1,18 @@
 /// Pictures: loaded, scaled to their size on screen, and only then kept.
 namespace kit
 
-/// Premultiplied pixels. `from` is the hash of the path or name; `own` ones stay until they are dropped.
-pub struct Pic { w: i32, h: i32, px: Vec<u32>, from: u64 = 0, own: bool = false }
+/// Premultiplied pixels at the address `at`: `map` bytes of a mapped file, or memory of its own.
+/// `from` is the hash of the path or name; `own` ones stay until they are dropped; nothing shows
+/// through `solid` ones.
+pub struct Pic { w: i32 = 0, h: i32 = 0, at: u64 = 0, from: u64 = 0, own: bool = false, map: u64 = 0, solid: bool = false }
+fn Pic.of(w: i32, h: i32, px: [u32]) -> Pic needs { Sys } {
+    if px.is_empty() { return Pic {} }
+    let p = C.malloc(px.len() * 4)
+    let _ = C.memcpy_px(p, px, px.len() * 4)
+    Pic { w, h, at: p, solid: !px.any({ c => c >> 24 != 255 }) }
+}
+fn Ui.drop_pic(mut u: Ui, key: u64) needs { Sys } { if u.pics.remove(key) is .Some(p) { free_pic(p) } }
+fn free_pic(p: Pic) needs { Sys } { if p.map != 0 { let _ = C.munmap(p.at - HEAD, p.map) } else if p.at != 0 { C.free(p.at) } }
 /// Pixels under a name; `im` is empty when they are used exactly as they came.
 pub struct Raw { im: image.Image, version: u64, exact: bool = false }
 
@@ -17,7 +27,7 @@ pub enum Fit {
 fn load(path: str, w: i32, h: i32) -> Option<image.Image> needs { Sys } {
     let .Some(data) = read_file(path) else { return .None }
     if path.ends_with(".svg") {
-        return (try draw_svg(data, w, h)).ok()
+        return (try draw_svg(inline_css(std.text.from_utf8_lossy(data)), w, h)).ok()
     }
     (try image.decode(data, image.Caps.default())).ok()
 }
@@ -33,7 +43,7 @@ fn draw_svg(data: [u8], w: i32, h: i32) -> image.Image fails { svg.Error } {
 
 /// Scales `src` for a `w` x `h` box and answers premultiplied pixels, tinted when `tint` isn't 0,
 /// after `turns` quarter turns clockwise. Turned pictures should be square.
-pub fn prepare(src: view image.Image, w: i32, h: i32, fit: Fit, tint: u32, turns: i32) -> Option<Pic> {
+pub fn prepare(src: view image.Image, w: i32, h: i32, fit: Fit, tint: u32, turns: i32) -> Option<Pic> needs { Sys } {
     if src.w == 0 || src.h == 0 || w <= 0 || h <= 0 { return .None }
     let kx = w.to_f64() / src.w.to_f64()
     let ky = h.to_f64() / src.h.to_f64()
@@ -46,14 +56,18 @@ pub fn prepare(src: view image.Image, w: i32, h: i32, fit: Fit, tint: u32, turns
     let ox = (fw - ow) / 2
     let oy = (fh - oh) / 2
     let px: Vec<u32> = Vec.with_capacity((ow * oh).to_u64())
+    // Scaling rounds: what was solid would let a little through.
+    let from: [u8] = src.pixels
+    let solid = true
+    for i in 0..from.len() / 4 { if from[i * 4 + 3] != 255 { solid = false } }
     let b: [u8] = im.pixels
     for y in 0..oh {
         for x in 0..ow {
             let (sx, sy) = match turns & 3 { 1 => (y, oh - 1 - x), 2 => (ow - 1 - x, oh - 1 - y), 3 => (ow - 1 - y, x), _ => (x, y) }
             let i = ((iclamp(sy + oy, 0, fh - 1) * fw + iclamp(sx + ox, 0, fw - 1)) * 4).to_u64()
-            let a = b[i + 3].to_u32()
+            let a = if solid { 255u32 } else { b[i + 3].to_u32() }
             px.push(if tint != 0 { scale(premul(tint), a) } else { premul((a << 24) | (b[i].to_u32() << 16) | (b[i + 1].to_u32() << 8) | b[i + 2].to_u32()) })
         }
     }
-    .Some(Pic { w: ow, h: oh, px: move px })
+    .Some(Pic.of(ow, oh, px))
 }

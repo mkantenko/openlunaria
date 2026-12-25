@@ -1,0 +1,330 @@
+/// Settings: screens, as the compositor reports them, and sound, through pactl.
+namespace settings
+
+@derive(std.Json)
+priv struct Reported { name: str, make: str, model: str, enabled: bool, x: i32, y: i32, w: i32, h: i32, refresh: i32, scale: f64, transform: u32, modes: Vec<Vec<i32>> }
+@derive(std.Json)
+priv struct Report2 { ok: bool, outputs: Vec<Reported> }
+priv struct Display { r: Reported, side: u64 = 0 }
+pub struct Screens {
+    fd: i32 = -1
+    inbuf: Vec<u8>
+    list: Vec<Display>
+    /// The settings before a change the user hasn't confirmed, and when they come back.
+    old: str
+    until: u64 = 0
+}
+
+priv fn ring_up(path: str) -> i32 needs { app.Sys } {
+    let addr = std.bytes.Bytes.new()
+    addr.push_u16_le(1)
+    addr.push_str(path)
+    addr.push_byte(0)
+    if path.is_empty() || addr.len() > 110 { return -1 }
+    // SOCK_STREAM | SOCK_CLOEXEC
+    let fd = app.C.socket(1, 0x80001, 0)
+    if fd < 0 { return -1 }
+    if app.C.connect(fd, addr, addr.len().to_u32()) < 0 {
+        let _ = kit.C.close(fd)
+        return -1
+    }
+    // F_SETFL, O_NONBLOCK
+    let _ = kit.C.fcntl(fd, 4, 0x800)
+    fd
+}
+fn Setup.ask_screens(mut s: Setup, mut u: kit.Ui) needs { app.Sys } { s.tell_comp(mut u, "") }
+/// Sends lines of commands to the compositor, and asks how the screens are after them.
+fn Setup.tell_comp(mut s: Setup, mut u: kit.Ui, first: str) needs { app.Sys } {
+    if s.screens.fd < 0 {
+        let path = app.env("LUNARIA_SOCKET")
+        if path.is_empty() { path = "${app.env("XDG_RUNTIME_DIR")}/lunaria-${app.env("WAYLAND_DISPLAY")}.sock" }
+        s.screens.fd = ring_up(path)
+        if s.screens.fd < 0 { return }
+        u.watch(s.screens.fd, F_COMP, 1)
+    }
+    // MSG_NOSIGNAL | MSG_DONTWAIT
+    let _ = app.C.send(s.screens.fd, "$first{\"cmd\":\"outputs\"}\n", 0x4040)
+}
+fn Setup.heard_comp(mut s: Setup, mut u: kit.Ui) needs { app.Sys } {
+    let alive = kit.drain(s.screens.fd, mut s.screens.inbuf)
+    if !alive {
+        u.unwatch(s.screens.fd)
+        let _ = kit.C.close(s.screens.fd)
+        s.screens.fd = -1
+        return
+    }
+    let text = std.text.from_utf8_lossy(s.screens.inbuf)
+    if !text.ends_with("\n") { return }
+    s.screens.inbuf = []
+    for line in text.split("\n") {
+        if line.is_empty() { continue }
+        let got = try { std.json.decode<Report2>(line)? } catch { std.json.Bad { .. } => continue }
+        s.screens.list = []
+        for r in got.outputs { s.screens.list.push(Display { r: r.clone() }) }
+        for i in 1..std.num.max(s.screens.list.len(), 1) { s.screens.list[i].side = side_of(s.screens.list[0].r, s.screens.list[i].r) }
+    }
+}
+/// Size on the desktop, after scale and rotation.
+priv fn extent(r: Reported) -> (i32, i32) {
+    let w = (r.w.to_f64() / r.scale.max(0.5)).round().to_i32()
+    let h = (r.h.to_f64() / r.scale.max(0.5)).round().to_i32()
+    if r.transform % 2 == 1 { (h, w) } else { (w, h) }
+}
+/// Where `b` is from `a`: right, left, above, below.
+priv fn side_of(a: Reported, b: Reported) -> u64 {
+    let (aw, _) = extent(a)
+    let (bw, bh) = extent(b)
+    if b.x >= a.x + aw { 0 } else if b.x + bw <= a.x { 1 } else if b.y + bh <= a.y { 2 } else { 3 }
+}
+/// Writes the wishes for screen `i`, to be confirmed; every screen gets a place when there are more.
+priv fn Setup.set_screen(mut s: Setup, mut u: kit.Ui, i: u64) needs { app.Sys } {
+    if s.screens.until == 0 { s.screens.old = app.read_text(conf_path()) }
+    let r = s.screens.list[i].r.clone()
+    let at = "output ${r.name}"
+    let turns = ["normal", "90", "180", "270", "flipped", "flipped-90", "flipped-180", "flipped-270"]
+    s.set_conf(at, "mode", "\"${r.w}x${r.h}@${std.text.fmt_f64_fixed(r.refresh.to_f64() / 1000.0, 3)}\"")
+    s.set_conf(at, "scale", "${r.scale}")
+    s.set_conf(at, "transform", "\"${turns[r.transform.to_u64() % 8]}\"")
+    s.set_conf(at, "enabled", "${r.enabled}")
+    if s.screens.list.len() > 1 { s.place_screens() }
+    if !s.trouble.is_empty() { return }
+    s.screens.until = kit.now_ns() + 15000 * app.MS
+    u.timer(T_BACK, kit.now_ns() + 1000 * app.MS)
+}
+priv fn Setup.place_screens(mut s: Setup) needs { app.Sys } {
+    let (fw, fh) = extent(s.screens.list[0].r)
+    let spots: Vec<(i32, i32)> = [(0, 0)]
+    // Several on the same side stand in a row.
+    let used: Vec<i32> = [fw, 0, 0, fh]
+    for i in 1..s.screens.list.len() {
+        let (w, h) = extent(s.screens.list[i].r)
+        match s.screens.list[i].side {
+            0 => {
+                spots.push((used[0], 0))
+                used[0] += w
+            }
+            1 => {
+                used[1] -= w
+                spots.push((used[1], 0))
+            }
+            2 => {
+                used[2] -= h
+                spots.push((0, used[2]))
+            }
+            _ => {
+                spots.push((0, used[3]))
+                used[3] += h
+            }
+        }
+    }
+    for i in 0..spots.len() {
+        let (x, y) = spots[i]
+        s.set_conf("output ${s.screens.list[i].r.name}", "position", "[${x - used[1]}, ${y - used[2]}]")
+    }
+}
+fn Setup.count_back(mut s: Setup, mut u: kit.Ui) needs { app.Sys } {
+    if s.screens.until == 0 { return }
+    if kit.now_ns() < s.screens.until {
+        u.timer(T_BACK, kit.now_ns() + 1000 * app.MS)
+        return
+    }
+    s.undo_screens(mut u)
+}
+fn Setup.undo_screens(mut s: Setup, mut u: kit.Ui) needs { app.Sys } {
+    s.screens.until = 0
+    if !app.save_text(conf_path(), s.screens.old) { s.trouble = "The setting could not be saved." }
+    s.conf = s.screens.old.clone()
+    u.timer(T_SCREENS, kit.now_ns() + 600 * app.MS)
+}
+fn Setup.screen_dialogs(mut s: Setup, mut u: kit.Ui) needs { app.Sys } {
+    if s.screens.until == 0 { return }
+    let left = (s.screens.until - std.num.min(kit.now_ns(), s.screens.until)) / 1000000000 + 1
+    let pick: u64 = 0
+    if u.dialog("Keep these settings?", "The old ones come back in $left seconds.", 460.0, { mut u => pick = ends(mut u, "Go Back", "Keep", .Primary) }) { pick = 1 }
+    if pick == 1 { s.undo_screens(mut u) } else if pick == 2 {
+        s.screens.until = 0
+        u.cancel(T_BACK)
+    }
+}
+fn Setup.draw_screens(mut s: Setup, mut u: kit.Ui) needs { app.Sys } {
+    if s.screens.list.is_empty() {
+        note(mut u, if s.screens.fd < 0 { "Screens can be set up while the Lunaria desktop runs." } else { "" })
+        return
+    }
+    let many = s.screens.list.len() > 1
+    for i in 0..s.screens.list.len() {
+        let r = s.screens.list[i].r.clone()
+        let label = "${r.make} ${r.model}".replace("Unknown", "").trim().clone()
+        heading(mut u, if label.is_empty() { r.name } else { "$label (${r.name})" })
+        let changed = false
+        u.keyed("screen$i")
+        u.open_card(kit.Box { w: kit.FILL, pad: kit.pad2(15.0, 12.0), gap: 12.0 })
+        if many { part(mut u, "Use This Screen", { mut u => if u.toggle("on$i", mut s.screens.list[i].r.enabled) { changed = true } }) }
+        let sizes: Vec<(i32, i32)> = []
+        for m in r.modes { if !sizes.contains((m[0], m[1])) { sizes.push((m[0], m[1])) } }
+        if sizes.is_empty() { sizes.push((r.w, r.h)) }
+        sizes.sort_by_key({ z => 0 - z.0 * z.1 })
+        let now = sizes.find_index({ z => z == (r.w, r.h) }) ?? 0
+        let names = ["${z.0} × ${z.1}" for z in sizes]
+        part(mut u, "Resolution", { mut u => if u.choice("size$i", names, mut now, 190.0) {
+            let (w, h) = sizes[now]
+            s.screens.list[i].r.w = w
+            s.screens.list[i].r.h = h
+            s.screens.list[i].r.refresh = 0
+            for m in r.modes { if m[0] == w && m[1] == h { s.screens.list[i].r.refresh = std.num.max(s.screens.list[i].r.refresh, m[2]) } }
+            changed = true
+        } })
+        let rates: Vec<i32> = []
+        for m in r.modes { if m[0] == r.w && m[1] == r.h && !rates.contains(m[2]) { rates.push(m[2]) } }
+        rates.sort_by_key({ z => 0 - z })
+        if rates.len() > 1 {
+            let now = rates.find_index({ z => z == r.refresh }) ?? 0
+            let names = ["${std.text.fmt_f64_fixed(z.to_f64() / 1000.0, if z % 1000 == 0 { 0 } else { 2 })} Hz" for z in rates]
+            part(mut u, "Refresh Rate", { mut u => if u.choice("rate$i", names, mut now, 190.0) {
+                s.screens.list[i].r.refresh = rates[now]
+                changed = true
+            } })
+        }
+        // None that leaves too little room for a window, this one with its "Go Back" included.
+        let (long, short) = (std.num.max(r.w, r.h).to_f64(), std.num.min(r.w, r.h).to_f64())
+        let scales: Vec<f64> = [z for z in [1.0f64, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0] if z == 1.0 || long / z >= 800.0 && short / z >= 450.0]
+        if !scales.contains(r.scale) { scales.push(r.scale) }
+        scales.sort_by_key({ z => (z * 1000.0).to_i64() })
+        let now = scales.find_index({ z => z == r.scale }) ?? 0
+        let names = ["${(z * 100.0).round().to_i64()}%" for z in scales]
+        part(mut u, "Size of Everything", { mut u => if u.choice("scale$i", names, mut now, 190.0) {
+            s.screens.list[i].r.scale = scales[now]
+            changed = true
+        } })
+        let now = r.transform.to_u64() % 4
+        part(mut u, "Rotation", { mut u => if u.choice("turn$i", ["Not rotated", "Quarter turn", "Upside down", "Three quarters"], mut now, 190.0) {
+            s.screens.list[i].r.transform = now.to_u32()
+            changed = true
+        } })
+        if i > 0 {
+            let first = s.screens.list[0].r.name.clone()
+            let now = s.screens.list[i].side
+            part(mut u, "Place", { mut u => if u.choice("side$i", ["Right of $first", "Left of $first", "Above $first", "Below $first"], mut now, 190.0) {
+                s.screens.list[i].side = now
+                changed = true
+            } })
+        }
+        u.shut()
+        // The last screen stays on.
+        if !s.screens.list.any({ d => d.r.enabled }) {
+            s.screens.list[i].r.enabled = true
+            changed = false
+        }
+        if changed { s.set_screen(mut u, i) }
+    }
+}
+/// A setting inside a card.
+priv fn part(mut u: kit.Ui, text: str, body: (mut kit.Ui) -> ()) {
+    u.keyed("part$text")
+    u.open(.Row, kit.Box { w: kit.FILL, min_h: 40.0, cross: .Center })
+    u.text(text, kit.Font { w: kit.FILL })
+    body(mut u)
+    u.shut()
+}
+
+// ---- sound ----
+
+@derive(std.Json)
+priv struct PaInfo { default_sink_name: str = "", default_source_name: str = "" }
+struct Port { name: str, label: str, volume: f64, muted: bool }
+pub struct Audio {
+    outs: Vec<Port>
+    ins: Vec<Port>
+    out: str = ""
+    into: str = ""
+    known: bool = false
+    /// A change came while asking.
+    stale: bool = false
+    /// Waits until the last one is done, so that dragging doesn't start dozens of programs.
+    next: Vec<str> = []
+}
+fn Setup.enter_sound(mut s: Setup, mut u: kit.Ui) needs { app.Sys, std.Unsafe } {
+    s.ask_sound(mut u)
+    if !s.running(.SoundWatch) { s.run(mut u, .SoundWatch, ["pactl", "subscribe"]) }
+}
+fn Setup.ask_sound(mut s: Setup, mut u: kit.Ui) needs { app.Sys, std.Unsafe } {
+    if !s.audio.next.is_empty() && !s.running(.SoundSet) {
+        let argv = std.mem.replace(mut s.audio.next, [])
+        s.run(mut u, .SoundSet, argv)
+        return
+    }
+    if s.running(.Sound) { s.audio.stale = true } else { s.run(mut u, .Sound, ["sh", "-c", "export LC_ALL=C.UTF-8; pactl --format=json info && echo && pactl --format=json list sinks && echo && pactl --format=json list sources"]) }
+}
+priv fn Setup.pactl(mut s: Setup, mut u: kit.Ui, args: Vec<str>) needs { app.Sys, std.Unsafe } {
+    let argv: Vec<str> = ["pactl"]
+    for a in args { argv.push(a.clone()) }
+    if s.running(.SoundSet) { s.audio.next = move argv } else { s.run(mut u, .SoundSet, argv) }
+}
+priv fn ports(line: str) -> Vec<Port> {
+    let out: Vec<Port> = []
+    try {
+        let j = std.json.Cursor.new(line)
+        while j.next_elem()? is .Some(e) {
+            let p = Port { name: e.str_or("name", "")?, label: e.str_or("description", "")?, volume: 0.0, muted: e.field("mute")?.decode<bool>()? }
+            // {"front-left":{"value":65536,"value_percent":"100%",..},..}; the loudest counts.
+            for (_, v) in e.field("volume")?.decode<Map<str, Loud>>()?.entries() { p.volume = p.volume.max(v.value.to_f64() / 65536.0) }
+            // What an output plays can be recorded too, which nobody means by an input.
+            if !p.name.ends_with(".monitor") { out.push(move p) }
+        }
+    } catch { std.json.Bad { .. } => out = [] }
+    out
+}
+@derive(std.Json)
+priv struct Loud { value: i64 = 0 }
+fn Setup.sound_came(mut s: Setup, mut u: kit.Ui, text: str) needs { app.Sys, std.Unsafe } {
+    s.audio.known = true
+    let lines = [l.clone() for l in text.split("\n") if !l.trim().is_empty()]
+    // Not while the user is moving a slider: the news are older than that.
+    if lines.len() >= 3 && !s.running(.SoundSet) && s.audio.next.is_empty() {
+        let info = try { std.json.decode<PaInfo>(lines[0])? } catch { std.json.Bad { .. } => PaInfo {} }
+        s.audio.out = info.default_sink_name.clone()
+        s.audio.into = info.default_source_name.clone()
+        s.audio.outs = ports(lines[1])
+        s.audio.ins = ports(lines[2])
+    }
+    if s.audio.stale {
+        s.audio.stale = false
+        s.ask_sound(mut u)
+    }
+}
+fn Setup.draw_sound(mut s: Setup, mut u: kit.Ui) needs { app.Sys, std.Unsafe } {
+    if s.audio.outs.is_empty() && s.audio.ins.is_empty() {
+        if s.audio.known { note(mut u, "There is no sound device, or the sound service isn’t running.") }
+        return
+    }
+    for speak in [true, false] {
+        let list = if speak { s.audio.outs.clone() } else { s.audio.ins.clone() }
+        heading(mut u, if speak { "Output" } else { "Input" })
+        if list.is_empty() {
+            note(mut u, if speak { "No speakers or headphones" } else { "No microphone" })
+            continue
+        }
+        let now = list.find_index({ p => p.name == (if speak { s.audio.out } else { s.audio.into }) }) ?? 0
+        let names = [p.label.clone() for p in list]
+        let kind = if speak { "sink" } else { "source" }
+        u.line(if speak { "Speaker" } else { "Microphone" }, "", if speak { "material-symbols-headphones-rounded" } else { "mingcute-mic-fill" }, { mut u =>
+            if u.choice("device", names, mut now, 360.0) {
+                if speak { s.audio.out = list[now].name.clone() } else { s.audio.into = list[now].name.clone() }
+                s.pactl(mut u, ["set-default-$kind", list[now].name.clone()])
+            }
+        })
+        let volume = list[now].volume
+        let muted = list[now].muted
+        u.line(if speak { "Volume" } else { "Sensitivity" }, "", if speak { "gravity-ui-volume-fill" } else { "gravity-ui-volume-low-fill" }, { mut u =>
+            if u.slider("volume", mut volume, 260.0) {
+                if speak { s.audio.outs[now].volume = volume } else { s.audio.ins[now].volume = volume }
+                s.pactl(mut u, ["set-$kind-volume", list[now].name.clone(), "${(volume * 100.0).round().to_i64()}%"])
+            }
+            u.text("${(volume * 100.0).round().to_i64()}%", kit.Font { w: 54.0, align: .End })
+        })
+        if switch(mut u, if speak { "Mute" } else { "Mute Microphone" }, "", "volume-mute", mut muted) {
+            if speak { s.audio.outs[now].muted = muted } else { s.audio.ins[now].muted = muted }
+            s.pactl(mut u, ["set-$kind-mute", list[now].name.clone(), if muted { "1" } else { "0" }])
+        }
+    }
+}

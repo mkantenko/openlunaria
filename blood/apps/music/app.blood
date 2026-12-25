@@ -1,0 +1,570 @@
+/// Music: a card with what plays, and a queue behind it.
+namespace music
+
+@derive(std.Json)
+struct Track { path: str, title: str, artist: str, album: str = "" }
+@derive(std.Json)
+struct Shelf {
+    tracks: Vec<Track>
+    now: u64
+    /// Seconds into it, and how long it is.
+    at: f64
+    length: f64
+    /// 0 stops after the last track, 1 starts over, 2 repeats the track.
+    again: u32
+    mixed: bool
+}
+
+struct Music {
+    s: Shelf
+    mpv: Mpv
+    /// mpv has the current track. Not so at the start, until it is played.
+    loaded: bool = false
+    bus: dbus.Conn
+    playing: bool = false
+    ticks: u32 = 0
+    cover: str = ""
+    /// The picture in the track, on its way to a file.
+    drawing: kit.Child = kit.Child {}
+    draws: str = ""
+    /// What was played, for going back, and which of them count as heard while mixing.
+    past: Vec<u64>
+    heard: Set<u64>
+    /// Where the knob is while it is dragged; -1 otherwise.
+    held: f64 = -1.0
+    /// Tracks in a row that didn't play.
+    bad: u64 = 0
+    trouble: str = ""
+    small: bool = false
+    queue: bool = false
+    menu: u64 = 0
+    choosing: kit.Child = kit.Child {}
+    chosen: Vec<u8>
+    done: bool = false
+    win: u32 = 0
+}
+priv const T_SONG: u32 = 1
+priv const F_MPV: u32 = 1
+priv const F_BUS: u32 = 2
+priv const F_CHOOSE: u32 = 3
+priv const F_COVER: u32 = 4
+priv const WIDE: i32 = 573
+priv const TALL: i32 = 366
+priv const PLAY: u32 = 0xfffe9393
+priv const BUTTON_INK: u32 = 0xff30353b
+priv const FAINT: u32 = 0xb3000000
+
+fn music(args: Vec<str>) needs { app.Sys, dbus.C, std.Unsafe } {
+    let paths = [app.path_of(args[i]) for i in 0..args.len()]
+    paths.retain({ p => !p.is_empty() })
+    if hand_over(paths) { return }
+    let s = Shelf { tracks: [], now: 0, at: 0.0, length: 0.0, again: 0, mixed: false }
+    try { s = std.json.decode<Shelf>(app.read_text(shelf_at()))? } catch { std.json.Bad { .. } => kit.log("music: starting with an empty queue") }
+    s.tracks.retain({ t => app.exists(t.path) })
+    if s.now >= s.tracks.len() {
+        s.now = 0
+        s.at = 0.0
+    }
+    let u = kit.Ui.new("lunaria-music")
+    let m = Music { s: move s, mpv: Mpv { got: [] }, bus: dbus.Conn.none(), past: [], heard: Set.new(), chosen: [] }
+    m.win = u.window(kit.Window { title: "Music", w: WIDE, h: TALL, min_w: WIDE, min_h: TALL, max_w: WIDE, max_h: TALL })
+    m.join_bus()
+    if !paths.is_empty() { m.open(mut u, paths) } else if !m.s.tracks.is_empty() {
+        // Only shown; mpv starts when it is played.
+        m.mpv.place = m.s.at
+        m.show_cover(mut u)
+    }
+    while !m.done {
+        if m.bus.fd >= 0 { u.watch(m.bus.fd, F_BUS, if m.bus.flush() { 3 } else { 1 }) }
+        match move u.next() {
+            .Draw { .. } => m.draw(mut u)
+            .Timer { .. } => {
+                // Twice a second; mpv's own clock is asked now and then.
+                if m.playing {
+                    m.ticks += 1
+                    if m.ticks % 20 == 0 { m.mpv.ask_place() }
+                    u.redraw(m.win)
+                }
+            }
+            .Fd { tag, .. } => match tag {
+                F_COVER => m.cover_done(mut u)
+                F_MPV => m.listen(mut u)
+                F_BUS => {
+                    let fd = m.bus.fd
+                    m.called(mut u)
+                    if m.bus.fd < 0 { u.unwatch(fd) }
+                }
+                _ => m.picked_files(mut u)
+            }
+            .Close { .. } | .Quit => m.done = true
+            _ => {}
+        }
+    }
+    m.keep()
+    m.mpv.halt()
+    let _ = m.bus.flush()
+}
+priv fn shelf_at() -> str needs { std.sys.Env } { "${app.own_dir("DATA")}/music.json" }
+priv fn Music.keep(mut m: Music) needs { app.Sys } {
+    m.s.at = m.at()
+    m.s.length = m.length()
+    let _ = app.save_text(shelf_at(), std.json.encode(m.s))
+}
+fn Music.at(m: Music) -> f64 needs { app.Sys } { if m.s.tracks.is_empty() { 0.0 } else { m.mpv.at() } }
+
+fn Music.length(m: Music) -> f64 { if m.s.tracks.is_empty() { 0.0 } else if m.loaded { m.mpv.length } else { m.s.length } }
+
+// ---- playing ----
+
+/// Hands the current track to the player.
+priv fn Music.load(mut m: Music, mut u: kit.Ui, play: bool, from: f64) needs { app.Sys, dbus.C, std.Unsafe } {
+    let running = m.mpv.fd >= 0
+    m.mpv.load(m.s.tracks[m.s.now].path, from)
+    if m.mpv.fd < 0 {
+        m.playing = false
+        m.trouble = "Music needs mpv to play"
+        return
+    }
+    if !running { u.watch(m.mpv.fd, F_MPV, 1) }
+    m.trouble = ""
+    m.loaded = true
+    m.playing = play
+    m.mpv.run(play)
+    m.heard.insert(m.s.now)
+    m.show_cover(mut u)
+    u.title(m.win, "${m.s.tracks[m.s.now].title} — Music")
+    m.announce(["Metadata", "PlaybackStatus", "CanGoNext", "CanGoPrevious", "CanPlay", "CanPause", "CanSeek"])
+}
+fn Music.run(mut m: Music, mut u: kit.Ui, on: bool) needs { app.Sys, dbus.C, std.Unsafe } {
+    if m.s.tracks.is_empty() { return }
+    m.bad = 0
+    if on && !m.loaded { m.load(mut u, true, m.at()) } else {
+        m.playing = on && m.mpv.fd >= 0
+        m.mpv.run(on)
+        m.announce(["PlaybackStatus"])
+    }
+    if !on { m.keep() }
+    u.redraw(m.win)
+}
+/// Moves within the track, in seconds.
+fn Music.go(mut m: Music, mut u: kit.Ui, to: f64) needs { app.Sys, dbus.C, std.Unsafe } {
+    let at = to.max(0.0).min(m.length())
+    if m.loaded { m.mpv.seek(at) } else { m.mpv.place = at }
+    m.announce_place()
+    u.redraw(m.win)
+}
+fn Music.switch(mut m: Music, mut u: kit.Ui, i: u64, play: bool) needs { app.Sys, dbus.C, std.Unsafe } {
+    if i >= m.s.tracks.len() { return }
+    if i != m.s.now { m.past.push(m.s.now) }
+    m.s.now = i
+    m.load(mut u, play, 0.0)
+    u.redraw(m.win)
+}
+fn Music.next(mut m: Music, mut u: kit.Ui) needs { app.Sys, dbus.C, std.Unsafe } { if !m.s.tracks.is_empty() { m.switch(mut u, m.following(true) ?? 0, m.playing) } }
+/// The track after this one; `.None` after the last, unless they go round.
+priv fn Music.following(mut m: Music, round: bool) -> Option<u64> needs { app.Sys } {
+    let n = m.s.tracks.len()
+    if !m.s.mixed { return if m.s.now + 1 < n { .Some(m.s.now + 1) } else if round { .Some(0) } else { .None } }
+    let left = [i for i in 0..n if !m.heard.contains(i)]
+    if left.is_empty() {
+        if !round { return .None }
+        m.heard = Set.new()
+        left = [i for i in 0..n if i != m.s.now || n == 1]
+    }
+    .Some(left[kit.now_ns() / 1000 % left.len()])
+}
+/// Back to the start, or to the track before when it has only just begun.
+fn Music.back(mut m: Music, mut u: kit.Ui) needs { app.Sys, dbus.C, std.Unsafe } {
+    if m.s.tracks.is_empty() { return }
+    if m.at() > 3.0 {
+        m.go(mut u, 0.0)
+        return
+    }
+    let to = (try m.past.pop()).ok() ?? if m.s.now > 0 { m.s.now - 1 } else { m.s.tracks.len() - 1 }
+    if to < m.s.tracks.len() { m.s.now = to }
+    m.load(mut u, m.playing, 0.0)
+    u.redraw(m.win)
+}
+fn Music.mix(mut m: Music, on: bool) needs { app.Sys, dbus.C, std.Unsafe } {
+    m.s.mixed = on
+    m.heard = Set.new()
+    m.heard.insert(m.s.now)
+    m.announce(["Shuffle"])
+}
+fn Music.repeat(mut m: Music, how: u32) needs { app.Sys, dbus.C, std.Unsafe } {
+    m.s.again = how
+    m.announce(["LoopStatus"])
+}
+priv fn Music.listen(mut m: Music, mut u: kit.Ui) needs { app.Sys, dbus.C, std.Unsafe } {
+    let said = Said {}
+    let fd = m.mpv.fd
+    for news in m.mpv.hear(mut said) { match news {
+        .Moved => {
+            m.bad = 0
+            m.announce_place()
+        }
+        .Ended => if m.s.again == 2 { m.load(mut u, true, 0.0) } else if m.following(m.s.again == 1) is .Some(i) { m.switch(mut u, i, true) } else {
+            m.s.now = 0
+            m.heard = Set.new()
+            m.load(mut u, false, 0.0)
+        }
+        .Failed(why) => {
+            if m.s.tracks.get_cloned(m.s.now) is .Some(t) { kit.log("music: ${t.path}: $why") }
+            m.bad += 1
+            // One broken file is passed over; when none plays, stop trying.
+            let deaf = why.contains("audio output")
+            let to = m.following(m.s.again == 1)
+            if !deaf && m.playing && m.bad < m.s.tracks.len() && to is .Some(i) { m.switch(mut u, i, true) } else {
+                m.playing = false
+                m.loaded = false
+                m.trouble = if deaf { "There is no sound output" } else { "This can't be played" }
+                m.announce(["PlaybackStatus"])
+            }
+        }
+        .Tags => m.learn(mut u, said)
+        .Length => m.announce(["Metadata"])
+        .Gone => {
+            u.unwatch(fd)
+            m.playing = false
+            m.loaded = false
+            m.announce(["PlaybackStatus"])
+        }
+    } }
+    u.redraw(m.win)
+}
+/// Takes over what the file says about itself.
+priv fn Music.learn(mut m: Music, mut u: kit.Ui, a: Said) needs { app.Sys, dbus.C, std.Unsafe } {
+    if m.s.tracks.is_empty() || !m.loaded { return }
+    let i = m.s.now
+    if !a.title.is_empty() { m.s.tracks[i].title = a.title.clone() }
+    if !a.artist.is_empty() { m.s.tracks[i].artist = a.artist.clone() }
+    if !a.album.is_empty() { m.s.tracks[i].album = a.album.clone() }
+    u.title(m.win, "${m.s.tracks[i].title} — Music")
+    m.announce(["Metadata"])
+}
+/// Shows the picture inside the track, or else one next to it.
+priv fn Music.show_cover(mut m: Music, mut u: kit.Ui) needs { app.Sys, std.Unsafe } {
+    let path = m.s.tracks[m.s.now].path.clone()
+    let to = "${cover_dir()}/${std.enc.hex_str(std.crypto.md5(path))}.jpg"
+    if app.exists(to) {
+        m.cover = to
+        return
+    }
+    m.cover = beside(path)
+    // One at a time; the next is started when this one is done.
+    if m.drawing.pid != 0 { return }
+    try { std.sys.Fs.make_dir_all(cover_dir())? } catch { std.sys.IoError { .. } => {
+        kit.log("music: can't make ${cover_dir()}")
+        return
+    } }
+    m.draws = path.clone()
+    m.drawing = kit.start(["ffmpeg", "-v", "quiet", "-y", "-i", "file:$path", "-an", "-map", "0:v:0", "-frames:v", "1", "-vf", "scale='min(600,iw)':-2", "-q:v", "3", "-pix_fmt", "yuvj420p", "-f", "image2", "-update", "1", "$to.new"], [])
+    if m.drawing.pid != 0 { u.watch(m.drawing.out, F_COVER, 1) }
+}
+priv fn Music.cover_done(mut m: Music, mut u: kit.Ui) needs { app.Sys, dbus.C, std.Unsafe } {
+    let nothing: Vec<u8> = []
+    if kit.drain(m.drawing.out, mut nothing) { return }
+    u.unwatch(m.drawing.out)
+    let ok = kit.finish(m.drawing) == 0
+    m.drawing = kit.Child {}
+    let to = "${cover_dir()}/${std.enc.hex_str(std.crypto.md5(m.draws))}.jpg"
+    if ok { try { std.sys.Fs.rename("$to.new", to)? } catch { std.sys.IoError { .. } => ok = false } }
+    if m.s.tracks.is_empty() { return }
+    if m.s.tracks[m.s.now].path != m.draws { m.show_cover(mut u) } else if ok {
+        m.cover = to
+        m.announce(["Metadata"])
+        u.redraw(m.win)
+    }
+}
+priv fn cover_dir() -> str needs { std.sys.Env } {
+    let base = app.env("XDG_CACHE_HOME")
+    if base.is_empty() { base = "${app.env("HOME")}/.cache" }
+    "$base/lunaria/covers"
+}
+/// The picture many albums keep next to their tracks.
+priv fn beside(path: str) -> str needs { app.Sys } {
+    let dir = app.folder_of(path)
+    for name in ["cover.jpg", "cover.png", "folder.jpg", "Folder.jpg", "Cover.jpg", "front.jpg"] { if app.exists("$dir/$name") { return "$dir/$name" } }
+    ""
+}
+
+// ---- the queue ----
+
+/// Plays files and folders in place of the queue. A single file brings the rest of its folder along.
+fn Music.open(mut m: Music, mut u: kit.Ui, paths: Vec<str>) needs { app.Sys, dbus.C, std.Unsafe } {
+    let first = ""
+    let list: Vec<Track> = []
+    if paths.len() == 1 && !(app.entry(paths[0]).kind is .Folder) {
+        first = paths[0].clone()
+        list = tracks_in([app.folder_of(first)], 0)
+        if !list.any({ t => t.path == first }) { list = [track_of(first)] }
+    } else { list = tracks_in(paths, 4) }
+    if list.is_empty() { return }
+    m.s.now = list.find_index({ t => t.path == first }) ?? 0
+    m.s.tracks = move list
+    m.past = []
+    m.heard = Set.new()
+    m.bad = 0
+    if first.is_empty() && m.s.mixed { m.s.now = m.following(true) ?? 0 }
+    m.load(mut u, true, 0.0)
+    m.keep()
+    u.redraw(m.win)
+}
+priv fn Music.add(mut m: Music, mut u: kit.Ui, paths: Vec<str>) needs { app.Sys, dbus.C, std.Unsafe } {
+    if m.s.tracks.is_empty() {
+        m.open(mut u, paths)
+        return
+    }
+    for t in tracks_in(paths, 4) { m.s.tracks.push(t.clone()) }
+    m.keep()
+    u.redraw(m.win)
+}
+priv fn track_of(path: str) -> Track {
+    let name = app.name_of(path)
+    let at = std.text.rfind(name, ".") ?? 0
+    Track { path: path.clone(), title: if at > 0 { name[0..at].clone() } else { name }, artist: "" }
+}
+/// The music among `paths`, and in folders down to `deep` more levels; at most 5000 tracks.
+priv fn tracks_in(paths: Vec<str>, deep: u32) -> Vec<Track> needs { app.Sys, std.Unsafe } {
+    let out: Vec<Track> = []
+    for p in paths {
+        let e = app.entry(p)
+        if e.kind is .Audio { out.push(track_of(p)) } else if e.kind is .Folder {
+            let all = app.read_folder(p, false) ?? []
+            app.arrange(mut all, .Name, false)
+            for x in all {
+                if x.kind is .Audio { out.push(track_of(x.path)) } else if x.kind is .Folder && deep > 0 { for t in tracks_in([x.path.clone()], deep - 1) { out.push(t.clone()) } }
+                if out.len() >= 5000 { return out }
+            }
+        }
+    }
+    out
+}
+priv fn Music.drop_track(mut m: Music, mut u: kit.Ui, i: u64) needs { app.Sys, dbus.C, std.Unsafe } {
+    if i >= m.s.tracks.len() { return }
+    let was = m.s.now
+    let _ = try m.s.tracks.remove(i)
+    m.past = []
+    m.heard = Set.new()
+    if m.s.tracks.is_empty() {
+        m.empty_queue(mut u)
+        return
+    }
+    if i < was { m.s.now = was - 1 } else if i == was {
+        if m.s.now >= m.s.tracks.len() { m.s.now = 0 }
+        m.load(mut u, m.playing, 0.0)
+    }
+    m.keep()
+}
+priv fn Music.empty_queue(mut m: Music, mut u: kit.Ui) needs { app.Sys, dbus.C, std.Unsafe } {
+    m.mpv.halt()
+    m.loaded = false
+    m.s.tracks = []
+    m.s.now = 0
+    m.past = []
+    m.playing = false
+    m.cover = ""
+    m.keep()
+    m.announce(["Metadata", "PlaybackStatus", "CanGoNext", "CanGoPrevious", "CanPlay", "CanPause", "CanSeek"])
+    u.title(m.win, "Music")
+}
+priv fn Music.choose(mut m: Music, mut u: kit.Ui) needs { app.Sys, std.Unsafe } {
+    if m.choosing.pid != 0 { return }
+    m.choosing = kit.start([app.program("files"), "--pick=audio"], [])
+    if m.choosing.pid != 0 { u.watch(m.choosing.out, F_CHOOSE, 1) }
+}
+priv fn Music.picked_files(mut m: Music, mut u: kit.Ui) needs { app.Sys, dbus.C, std.Unsafe } {
+    if kit.drain(m.choosing.out, mut m.chosen) { return }
+    u.unwatch(m.choosing.out)
+    let _ = kit.finish(m.choosing)
+    m.choosing = kit.Child {}
+    let list = app.paths_in(std.text.from_utf8_lossy(m.chosen))
+    m.chosen = []
+    if !list.is_empty() { m.open(mut u, list) }
+}
+
+// ---- the window ----
+
+priv fn minutes(s: f64) -> str {
+    let n = s.max(0.0).to_u64()
+    let (h, min, sec) = (n / 3600, n / 60 % 60, n % 60)
+    let tail = if sec < 10 { "0$sec" } else { "$sec" }
+    if h > 0 { "$h:${if min < 10 { "0" } else { "" }}$min:$tail" } else { "$min:$tail" }
+}
+priv fn Music.shrink(mut m: Music, mut u: kit.Ui) {
+    m.small = !m.small
+    m.queue = false
+    if m.small { u.resize(m.win, 372, 96) } else { u.resize(m.win, WIDE, TALL) }
+}
+priv fn Music.draw(mut m: Music, mut u: kit.Ui) needs { app.Sys, dbus.C, std.Unsafe } {
+    if m.playing { u.timer(T_SONG, u.now + 500 * app.MS) }
+    let i = u.picked("track")
+    if i == 0 { m.switch(mut u, m.menu, true) } else if i == 1 { m.drop_track(mut u, m.menu) } else if i == 3 { m.empty_queue(mut u) }
+    if m.small { m.draw_small(mut u) } else {
+        u.window_frame({ mut u => u.panel({ mut u =>
+            let d = u.drops(kit.FILES)
+            if d.done { m.add(mut u, app.paths_in(d.text)) }
+            m.bar(mut u)
+            m.card(mut u)
+            if d.over { u.draw_rect(kit.Area { w: u.place().w, h: u.place().h }, kit.R_PANEL, 0x22007fff, 0x22007fff) }
+        }) })
+        if m.queue { m.queue_dialog(mut u) }
+    }
+    if !m.queue { m.keys(mut u) }
+}
+priv fn Music.keys(mut m: Music, mut u: kit.Ui) needs { app.Sys, dbus.C, std.Unsafe } {
+    if !(u.input.act is .Key) { return }
+    if u.pressed(' ', false) { m.run(mut u, !m.playing) }
+    if u.pressed(kit.KEY_LEFT, false) { m.go(mut u, m.at() - 5.0) }
+    if u.pressed(kit.KEY_RIGHT, false) { m.go(mut u, m.at() + 5.0) }
+    if u.pressed(kit.KEY_LEFT, true) { m.back(mut u) }
+    if u.pressed(kit.KEY_RIGHT, true) { m.next(mut u) }
+    if u.pressed('o', true) { m.choose(mut u) }
+    if u.pressed('m', false) { m.shrink(mut u) }
+}
+priv fn Music.bar(mut m: Music, mut u: kit.Ui) needs { app.Sys, dbus.C, std.Unsafe } {
+    u.title_bar({ mut u =>
+        u.pill({ mut u =>
+            if u.icon_button("fa7-solid-file-import", 21.0) { m.choose(mut u) }
+            if u.icon_button("carbon-shrink-screen-filled", 21.0) { m.shrink(mut u) }
+        })
+        u.bar_title("Music", .Center)
+    })
+}
+priv fn Music.art(m: Music, mut u: kit.Ui, size: f64, r: f64) {
+    if m.cover.is_empty() {
+        u.stack_of(kit.Box { w: size, h: size, r, bg: 0xffe9edf2, bg2: 0xffd5dbe3, main: .Center, cross: .Center }, { mut u => u.image("${u.assets()}/apps/files/audio.png", kit.Box { w: size * 0.62, h: size * 0.62 }, .Contain, 0) })
+    } else { u.image(m.cover, kit.Box { w: size, h: size, r }, .Cover, 0) }
+}
+/// Who a track is by; what it is part of when that isn't known.
+priv fn by(t: Track) -> str { if !t.artist.is_empty() { t.artist.clone() } else if !t.album.is_empty() { t.album.clone() } else { app.name_of(app.folder_of(t.path)) } }
+priv fn Music.now(m: Music) -> Track { m.s.tracks.get_cloned(m.s.now) ?? Track { path: "", title: "Nothing to play", artist: "" } }
+priv fn Music.card(mut m: Music, mut u: kit.Ui) needs { app.Sys, dbus.C, std.Unsafe } {
+    let t = m.now()
+    let none = t.path.is_empty()
+    u.col(kit.Box { w: kit.FILL, h: kit.FILL, pad: kit.Pad { l: 14.0, t: 14.0, r: 14.0 } }, { mut u =>
+        u.row(kit.Box { w: kit.FILL, h: 136.0, gap: 22.0, cross: .Center }, { mut u =>
+            m.art(mut u, 136.0, 15.0)
+            u.col(kit.Box { w: kit.FILL, gap: 5.0 }, { mut u =>
+                let about = if none { "Drop music here, or choose some" } else if !m.trouble.is_empty() { m.trouble.clone() } else { by(t) }
+                u.text(about, kit.Font { size: 20.0, color: FAINT, w: kit.FILL })
+                u.text(t.title, kit.Font { size: 32.0, weight: 800, color: 0xff373131, w: kit.FILL, lines: 2, line: 38.0 })
+                u.keyed("source")
+                u.open(.Row, kit.Box { h: 30.0, gap: 5.0, cross: .Center, r: 8.0 })
+                let k = u.touch_as(true, false)
+                if k.clicked { if none { m.choose(mut u) } else { m.show_source() } }
+                u.dim(if k.hover { 1.0 } else { 0.7 })
+                u.icon("material-symbols-folder-outline-rounded", 22.0, kit.BLACK)
+                u.text(if none { "Choose music" } else { "View file source" }, kit.Font { size: 20.0, color: kit.BLACK })
+                u.shut()
+            })
+        })
+        let all = m.length()
+        let at = if m.held >= 0.0 { m.held * all } else { m.at() }
+        u.space(kit.Box { h: 18.0 })
+        u.row(kit.Box { w: kit.FILL, h: 22.0, main: .Between }, { mut u => for s in [at, all] { u.text(minutes(s), kit.Font { size: 16.0, color: FAINT }) } })
+        u.space(kit.Box { h: 4.0 })
+        m.slide(mut u, at, all)
+        u.space(kit.Box { h: 12.0 })
+        u.row(kit.Box { w: kit.FILL, h: 44.0, cross: .Center }, { mut u =>
+            u.row(kit.Box { w: 100.0 }, { mut u =>
+                if u.icon_button_in("music-shuffle", 22.0, m.s.mixed) { m.mix(!m.s.mixed) }
+                if u.icon_button_in(if m.s.again == 2 { "music-repeat-one" } else { "music-repeat" }, 22.0, m.s.again > 0) { m.repeat((m.s.again + 1) % 3) }
+            })
+            u.spring()
+            u.row(kit.Box { gap: 14.0, cross: .Center }, { mut u =>
+                if song_button(mut u, "back", "solar-skip-next-bold", 30.0, BUTTON_INK, 2) { m.back(mut u) }
+                if song_button(mut u, "play", if m.playing { "material-symbols-pause-rounded" } else { "solar-play-bold" }, if m.playing { 34.0 } else { 28.0 }, PLAY, 0) { m.run(mut u, !m.playing) }
+                if song_button(mut u, "next", "solar-skip-next-bold", 30.0, BUTTON_INK, 0) { m.next(mut u) }
+            })
+            u.spring()
+            u.row(kit.Box { w: 100.0, main: .End }, { mut u => if u.icon_button("music-queue", 22.0) { m.queue = true } })
+        })
+    })
+}
+/// The slider; the track only jumps once it is let go.
+priv fn Music.slide(mut m: Music, mut u: kit.Ui, at: f64, all: f64) needs { app.Sys, dbus.C, std.Unsafe } {
+    let v = if all > 0.0 { (at / all).clamp(0.0, 1.0) } else { 0.0 }
+    let moved = u.slider("where", mut v, kit.FILL)
+    if moved && all > 0.0 {
+        m.held = v
+        if u.active == 0 {
+            m.held = -1.0
+            m.go(mut u, v * all)
+        }
+    } else if m.held >= 0.0 && u.active == 0 {
+        m.go(mut u, m.held * all)
+        m.held = -1.0
+    }
+}
+priv fn song_button(mut u: kit.Ui, key: str, icon: str, size: f64, color: u32, turns: i32) -> bool {
+    u.keyed(key)
+    u.open(.Row, kit.Box { w: 44.0, h: 44.0, r: 22.0, main: .Center, cross: .Center })
+    let t = u.touch_as(true, false)
+    u.look(kit.fade(kit.BLACK, u.ease("on", if t.down { 0.1 } else if t.hover { 0.05 } else { 0.0 }, kit.FAST)), 0)
+    if t.focus && u.ring { u.outline(kit.FOCUS, 2.0) }
+    u.icon_turned(icon, size, color, turns)
+    u.shut()
+    t.clicked
+}
+/// The folder of the track, with it selected.
+priv fn Music.show_source(m: Music) needs { app.Sys, std.Unsafe } {
+    kit.launch([app.program("files"), m.now().path.clone()], "")
+}
+priv fn Music.draw_small(mut m: Music, mut u: kit.Ui) needs { app.Sys, dbus.C, std.Unsafe } {
+    let t = m.now()
+    u.window_frame({ mut u => u.panel({ mut u => u.stack_of(kit.Box { w: kit.FILL, h: kit.FILL }, { mut u =>
+        u.drag_area(m.win)
+        u.row(kit.Box { w: kit.FILL, h: kit.FILL, pad: kit.pad2(10.0, 0.0), gap: 10.0, cross: .Center }, { mut u =>
+            m.art(mut u, 60.0, 10.0)
+            u.col(kit.Box { w: kit.FILL, gap: 1.0 }, { mut u =>
+                u.text(t.title, kit.Font { size: 18.0, weight: kit.STRONG, w: kit.FILL })
+                u.text(by(t), kit.Font { size: 15.0, color: FAINT, w: kit.FILL })
+                let all = m.length()
+                let v = if all > 0.0 { m.at() / all } else { 0.0 }
+                if u.progress("where", mut v, kit.FILL, kit.ACCENT) { m.go(mut u, v * all) }
+            })
+            u.row(kit.Box { cross: .Center }, { mut u =>
+                if song_button(mut u, "play", if m.playing { "material-symbols-pause-rounded" } else { "solar-play-bold" }, if m.playing { 30.0 } else { 24.0 }, PLAY, 0) { m.run(mut u, !m.playing) }
+                if song_button(mut u, "next", "solar-skip-next-bold", 24.0, BUTTON_INK, 0) { m.next(mut u) }
+                if song_button(mut u, "grow", "carbon-shrink-screen-filled", 19.0, BUTTON_INK, 0) { m.shrink(mut u) }
+            })
+        })
+    }) }) })
+}
+priv fn Music.queue_dialog(mut m: Music, mut u: kit.Ui) needs { app.Sys, dbus.C, std.Unsafe } {
+    let take: i64 = -1
+    let menu: i64 = -1
+    let out = u.dialog("Queue", "", 470.0, { mut u =>
+        if m.s.tracks.is_empty() { u.row(kit.Box { w: kit.FILL, h: 200.0, main: .Center, cross: .Center }, { mut u => u.text("The queue is empty", kit.Font { color: kit.TEXT_MUTED }) }) } else {
+            u.rows("tracks", kit.Box { w: kit.FILL, h: 200.0 }, m.s.tracks.len(), 40.0, 1, { mut u, i =>
+                let (click, right) = m.queue_row(mut u, i)
+                if click { take = i.to_i64() }
+                if right { menu = i.to_i64() }
+            })
+        }
+    })
+    if take >= 0 { m.switch(mut u, take.to_u64(), true) }
+    if menu >= 0 {
+        m.menu = menu.to_u64()
+        let back = u.stack.clone()
+        u.stack.truncate(1)
+        u.open_menu("track", ["Play", "Remove from Queue", "-", "Clear Queue"], u.input.x, u.input.y)
+        u.stack = move back
+    }
+    if out { m.queue = false }
+}
+priv fn Music.queue_row(m: Music, mut u: kit.Ui, i: u64) -> (bool, bool) {
+    let t = m.s.tracks[i]
+    let on = i == m.s.now
+    u.keyed("t$i")
+    u.open(.Row, kit.Box { w: kit.FILL, h: 40.0, r: 10.0, pad: kit.pad2(12.0, 0.0), gap: 10.0, cross: .Center })
+    let k = u.touch_as(true, false)
+    let right = u.right_in()
+    u.look(if on { kit.ACCENT } else { kit.fade(kit.BLACK, u.ease("on", if k.hover { 0.05 } else { 0.0 }, kit.FAST)) }, 0)
+    let (ink, faint) = if on { (kit.ON_ACCENT, kit.fade(kit.ON_ACCENT, 0.8)) } else { (kit.TEXT, kit.TEXT_MUTED) }
+    u.text(t.title, kit.Font { size: 16.0, color: ink, w: kit.FILL })
+    if !t.artist.is_empty() { u.text(t.artist, kit.Font { size: 14.0, color: faint }) }
+    u.shut()
+    (k.clicked, right)
+}

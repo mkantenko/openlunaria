@@ -63,8 +63,8 @@ fn Ui.on_pointer(mut u: Ui, op: u32, mut r: Reader) {
     if op == WL_POINTER_E_ENTER {
         u.seat.entered = r.u()
         u.seat.over = u.win_of(r.u())
-        u.seat.x = r.f()
-        u.seat.y = r.f()
+        u.seat.x = u.inner(u.seat.over, r.f())
+        u.seat.y = u.inner(u.seat.over, r.f())
         u.seat.cursor = 0
         u.put(u.seat.over, In { act: .Move, x: u.seat.x, y: u.seat.y })
     } else if op == WL_POINTER_E_LEAVE {
@@ -72,8 +72,8 @@ fn Ui.on_pointer(mut u: Ui, op: u32, mut r: Reader) {
         u.seat.over = 0
     } else if op == WL_POINTER_E_MOTION {
         let _ = r.u()
-        u.seat.x = r.f()
-        u.seat.y = r.f()
+        u.seat.x = u.inner(u.seat.over, r.f())
+        u.seat.y = u.inner(u.seat.over, r.f())
         u.put(u.seat.over, In { act: .Move, x: u.seat.x, y: u.seat.y })
     } else if op == WL_POINTER_E_BUTTON {
         u.seat.serial = r.u()
@@ -82,7 +82,7 @@ fn Ui.on_pointer(mut u: Ui, op: u32, mut r: Reader) {
         u.press(u.seat.over, button, r.u() == 1, ms)
     } else if op == WL_POINTER_E_AXIS {
         let _ = r.u()
-        if r.u() == 0 { u.seat.ay += r.f() } else { u.seat.ax += r.f() }
+        if r.u() == 0 { u.seat.ay += u.inner(u.seat.over, r.f()) } else { u.seat.ax += u.inner(u.seat.over, r.f()) }
     } else if op == WL_POINTER_E_AXIS_VALUE120 {
         if r.u() == 0 { u.seat.steps += r.i() } else { u.seat.steps_x += r.i() }
     } else if op == WL_POINTER_E_FRAME && (u.seat.ax != 0.0 || u.seat.ay != 0.0) {
@@ -108,8 +108,8 @@ fn Ui.on_touch(mut u: Ui, op: u32, mut r: Reader) {
         if u.seat.finger >= 0 { return }
         u.seat.finger = finger
         u.seat.finger_win = win
-        u.seat.x = r.f()
-        u.seat.y = r.f()
+        u.seat.x = u.inner(win, r.f())
+        u.seat.y = u.inner(win, r.f())
         u.seat.finger_from = (u.seat.x, u.seat.y)
         u.seat.finger_slid = false
         u.put(win, In { act: .Move, x: u.seat.x, y: u.seat.y })
@@ -117,8 +117,8 @@ fn Ui.on_touch(mut u: Ui, op: u32, mut r: Reader) {
     } else if op == WL_TOUCH_E_MOTION {
         let _ = r.u()
         if r.i() != u.seat.finger { return }
-        let x = r.f()
-        let y = r.f()
+        let x = u.inner(u.seat.finger_win, r.f())
+        let y = u.inner(u.seat.finger_win, r.f())
         let far = std.f64.hypot(x - u.seat.finger_from.0, y - u.seat.finger_from.1) > 8.0
         if far && !u.seat.finger_slid {
             u.seat.finger_slid = true
@@ -159,25 +159,7 @@ fn Ui.on_keyboard(mut u: Ui, op: u32, mut r: Reader) needs { Sys, std.Unsafe } {
         let _ = C.close(fd)
         if text.is_empty() { return }
         text.push_byte(0)
-        if u.seat.xkb == 0 {
-            u.seat.xkb = Xkb.context_new(0)
-            let locale = env(c"LC_ALL")
-            if locale.is_empty() { locale = env(c"LC_CTYPE") }
-            if locale.is_empty() { locale = env(c"LANG") }
-            if locale.is_empty() { locale = "C" }
-            provide { std.mem.Arena } { try {
-                let table = Xkb.compose_table(u.seat.xkb, std.ffi.CStr.from_str(locale)?, 0)
-                if table != 0 { u.seat.compose = Xkb.compose_state(table, 0) }
-            } catch { std.Malformed { .. } => log("bad locale $locale") } }
-        }
-        let map = Xkb.keymap_from_string(u.seat.xkb, text, 1, 0)
-        if map == 0 { return }
-        if u.seat.map != 0 {
-            Xkb.state_unref(u.seat.state)
-            Xkb.keymap_unref(u.seat.map)
-        }
-        u.seat.map = map
-        u.seat.state = Xkb.state_new(map)
+        u.seat.layout = move text
     } else if op == WL_KEYBOARD_E_ENTER {
         u.seat.serial = r.u()
         u.seat.keys = u.win_of(r.u())
@@ -195,6 +177,7 @@ fn Ui.on_keyboard(mut u: Ui, op: u32, mut r: Reader) needs { Sys, std.Unsafe } {
             if code == u.seat.held { u.seat.repeat_at = 0 }
             return
         }
+        u.read_layout()
         if u.seat.state == 0 { return }
         u.type_key(code, false)
         if u.seat.rate > 0 && Xkb.keymap_repeats(u.seat.map, code) != 0 {
@@ -206,11 +189,41 @@ fn Ui.on_keyboard(mut u: Ui, op: u32, mut r: Reader) needs { Sys, std.Unsafe } {
         let down = r.u()
         let latched = r.u()
         let locked = r.u()
-        if u.seat.state != 0 { let _ = Xkb.state_update_mask(u.seat.state, down, latched, locked, 0, 0, r.u()) }
+        u.seat.mods = (down, latched, locked, r.u())
+        if u.seat.state != 0 { let _ = Xkb.state_update_mask(u.seat.state, down, latched, locked, 0, 0, u.seat.mods.3) }
     } else if op == WL_KEYBOARD_E_REPEAT_INFO {
         u.seat.rate = r.u()
         u.seat.delay = r.u()
     }
+}
+fn Ui.read_layout(mut u: Ui) needs { Sys, std.Unsafe } {
+    if u.seat.layout.is_empty() { return }
+    if u.seat.xkb == 0 { u.seat.xkb = Xkb.context_new(0) }
+    let text = std.mem.replace(mut u.seat.layout, [])
+    let map = Xkb.keymap_from_string(u.seat.xkb, text, 1, 0)
+    if map == 0 { return }
+    if u.seat.map != 0 {
+        Xkb.state_unref(u.seat.state)
+        Xkb.keymap_unref(u.seat.map)
+    }
+    u.seat.map = map
+    u.seat.state = Xkb.state_new(map)
+    let m = u.seat.mods
+    let _ = Xkb.state_update_mask(u.seat.state, m.0, m.1, m.2, 0, 0, m.3)
+}
+/// The table of accents and other composed characters is long; it is read when the first key that can start one is pressed.
+fn Ui.read_compose(mut u: Ui, sym: u32) needs { Sys, std.Unsafe } {
+    // Multi_key and the dead keys.
+    if u.seat.composes || !(sym == 0xff20 || sym >= 0xfe50 && sym <= 0xfe93) { return }
+    u.seat.composes = true
+    let locale = env(c"LC_ALL")
+    if locale.is_empty() { locale = env(c"LC_CTYPE") }
+    if locale.is_empty() { locale = env(c"LANG") }
+    if locale.is_empty() { locale = "C" }
+    provide { std.mem.Arena } { try {
+        let table = Xkb.compose_table(u.seat.xkb, std.ffi.CStr.from_str(locale)?, 0)
+        if table != 0 { u.seat.compose = Xkb.compose_state(table, 0) }
+    } catch { std.Malformed { .. } => log("bad locale $locale") } }
 }
 fn Ui.repeat_key(mut u: Ui, now: u64) needs { Sys, std.Unsafe } {
     u.seat.repeat_at = now + 1000000000 / u.seat.rate.to_u64()
@@ -224,6 +237,7 @@ fn Ui.type_key(mut u: Ui, code: u32, again: bool) needs { Sys, std.Unsafe } {
     let alt = Xkb.state_mod(st, c"Mod1", 8) > 0
     let shift = Xkb.state_mod(st, c"Shift", 8) > 0
     let text = ""
+    u.read_compose(sym)
     if u.seat.compose != 0 && Xkb.compose_feed(u.seat.compose, sym) == 1 {
         let now = Xkb.compose_status(u.seat.compose)
         // Composing: wait for the rest.

@@ -2,7 +2,7 @@
 Type=Application
 Name=Notes
 Comment=Take notes
-Exec=lunaria-app notes
-Icon=/home/miley/.local/share/lunaria/assets/icons/apps/notes.png
+Exec=lunaria-notes
+Icon=lunaria-notes
 Categories=Utility;TextEditor;
 StartupWMClass=lunaria-notes

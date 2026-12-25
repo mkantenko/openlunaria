@@ -10,7 +10,7 @@ The Lunaria desktop, written in [Blood](https://blood-lang.org). Everything is i
 |---|---|
 | `compositor` | The Wayland compositor, `lunaria-comp` |
 | `bloodshell` | Taskbar, launcher, control center, notifications, lock screen |
-| `apps` | Files, Notes, Calculator, Clock, Terminal, Settings, Music and Weather, in one program: `lunaria-app NAME` |
+| `apps` | Files, Notes, Calculator, Clock, Terminal, Settings, Music and Weather, each a program of its own: `lunaria-files`, `lunaria-notes`.. `common` is what they share |
 | `kit` | The toolkit the shell and the apps are drawn with; `gallery` shows its parts |
 | `dbus`, `xdg`, `scanner` | D-Bus client, desktop files, generator for the Wayland protocol code |
 

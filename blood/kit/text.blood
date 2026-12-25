@@ -17,12 +17,17 @@ pub struct Face {
     path: str
     weight: i32
     size: i32
+    /// Draws the glyphs; 0 until one is needed that the store lacks.
     ft: u64
     hb: u64
     /// Colour glyphs, painted by HarfBuzz.
     color: bool = false
     /// Slants or thickens a font that has no such style itself.
     bold: bool = false
+    /// Its drawn glyphs have been looked for in the store.
+    read: bool = false
+    /// Glyphs drawn since; true means the store lacks some.
+    fresh: bool = false
 }
 @derive(Copy)
 pub struct Glyph { face: u32, id: u32, x: f64, y: f64, adv: f64, at: u32 }
@@ -41,17 +46,23 @@ pub struct Fonts {
     runs: Map<u64, Run>
     masks: Map<u64, Mask>
     mask_bytes: u64 = 0
+    /// Our own font files, opened once for all sizes and weights.
+    shared: Map<str, u64>
     /// Font files by "family:weight", and by character for what those lack.
     files: Map<str, str>
     other: Map<u32, str>
     /// Broken lines by text, type and width.
     breaks: Map<u64, Vec<str>>
+    /// When to write new glyphs to the store, 0 for never.
+    save_at: u64 = 0
+    /// A secret has been on show: which letters it has stays out of the store.
+    secret: bool = false
 }
 
 pub fn Fonts.new(assets: str) -> Fonts needs { Sys, std.Unsafe } {
     let out = zalloc(8)
     let _ = Ft.init(out)
-    let f = Fonts { lib: rd64(out), buf: Hb.buffer_new(), len: out, assets: assets.clone(), faces: [], runs: Map.new(), masks: Map.new(), files: Map.new(), other: Map.new(), breaks: Map.new() }
+    let f = Fonts { lib: rd64(out), buf: Hb.buffer_new(), len: out, assets: assets.clone(), faces: [], shared: Map.new(), runs: Map.new(), masks: Map.new(), files: Map.new(), other: Map.new(), breaks: Map.new() }
     f
 }
 
@@ -87,23 +98,56 @@ fn main_file(mut f: Fonts, t: Type) -> str needs { Sys, std.Unsafe } {
     path
 }
 
-/// The font file at one size and weight; 0xffffffff when it can't be opened.
-fn open_face(mut f: Fonts, path: str, t: Type) -> u32 needs { Sys, std.Unsafe } {
-    let size = (t.size * 64.0).round().to_i32()
-    for i in 0..f.faces.len() { if f.faces[i].size == size && f.faces[i].weight == t.weight && f.faces[i].path == path { return i.to_u32() } }
+fn optical(size: i32) -> i32 { iclamp(size / 64, 9, 40) }
+fn open_ft(f: Fonts, path: str, size: i32, weight: i32) -> u64 needs { Sys, std.Unsafe } {
     let out = zalloc(8)
     provide { std.mem.Arena } { try { let _ = Ft.new_face(f.lib, std.ffi.CStr.from_str(path)?, 0, out) } catch { std.Malformed { .. } => log("bad font path $path") } }
     let ft = rd64(out)
     C.free(out)
-    if ft == 0 { return 0xffffffff }
+    if ft == 0 { return 0 }
     // DM Sans has an optical size and a weight axis; fonts without them refuse and stay as they are.
     let axes = C.malloc(16)
-    wr64(axes, t.size.clamp(9.0, 40.0).to_u64() << 16)
-    wr64(axes + 8, t.weight.to_u64() << 16)
+    wr64(axes, optical(size).to_u64() << 16)
+    wr64(axes + 8, weight.to_u64() << 16)
     let _ = Ft.set_design(ft, 2, axes)
     C.free(axes)
-    let color = rd64(ft + 16) & (1 << 14) != 0
     let _ = Ft.set_char_size(ft, 0, size.to_i64(), 72, 72)
+    ft
+}
+/// The glyph a font has for a character; 0 for none.
+fn Fonts.glyph_of(f: Fonts, face: u32, ch: u32) -> u32 needs { Sys, std.Unsafe } {
+    let out = zalloc(4)
+    let id = if Hb.nominal(f.faces[face.to_u64()].hb, ch, out) != 0 { rd32(out) } else { 0 }
+    C.free(out)
+    id
+}
+
+/// The font file at one size and weight; 0xffffffff when it can't be opened.
+fn open_face(mut f: Fonts, path: str, t: Type) -> u32 needs { Sys, std.Unsafe } {
+    let size = (t.size * 64.0).round().to_i32()
+    for i in 0..f.faces.len() { if f.faces[i].size == size && f.faces[i].weight == t.weight && f.faces[i].path == path { return i.to_u32() } }
+    if !f.assets.is_empty() && path.starts_with(f.assets) {
+        let whole = f.shared.lookup(path) ?? 0
+        if whole == 0 {
+            provide { std.mem.Arena } { try { whole = Hb.face_new(Hb.blob_from_file(std.ffi.CStr.from_str(path)?), 0) } catch { std.Malformed { .. } => log("bad font path $path") } }
+            f.shared.insert(path.clone(), whole)
+        }
+        let hb = Hb.font_new(whole)
+        Hb.font_scale(hb, size, size)
+        // "opsz" and "wght", as `open_ft` sets them.
+        let axes = C.malloc(16)
+        wr32(axes, 0x6f70737a)
+        wr32(axes + 4, optical(size).to_f32().to_bits())
+        wr32(axes + 8, 0x77676874)
+        wr32(axes + 12, t.weight.to_f32().to_bits())
+        Hb.font_axes(hb, axes, 2)
+        C.free(axes)
+        f.faces.push(Face { path: path.clone(), weight: t.weight, size, ft: 0, hb })
+        return (f.faces.len() - 1).to_u32()
+    }
+    let ft = open_ft(f, path, size, t.weight)
+    if ft == 0 { return 0xffffffff }
+    let color = rd64(ft + 16) & (1 << 14) != 0
     let hb: u64 = 0
     if color {
         provide { std.mem.Arena } { try { hb = Hb.font_new(Hb.face_new(Hb.blob_from_file(std.ffi.CStr.from_str(path)?), 0)) } catch { std.Malformed { .. } => log("bad font path $path") } }
@@ -121,7 +165,7 @@ fn sticks(ch: u32) -> bool {
 fn emoji(ch: u32) -> bool { ch >= 0x1f000 && ch <= 0x1faff || ch >= 0x2600 && ch <= 0x27bf && ch != 0x2713 && ch != 0x2715 || ch == 0x2b50 || ch == 0x2b55 }
 
 fn face_for(mut f: Fonts, main: u32, ch: u32, t: Type) -> u32 needs { Sys, std.Unsafe } {
-    if main != 0xffffffff && !emoji(ch) && Ft.char_index(f.faces[main.to_u64()].ft, ch.to_u64()) != 0 { return main }
+    if main != 0xffffffff && !emoji(ch) && f.glyph_of(main, ch) != 0 { return main }
     let path = f.other.lookup(ch) ?? ""
     if path.is_empty() {
         let want = std.bytes.Bytes.new()
@@ -131,7 +175,7 @@ fn face_for(mut f: Fonts, main: u32, ch: u32, t: Type) -> u32 needs { Sys, std.U
         f.other.insert(ch, path.clone())
     }
     let hit = open_face(mut f, path, t)
-    if hit != 0xffffffff && Ft.char_index(f.faces[hit.to_u64()].ft, ch.to_u64()) != 0 { hit } else if main != 0xffffffff { main } else { hit }
+    if hit != 0xffffffff && f.glyph_of(hit, ch) != 0 { hit } else if main != 0xffffffff { main } else { hit }
 }
 
 fn type_seed(t: Type) -> u64 {
@@ -285,19 +329,88 @@ pub fn Fonts.cut(mut f: Fonts, text: str, t: Type, max: f64) -> str needs { Sys,
 
 priv const MASK_LIMIT: u64 = 6000000
 
+/// Starts over once there are too many glyphs. Not while painting, which counts on them.
+fn Fonts.trim(mut f: Fonts) {
+    if f.mask_bytes <= MASK_LIMIT { return }
+    f.masks = Map.new()
+    f.mask_bytes = 0
+    for x in mut f.faces { x.read = false }
+}
+
 /// Rasterises a glyph once and answers its key in `masks`.
 pub fn Fonts.mask(mut f: Fonts, face: u32, id: u32, sub: u32) -> u64 needs { Sys, std.Unsafe } {
     let color = f.faces[face.to_u64()].color
     let key = (face.to_u64() << 40) | (id.to_u64() << 8) | (if color { 0u64 } else { sub.to_u64() })
     if f.masks.contains(key) { return key }
-    if f.mask_bytes > MASK_LIMIT {
-        f.masks = Map.new()
-        f.mask_bytes = 0
+    if !f.faces[face.to_u64()].read {
+        f.faces[face.to_u64()].read = true
+        f.load(face)
+        if f.masks.contains(key) { return key }
     }
+    if f.faces[face.to_u64()].ft == 0 { f.faces[face.to_u64()].ft = open_ft(f, f.faces[face.to_u64()].path, f.faces[face.to_u64()].size, f.faces[face.to_u64()].weight) }
+    if f.faces[face.to_u64()].ft == 0 { return key }
     let m = if color { color_glyph(mut f, face, id) } else { plain_glyph(f.faces[face.to_u64()].ft, id, sub) }
     f.mask_bytes += m.px.len()
     f.masks.insert(key, move m)
+    f.faces[face.to_u64()].fresh = true
+    if !f.secret { f.save_at = now_ns() + 1000000000 }
     key
+}
+
+// The first glyph of every font and size costs FreeType a millisecond or more, as it studies the
+// whole font to sharpen it. So drawn glyphs are stored: "LGL1", then for each its id, size, place
+// and pixels.
+priv const GLYPHS: u32 = 0x314c474c
+priv const GLYPHS_MOST: u64 = 400
+
+fn Fonts.store_name(f: Fonts, face: u32) -> str needs { Sys, std.Unsafe } {
+    let a = f.faces[face.to_u64()].path.clone()
+    let of = stamp(a)
+    let b = std.bytes.Bytes.new()
+    b.push_hex(std.hash.xxh64("$a ${of.0} ${of.1} ${f.faces[face.to_u64()].size} ${f.faces[face.to_u64()].weight}", 0), 16, .Lower)
+    "${store_dir()}/glyphs/${std.text.from_utf8_lossy(b)}"
+}
+fn Fonts.load(mut f: Fonts, face: u32) needs { Sys, std.Unsafe } {
+    let all = read_file(f.store_name(face)) ?? []
+    let b: [u8] = all
+    if b.len() < 4 || word(b, 0) != GLYPHS { return }
+    let at: u64 = 4
+    while at + 24 <= b.len() {
+        let m = Mask { w: word(b, at + 4).to_i32(), h: word(b, at + 8).to_i32(), left: word(b, at + 12).to_i32(), top: word(b, at + 16).to_i32(), color: word(b, at + 20) == 1, px: [] }
+        if m.w < 0 || m.h < 0 || m.w > 4096 || m.h > 4096 { return }
+        let n = (m.w * m.h).to_u64() * (if m.color { 4u64 } else { 1u64 })
+        if at + 24 + n > b.len() { return }
+        m.px.push_bytes(b[at + 24..at + 24 + n])
+        f.mask_bytes += n
+        f.masks.insert((face.to_u64() << 40) | word(b, at).to_u64(), move m)
+        at += 24 + n
+    }
+}
+/// Clocks and sizes show other digits next time: whoever draws one gets them all.
+fn Fonts.add_digits(mut f: Fonts, face: u32) needs { Sys, std.Unsafe } {
+    let ids = [f.glyph_of(face, d) for d in 48u32..58]
+    if !f.masks.keys_view().any({ k => (k >> 40).to_u32() == face && ids.contains(((k >> 8) & 0xffffffff).to_u32()) }) { return }
+    for id in ids { for sub in 0u32..4 { let _ = f.mask(face, id, sub) } }
+    f.save_at = 0
+}
+/// Writes the glyphs that were new to the store.
+pub fn Fonts.save(mut f: Fonts) needs { Sys, std.Unsafe } {
+    if f.secret { return }
+    for i in 0..f.faces.len() {
+        if !f.faces[i].fresh { continue }
+        f.add_digits(i.to_u32())
+        f.faces[i].fresh = false
+        let keys = [k for k in f.masks.keys_view() if k >> 40 == i]
+        if keys.len() > GLYPHS_MOST { continue }
+        let out = std.bytes.Bytes.new()
+        out.push_u32_le(GLYPHS)
+        for k in keys {
+            let .Some(m) = f.masks.get_view(k) else { continue }
+            for v in [(k & 0xffffffff).to_u32(), m.w.to_u32(), m.h.to_u32(), m.left.to_u32(), m.top.to_u32(), if m.color { 1u32 } else { 0 }] { out.push_u32_le(v) }
+            out.push_bytes(m.px)
+        }
+        store_bytes(f.store_name(i.to_u32()), out)
+    }
 }
 fn plain_glyph(ft: u64, id: u32, sub: u32) -> Mask needs { Sys, std.Unsafe } {
     // FT_LOAD_TARGET_LIGHT | FT_LOAD_NO_BITMAP: sharp stems, true widths.
@@ -348,4 +461,6 @@ fn color_glyph(mut f: Fonts, face: u32, id: u32) -> Mask needs { Sys, std.Unsafe
 pub fn Fonts.forget(mut f: Fonts) {
     f.runs = Map.new()
     f.breaks = Map.new()
+    f.secret = true
+    f.save_at = 0
 }

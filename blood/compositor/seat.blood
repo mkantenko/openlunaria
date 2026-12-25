@@ -104,7 +104,7 @@ pub fn frame_part(f: Rect, x: f64, y: f64, whole: bool) -> Part {
         }
     }
     if !f.has(x, y) || ry >= TITLE_H.to_f64() { return .Nothing }
-    for n in 0u32..3 { if (rx - button_x(f.w, n)).abs() < 22.0 && (ry - TITLE_H.to_f64() / 2.0).abs() < 22.0 { return Part.Button(n) } }
+    for n in 0u32..3 { if (rx - button_x(f.w, n)).abs() < 16.0 { return Part.Button(n) } }
     .Title
 }
 
@@ -113,7 +113,7 @@ test "frame corners resize both ways and the rest of the bar drags" {
     assert frame_part(f, 96.0, 110.0, false) == Part.Edges(5)
     assert frame_part(f, 500.0, 703.0, false) == Part.Edges(2)
     assert frame_part(f, 300.0, 120.0, false) == Part.Title
-    assert frame_part(f, 100.0 + button_x(800, 2), 128.0, false) == Part.Button(2)
+    assert frame_part(f, 100.0 + button_x(800, 2), 118.0, false) == Part.Button(2)
     assert frame_part(f, 300.0, 300.0, false) == Part.Nothing
 }
 
@@ -548,6 +548,7 @@ priv fn finish_grab(mut c: Comp) needs { Sys, std.Unsafe } {
     if !moving || !c.windows.ok(w) { return }
     if hint is .None && !whole { return }
     // Snapping back returns to where the drag began, not to the edge.
+    if one_size(c, w) { return }
     if whole { set_maximized(mut c, w, true) } else { set_snap(mut c, w, hint) }
     let top = if titled(c, w) { TITLE_H } else { 0 }
     c.windows.items[ix(w)].restore = .Some(Rect { x: start.x, y: start.y + top, w: start.w, h: start.h - top })

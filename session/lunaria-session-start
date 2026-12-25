@@ -6,4 +6,4 @@ systemctl --user import-environment $vars
 dbus-update-activation-environment --systemd $vars
 systemctl --user start lunaria-session.target
 # Rings alarms and timers while the Clock window is closed.
-lunaria-app clock --wait &
+lunaria-clock --wait &

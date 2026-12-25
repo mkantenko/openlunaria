@@ -65,7 +65,7 @@ pub struct Screen {
 @derive(Copy, Eq)
 pub enum Kind { Window, Layer, Lock, Carried }
 
-pub struct Buf { id: u32, p: u64, n: u64, w: i32, h: i32, busy: bool, gone: bool = false, stale: Vec<Rect> }
+pub struct Buf { id: u32, p: u64, n: u64, w: i32, h: i32, busy: bool, gone: bool = false, blank: bool = true, stale: Vec<Rect> }
 
 /// Something under the pointer that wants to know.
 @derive(Copy)
@@ -99,9 +99,13 @@ pub struct Surf {
     view: u32 = 0
     fraction: u32 = 0
     screen: u32 = 0
+    /// Pixels in a unit of ours.
     scale: f64 = 1.0
+    /// Desktop units in one of ours; `w` and `h` are ours, `size` is the desktop's.
+    zoom: f64 = 1.0
     w: f64 = 0.0
     h: f64 = 0.0
+    size: (i32, i32)
     /// Follow the size of the content.
     hug_w: bool = false
     hug_h: bool = false
@@ -115,6 +119,8 @@ pub struct Surf {
     fixed: bool = false
     active: bool = false
     dirty: bool = true
+    /// Some of its pictures are still being made.
+    lacks: bool = false
     commit: bool = false
     moving: bool = false
     frame: u32 = 0
@@ -180,11 +186,15 @@ pub struct Seat {
     last_ms: u32 = 0
     last_at: (f64, f64)
     clicks: u32 = 0
-    // keyboard
+    // keyboard; reading a layout takes milliseconds, so it waits here until the first picture is out
+    layout: Vec<u8>
+    mods: (u32, u32, u32, u32)
     xkb: u64 = 0
     map: u64 = 0
     state: u64 = 0
     compose: u64 = 0
+    /// The table has been looked for.
+    composes: bool = false
     rate: u32 = 25
     delay: u32 = 400
     held: u32 = 0
@@ -259,6 +269,10 @@ pub struct Ui {
     loaded: u64 = 0
     /// When to give memory back that decoding pictures left behind.
     tidy_at: u64 = 0
+    /// Pictures left to helpers: false while they are being made, true once they were.
+    asked: Map<u64, bool>
+    wishes: Vec<Wish>
+    helpers: Vec<Helper>
     raws: Map<str, Raw>
     versions: u64 = 0
     scratch: Scratch
@@ -271,6 +285,8 @@ pub struct Ui {
     again: bool = false
     moving: bool = false
     rounds: u32 = 0
+    /// Where the dialog on top starts in `nodes`; 0 when there is none.
+    modal: u64 = 0
     nodes: Vec<Node>
     marks: Vec<Mark>
     texts: Vec<Words>
@@ -290,15 +306,20 @@ pub struct Ui {
     /// The user's wishes, from `look.json`.
     style: Style
     style_fd: i32 = -1
+    /// With LUNARIA_TRACE set, what makes the user wait is logged; `woke` is when this turn began.
+    trace: bool = false
+    woke: u64 = 0
 }
 
 /// Connects to the desktop; `app` is the application id. `Quit` is the first event if that fails.
 pub fn Ui.new(app: str) -> Ui needs { Sys, std.Unsafe } {
     let u = Ui {
         app: app.clone(), inbuf: std.bytes.Bytes.new(), in_fds: [], out: std.bytes.Bytes.new(), out_fds: [], spare: [], objs: Map.new(), globals: []
-        seat: Seat { last_at: (0.0, 0.0), finger_from: (0.0, 0.0), offers: Map.new(), copied: [], pasted: [], carried: [], drag_at: (0.0, 0.0) }, screens: [], surfs: [], events: [], alarms: [], watches: [], fonts: Fonts.new(find_assets()), pics: Map.new(), raws: Map.new(), scratch: Scratch {}
+        seat: Seat { layout: [], mods: (0, 0, 0, 0), last_at: (0.0, 0.0), finger_from: (0.0, 0.0), offers: Map.new(), copied: [], pasted: [], carried: [], drag_at: (0.0, 0.0) }, screens: [], surfs: [], events: [], alarms: [], watches: [], fonts: Fonts.new(find_assets()), pics: Map.new(), raws: Map.new(), asked: Map.new(), wishes: [], helpers: [], scratch: Scratch { corners: Map.new() }
         input: In {}, nodes: [], marks: [], texts: [], stack: [], menu: Menu { items: [] }, style: Style {}
     }
+    u.trace = !env(c"LUNARIA_TRACE").is_empty()
+    u.woke = now_ns()
     u.follow_style()
     let name = env(c"WAYLAND_DISPLAY")
     if name.is_empty() { name = "wayland-0" }
@@ -482,16 +503,20 @@ fn Ui.share(mut u: Ui, w: i32, h: i32, stride: i32, format: u32, role: Role, of:
     let fd = C.memfd_create(c"lunaria", 1)
     let _ = C.ftruncate(fd, n.to_i64())
     let p = C.mmap(0, n, 3, 1, fd, 0)
+    Shm { id: u.pool(fd, 0, w, h, stride, format, role, of), p, n }
+}
+/// A buffer whose pixels start `skip` bytes into the file `fd`, which is closed later.
+fn Ui.pool(mut u: Ui, fd: i32, skip: u64, w: i32, h: i32, stride: i32, format: u32, role: Role, of: u32) -> u32 {
     let pool = u.make(.Dead, 0)
     let a = Args.new()
     a.u(pool)
     a.fd(fd)
-    a.u(n.to_u32())
+    a.u((skip + stride.to_u64() * h.to_u64()).to_u32())
     u.send(u.shm, WL_SHM_CREATE_POOL, a)
     let id = u.make(role, of)
-    u.q(pool, WL_SHM_POOL_CREATE_BUFFER, [id, 0, w.to_u32(), h.to_u32(), stride.to_u32(), format])
+    u.q(pool, WL_SHM_POOL_CREATE_BUFFER, [id, skip.to_u32(), w.to_u32(), h.to_u32(), stride.to_u32(), format])
     u.end(pool, WL_SHM_POOL_DESTROY)
-    Shm { id, p, n }
+    id
 }
 
 pub fn Ui.flush(mut u: Ui) needs { Sys, std.Unsafe } {
@@ -665,6 +690,7 @@ fn Ui.wait(mut u: Ui, limit: u64) needs { Sys, std.Unsafe } {
     for a in u.alarms { due = std.num.min(due, a.at) }
     if u.seat.repeat_at != 0 { due = std.num.min(due, u.seat.repeat_at) }
     if u.tidy_at != 0 { due = std.num.min(due, u.tidy_at) }
+    if u.fonts.save_at != 0 { due = std.num.min(due, u.fonts.save_at) }
     let now = now_ns()
     let left = if due == std.u64.MAX { limit } else if due > now { std.num.min(due - now, limit) } else { 0 }
     let n = u.watches.len() + 2
@@ -679,13 +705,15 @@ fn Ui.wait(mut u: Ui, limit: u64) needs { Sys, std.Unsafe } {
         wr16(p + 20 + i * 8, (if u.watches[i].want & 1 != 0 { 1u16 } else { 0 }) | (if u.watches[i].want & 2 != 0 { 4u16 } else { 0 }))
     }
     let ms = if left == std.u64.MAX { -1 } else { std.num.min((left + 999999) / 1000000, 1000000000).to_i32() }
+    if u.trace && now > u.woke + 1000000 { log("${u.app}: busy for ${(now - u.woke) / 1000} us at ${now / 1000}") }
     let got = C.poll(p, n, ms)
+    u.woke = now_ns()
     if got > 0 {
         let again: Vec<Event> = []
         for i in 0..u.watches.len() {
             let e = rd16(p + 22 + i * 8).to_u32()
             let ready = (if e & 1 != 0 { 1u32 } else { 0 }) | (if e & 4 != 0 { 2u32 } else { 0 }) | (if e & 0x38 != 0 { 4u32 } else { 0 })
-            if ready != 0 && u.watches[i].tag == W_STYLE { u.style_changed() } else if ready != 0 { again.push(Event.Fd { tag: u.watches[i].tag, ready }) }
+            if ready != 0 && u.watches[i].tag == W_STYLE { u.style_changed() } else if ready != 0 && u.watches[i].tag == W_PICTURES { again.push(Event.Fd { tag: W_PICTURES, ready }) } else if ready != 0 { again.push(Event.Fd { tag: u.watches[i].tag, ready }) }
         }
         if rd16(p + 14) != 0 { u.read_paste() }
         if rd16(p + 6) != 0 { u.read() }
@@ -697,6 +725,10 @@ fn Ui.wait(mut u: Ui, limit: u64) needs { Sys, std.Unsafe } {
     if u.tidy_at != 0 && u.tidy_at <= then {
         u.tidy_at = 0
         let _ = C.malloc_trim(0)
+    }
+    if u.fonts.save_at != 0 && u.fonts.save_at <= then {
+        u.fonts.save_at = 0
+        u.fonts.save()
     }
     let k: u64 = 0
     while k < u.alarms.len() {
@@ -716,6 +748,10 @@ pub fn Ui.next(mut u: Ui) -> Event needs { Sys, std.Unsafe } {
         if !u.events.is_empty() {
             let e = std.mem.replace(mut u.events[0], Event.Outputs)
             u.events.drop_front(1)
+            if e is .Fd { tag, .. } && tag == W_PICTURES {
+                u.helped()
+                continue
+            }
             return e
         }
         for i in 0..u.surfs.len() {
@@ -731,6 +767,12 @@ pub fn Ui.next(mut u: Ui) -> Event needs { Sys, std.Unsafe } {
         }
         if u.fd < 0 { return Event.Quit }
         if u.surfs.any({ x => !x.queue.is_empty() && x.ready || x.dirty && x.ready && x.frame == 0 }) { continue }
+        if !u.seat.layout.is_empty() && u.surfs.any({ x => x.drawn.0 > 0 }) {
+            // Whatever has come in goes first.
+            u.wait(1000000)
+            if u.events.is_empty() { u.read_layout() }
+            continue
+        }
         u.wait(std.u64.MAX)
     }
     Event.Quit

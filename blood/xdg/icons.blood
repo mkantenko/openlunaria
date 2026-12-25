@@ -9,6 +9,9 @@ pub struct Icons {
     loose: Vec<str>
     /// Answers so far, including "nothing found".
     known: Map<str, str>
+    /// Hashes of the file names in the first `indexed` folders, so that looking there needs no disk.
+    names: Set<u64>
+    indexed: u64 = 0
 }
 
 priv fn number(s: str, other: i64) -> i64 { std.num.parse_i64(s) ?? other }
@@ -88,7 +91,7 @@ pub fn Icons.open(theme: str) -> Icons needs { std.sys.Fs, std.sys.Env } {
     let last: Vec<IconDir> = []
     let _ = read_theme(base, "hicolor", mut last)
     themes.push(last)
-    Icons { themes, loose, known: Map.new() }
+    Icons { themes, loose, known: Map.new(), names: Set.new() }
 }
 
 /// How far a folder is from the wanted size; enlarging looks worse than shrinking.
@@ -108,16 +111,26 @@ pub fn Icons.find(mut t: Icons, name: str, px: i64) -> str needs { std.sys.Fs } 
     t.known.insert(key, got.clone())
     got
 }
+/// Whether a drawing is clipped, masked or filtered.
+priv fn beyond(path: str) -> bool needs { std.sys.Fs } {
+    let text = read(path) ?? ""
+    for s in ["clip-path", "<mask", "filter"] { if text.contains(s) { return true } }
+    false
+}
 priv fn search_themes(t: Icons, name: str, px: i64) -> str needs { std.sys.Fs } {
     if name.contains("/") { return "" }
+    let n: u64 = 0
     for dirs in t.themes {
+        let first = n
+        n += dirs.len()
         let best = ""
         let off: i64 = 0x7fffffff
-        for d in dirs {
+        for k in 0..dirs.len() {
+            let d = dirs[k]
             let m = misfit(d, px)
             if m >= off { continue }
             for ext in ["svg", "png"] {
-                if there("${d.path}/$name.$ext") {
+                if t.has(first + k, d.path, "$name.$ext") {
                     best = "${d.path}/$name.$ext"
                     off = m
                     break
@@ -125,10 +138,48 @@ priv fn search_themes(t: Icons, name: str, px: i64) -> str needs { std.sys.Fs } 
             }
             if off == 0 { break }
         }
-        if !best.is_empty() { return best }
+        if best.is_empty() { continue }
+        // The svg package leaves these out; the same icon as pixels has them.
+        if best.ends_with(".svg") && beyond(best) {
+            let pixels = ""
+            off = 0x7fffffff
+            for k in 0..dirs.len() {
+                // Too large is better than too small.
+                let d = dirs[k]
+                let m = if d.most < px { (px - d.most) * 1000 } else { misfit(d, px) }
+                if m < off && t.has(first + k, d.path, "$name.png") {
+                    pixels = "${d.path}/$name.png"
+                    off = m
+                }
+            }
+            if !pixels.is_empty() { return pixels }
+        }
+        return best
     }
-    for d in t.loose { for ext in ["svg", "png"] { if there("$d/$name.$ext") { return "$d/$name.$ext" } } }
+    for k in 0..t.loose.len() { for ext in ["svg", "png"] { if t.has(n + k, t.loose[k], "$name.$ext") { return "${t.loose[k]}/$name.$ext" } } }
     ""
 }
 /// Forgets what was found, after applications were installed or removed.
-pub fn Icons.refresh(mut t: Icons) { t.known = Map.new() }
+pub fn Icons.refresh(mut t: Icons) {
+    t.known = Map.new()
+    t.names = Set.new()
+    t.indexed = 0
+}
+/// Whether folder number `n`, which is at `path`, has a file of this name.
+priv fn Icons.has(t: Icons, n: u64, path: str, file: str) -> bool needs { std.sys.Fs } { if n < t.indexed { t.names.contains(std.hash.xxh64(file, n)) } else { there("$path/$file") } }
+/// Reads one more folder into the index; false when there are none left.
+pub fn Icons.index(mut t: Icons) -> bool needs { std.sys.Fs } {
+    let n = t.indexed
+    let path = ""
+    for dirs in t.themes {
+        if path.is_empty() && n < dirs.len() { path = dirs[n].path.clone() }
+        n = if n < dirs.len() { std.u64.MAX } else if n == std.u64.MAX { n } else { n - dirs.len() }
+    }
+    if path.is_empty() {
+        if n >= t.loose.len() { return false }
+        path = t.loose[n].clone()
+    }
+    for f in list(path) { let _ = t.names.insert(std.hash.xxh64(f.name, t.indexed)) }
+    t.indexed += 1
+    true
+}

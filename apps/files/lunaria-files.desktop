@@ -2,8 +2,8 @@
 Type=Application
 Name=Files
 Comment=Browse files
-Exec=lunaria-app files %u
-Icon=/home/miley/.local/share/lunaria/assets/icons/apps/files.png
+Exec=lunaria-files %u
+Icon=lunaria-files
 Categories=System;FileManager;
 MimeType=inode/directory;
 StartupWMClass=lunaria-files

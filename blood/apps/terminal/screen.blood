@@ -1,0 +1,715 @@
+/// The screen of a terminal: takes what programs print and keeps rows of cells, as xterm would.
+namespace terminal
+
+/// Attributes of a cell.
+const BOLD: u32 = 1
+const DIM: u32 = 2
+const ITALIC: u32 = 4
+const UNDER: u32 = 8
+const INVERSE: u32 = 16
+const STRUCK: u32 = 32
+const HIDDEN: u32 = 64
+/// The right half of a wide character.
+const TAIL: u32 = 128
+
+/// Colours: 0 is the default, 0x01000000 + n one of the 256, anything opaque itself.
+@derive(Copy, Eq)
+struct Cell { ch: u32 = 0, fg: u32 = 0, bg: u32 = 0, at: u32 = 0 }
+/// An accent on the character of a cell.
+@derive(Copy, Eq)
+struct Accent { x: u32, ch: u32 }
+struct Row {
+    cells: Vec<Cell>
+    accents: Vec<Accent>
+    /// The line goes on in the next row.
+    wraps: bool = false
+}
+@derive(Copy)
+struct Kept { x: i32 = 0, y: i32 = 0, pen: Cell = Cell {}, origin: bool = false, lines: bool = false }
+
+@derive(Copy, Eq)
+priv enum State { Ground, Escape, Charset, Hash, Csi, Osc, OscEnd, Skip, SkipEnd }
+
+struct Screen {
+    w: i32
+    h: i32
+    rows: Vec<Row>
+    /// The main screen while the other one shows, and the other way round.
+    other: Vec<Row>
+    old: Vec<Row>
+    /// Rows ever dropped from the front of `old`, so that a selection can tell where it is.
+    dropped: i64 = 0
+    x: i32 = 0
+    y: i32 = 0
+    /// The last column is full; the next character starts a new row.
+    full: bool = false
+    pen: Cell = Cell {}
+    top: i32 = 0
+    low: i32
+    kept: Kept = Kept {}
+    kept_main: Kept = Kept {}
+    tabs: Vec<bool>
+    // modes
+    alt: bool = false
+    wrap: bool = true
+    origin: bool = false
+    insert: bool = false
+    newline: bool = false
+    cursor: bool = true
+    shape: i32 = 0
+    app_keys: bool = false
+    brackets: bool = false
+    focus: bool = false
+    /// 0 off, 1000 clicks, 1002 and drags, 1003 all motion.
+    mouse: i32 = 0
+    sgr: bool = false
+    /// A program is in the middle of a frame.
+    hold: bool = false
+    drawing: bool = false
+    // the parser
+    state: State = .Ground
+    args: Vec<i32>
+    /// Marks the arguments that follow a colon.
+    subs: Vec<bool>
+    lead: u8 = 0
+    mid: u8 = 0
+    osc: Vec<u8>
+    code: u32 = 0
+    left: u32 = 0
+    last: u32 = 0
+    // for the window
+    title: str = ""
+    dir: str = ""
+    copied: str = ""
+    reply: str = ""
+}
+
+fn is_empty(c: Cell) -> bool { c.ch == 0 && c.bg == 0 && c.at == 0 }
+fn blank(w: i32) -> Row { Row { cells: Vec.filled(w.to_u64(), Cell {}), accents: [] } }
+fn Screen.new(w: i32, h: i32) -> Screen {
+    let s = Screen { w, h, rows: [], other: [], old: [], low: h - 1, tabs: [], args: [], subs: [], osc: [] }
+    for _ in 0..h {
+        s.rows.push(blank(w))
+        s.other.push(blank(w))
+    }
+    s.set_tabs()
+    s
+}
+priv fn Screen.set_tabs(mut s: Screen) { s.tabs = [i % 8 == 0 for i in 0..s.w] }
+
+// ---- rows ----
+
+/// An empty cell in the current background.
+priv fn Screen.gap(s: Screen) -> Cell { Cell { bg: s.pen.bg } }
+priv fn clear_cells(mut r: Row, from: i32, to: i32, with: Cell) {
+    for i in kit.imax(from, 0)..kit.imin(to, r.cells.len().to_i32()) { r.cells[i.to_u64()] = with }
+    if !r.accents.is_empty() { r.accents.retain({ a => a.x.to_i32() < from || a.x.to_i32() >= to }) }
+    if to >= r.cells.len().to_i32() { r.wraps = false }
+}
+/// Moves the rows of the scrolling region up; what leaves the top of the main screen is kept.
+priv fn Screen.scroll(mut s: Screen, from: i32, n: i32) {
+    let g = s.gap()
+    for _ in 0..kit.imin(n, s.low - from + 1) {
+        let .Some(r) = s.rows.try_remove(from.to_u64()) else { return }
+        if from == 0 && s.top == 0 && !s.alt {
+            let end = r.cells.len()
+            while end > 0 && is_empty(r.cells[end - 1]) { end -= 1 }
+            s.old.push(Row { cells: [c for c in r.cells.view_of()[0..end]], accents: std.mem.replace(mut r.accents, []), wraps: r.wraps })
+            if s.old.len() > 11000 {
+                s.old.drop_front(1000)
+                s.dropped += 1000
+            }
+        }
+        clear_cells(mut r, 0, s.w, g)
+        let _ = try s.rows.insert(s.low.to_u64(), move r)
+    }
+}
+priv fn Screen.scroll_down(mut s: Screen, from: i32, n: i32) {
+    let g = s.gap()
+    for _ in 0..kit.imin(n, s.low - from + 1) {
+        let .Some(r) = s.rows.try_remove(s.low.to_u64()) else { return }
+        clear_cells(mut r, 0, s.w, g)
+        let _ = try s.rows.insert(from.to_u64(), move r)
+    }
+}
+priv fn Screen.down(mut s: Screen) {
+    s.full = false
+    if s.y == s.low { s.scroll(s.top, 1) } else if s.y < s.h - 1 { s.y += 1 }
+}
+priv fn Screen.go(mut s: Screen, x: i32, y: i32) {
+    s.x = kit.iclamp(x, 0, s.w - 1)
+    s.y = if s.origin { kit.iclamp(y + s.top, s.top, s.low) } else { kit.iclamp(y, 0, s.h - 1) }
+    s.full = false
+}
+priv fn Screen.erase(mut s: Screen, y: i32, from: i32, to: i32) {
+    let g = s.gap()
+    clear_cells(mut s.rows[y.to_u64()], from, to, g)
+}
+
+/// Prints one character.
+priv fn Screen.put(mut s: Screen, ch: u32) {
+    let wide: i32 = if ch < 0x300 { 1 } else { std.text.char_width(std.text.Char.check(ch) ?? std.text.Char(32)).to_i32() }
+    if wide == 0 {
+        let x = if s.full || s.x == 0 { s.x } else { s.x - 1 }
+        s.rows[s.y.to_u64()].accents.push(Accent { x: x.to_u32(), ch })
+        return
+    }
+    if s.wrap && (s.full || wide == 2 && s.x == s.w - 1) {
+        s.rows[s.y.to_u64()].wraps = true
+        s.down()
+        s.x = 0
+    }
+    let y = s.y.to_u64()
+    let x = s.x.to_u64()
+    if s.insert {
+        let r = s.w - wide
+        while r > s.x {
+            r -= 1
+            s.rows[y].cells[(r + wide).to_u64()] = s.rows[y].cells[r.to_u64()]
+        }
+    }
+    // Half of a wide character can't stay alone.
+    if s.rows[y].cells[x].at & TAIL != 0 && x > 0 { s.rows[y].cells[x - 1].ch = 0 }
+    let after = x + wide.to_u64()
+    if after < s.w.to_u64() && s.rows[y].cells[after].at & TAIL != 0 { s.rows[y].cells[after] = Cell {} }
+    if !s.rows[y].accents.is_empty() { s.rows[y].accents.retain({ a => a.x != x.to_u32() }) }
+    let c = s.pen
+    c.ch = ch
+    s.rows[y].cells[x] = c
+    if wide == 2 && x + 1 < s.w.to_u64() {
+        c.ch = 0
+        c.at |= TAIL
+        s.rows[y].cells[x + 1] = c
+    }
+    s.last = ch
+    if s.x + wide >= s.w {
+        s.x = s.w - 1
+        s.full = s.wrap
+    } else { s.x += wide }
+}
+
+/// Changes the size. Lines that were broken at the old width are broken again.
+fn Screen.resize(mut s: Screen, w: i32, h: i32) {
+    if w == s.w && h == s.h || w < 1 || h < 1 { return }
+    let main = if s.alt { std.mem.replace(mut s.other, []) } else { std.mem.replace(mut s.rows, []) }
+    let at = if s.alt { (s.kept_main.x, s.kept_main.y) } else { (s.x, s.y) }
+    let all = std.mem.replace(mut s.old, [])
+    let row = all.len() + at.1.to_u64()
+    for r in move main { all.push(move r) }
+    // Empty rows below the text and the cursor don't count.
+    while all.len() > row + 1 && !all[all.len() - 1].cells.any({ c => !is_empty(c) }) { all.truncate(all.len() - 1) }
+    let out: Vec<Row> = []
+    let (cx, cy) = (0i32, 0u64)
+    let i: u64 = 0
+    while i < all.len() {
+        // One line, across all its rows.
+        let cells: Vec<Cell> = []
+        let accents: Vec<Accent> = []
+        let spot: i64 = -1
+        while true {
+            let base = cells.len().to_u32()
+            if i == row { spot = base.to_i64() + at.0.to_i64() }
+            for c in all[i].cells { cells.push(c) }
+            for a in all[i].accents { accents.push(Accent { x: base + a.x, ch: a.ch }) }
+            let on = all[i].wraps
+            // A row in the past was cut short; its missing cells were empty.
+            if on { while cells.len() % s.w.to_u64() != 0 { cells.push(Cell {}) } }
+            i += 1
+            if !on || i >= all.len() { break }
+        }
+        let end = cells.len()
+        while end > 0 && is_empty(cells[end - 1]) { end -= 1 }
+        let from: u64 = 0
+        while true {
+            let to = std.num.min(from + w.to_u64(), end)
+            if to < end && cells[to].at & TAIL != 0 && to > from + 1 { to -= 1 }
+            let last = to >= end
+            if spot >= from.to_i64() && (last || spot < to.to_i64()) {
+                cy = out.len()
+                cx = kit.imin((spot - from.to_i64()).to_i32(), w - 1)
+            }
+            let r = blank(w)
+            for k in from..to { r.cells[k - from] = cells[k] }
+            for a in accents { if a.x.to_u64() >= from && a.x.to_u64() < to { r.accents.push(Accent { x: a.x - from.to_u32(), ch: a.ch }) } }
+            r.wraps = !last
+            out.push(move r)
+            if last { break }
+            from = to
+        }
+    }
+    // The cursor stays in sight; everything above the screen is the past.
+    let past = if out.len() > h.to_u64() { out.len() - h.to_u64() } else { 0 }
+    let fresh: Vec<Row> = []
+    let n: u64 = 0
+    for r in move out {
+        if n < past { s.old.push(move r) } else { fresh.push(move r) }
+        n += 1
+    }
+    while fresh.len() < h.to_u64() { fresh.push(blank(w)) }
+    let y = if cy >= past { (cy - past).to_i32() } else { 0 }
+    if s.alt {
+        s.other = move fresh
+        s.kept_main.x = cx
+        s.kept_main.y = y
+        s.x = kit.imin(s.x, w - 1)
+        s.y = kit.imin(s.y, h - 1)
+        s.rows = fitted(std.mem.replace(mut s.rows, []), w, h)
+    } else {
+        s.rows = move fresh
+        s.x = cx
+        s.y = y
+        s.other = fitted(std.mem.replace(mut s.other, []), w, h)
+    }
+    s.w = w
+    s.h = h
+    s.top = 0
+    s.low = h - 1
+    s.full = false
+    s.set_tabs()
+}
+priv fn fitted(move rows: Vec<Row>, w: i32, h: i32) -> Vec<Row> {
+    let out: Vec<Row> = []
+    for r in move rows {
+        if out.len() >= h.to_u64() { break }
+        r.cells.truncate(w.to_u64())
+        while r.cells.len() < w.to_u64() { r.cells.push(Cell {}) }
+        out.push(move r)
+    }
+    while out.len() < h.to_u64() { out.push(blank(w)) }
+    out
+}
+
+// ---- the parser ----
+
+fn Screen.feed(mut s: Screen, data: [u8]) {
+    for b in data {
+        if s.state is .Ground {
+            if b >= 32 && b < 127 && s.left == 0 {
+                s.put(if s.drawing { box_char(b) } else { b.to_u32() })
+            } else if b >= 128 { s.utf8(b) } else {
+                if s.left > 0 {
+                    s.left = 0
+                    s.put(0xfffd)
+                    if b >= 32 && b < 127 { s.put(b.to_u32()) }
+                }
+                if b < 32 { s.control(b) }
+            }
+            continue
+        }
+        match s.state {
+            .Escape => s.escape(b)
+            .Charset => {
+                if s.mid == '(' { s.drawing = b == '0' }
+                s.state = .Ground
+            }
+            .Hash => {
+                if b == '8' { for y in 0..s.h { for x in 0..s.w { s.rows[y.to_u64()].cells[x.to_u64()] = Cell { ch: 0x45 } } } }
+                s.state = .Ground
+            }
+            .Csi => s.csi(b)
+            .Osc => if b == 7 || b == 0x18 || b == 0x1a {
+                if b == 7 { s.command() }
+                s.state = .Ground
+            } else if b == 27 { s.state = .OscEnd } else if s.osc.len() < 1000000 { s.osc.push(b) }
+            .OscEnd => {
+                s.command()
+                s.state = .Ground
+                if b != '\\' { s.escape(b) }
+            }
+            .Skip => if b == 27 { s.state = .SkipEnd } else if b == 0x18 || b == 0x1a { s.state = .Ground }
+            .SkipEnd => s.state = if b == '\\' { .Ground } else { .Skip }
+            .Ground => ()
+        }
+    }
+}
+priv fn Screen.utf8(mut s: Screen, b: u8) {
+    if s.left > 0 && b & 0xc0 == 0x80 {
+        s.code = (s.code << 6) | (b & 0x3f).to_u32()
+        s.left -= 1
+        if s.left == 0 { s.put(if s.code < 0x80 || s.code > 0x10ffff || s.code >= 0xd800 && s.code < 0xe000 { 0xfffd } else { s.code }) }
+        return
+    }
+    if s.left > 0 { s.put(0xfffd) }
+    s.left = if b >= 0xf0 && b < 0xf8 { 3 } else if b >= 0xe0 && b < 0xf0 { 2 } else if b >= 0xc2 && b < 0xe0 { 1 } else { 0 }
+    if s.left == 0 { s.put(0xfffd) }
+    s.code = (b & (if s.left == 3 { 0x07 } else if s.left == 2 { 0x0f } else { 0x1f })).to_u32()
+}
+/// DEC line drawing.
+priv fn box_char(b: u8) -> u32 {
+    if b < 0x5f || b > 0x7e { return b.to_u32() }
+    let all: [u32; 32] = [
+        0x20, 0x25c6, 0x2592, 0x2409, 0x240c, 0x240d, 0x240a, 0xb0, 0xb1, 0x2424, 0x240b, 0x2518, 0x2510, 0x250c, 0x2514, 0x253c
+        0x23ba, 0x23bb, 0x2500, 0x23bc, 0x23bd, 0x251c, 0x2524, 0x2534, 0x252c, 0x2502, 0x2264, 0x2265, 0x3c0, 0x2260, 0xa3, 0xb7
+    ]
+    all[(b - 0x5f).to_u64()]
+}
+priv fn Screen.control(mut s: Screen, b: u8) {
+    match b {
+        8 => {
+            if s.x > 0 { s.x -= 1 }
+            s.full = false
+        }
+        9 => {
+            let x = s.x + 1
+            while x < s.w - 1 && !s.tabs[x.to_u64()] { x += 1 }
+            s.x = kit.imin(x, s.w - 1)
+        }
+        10 | 11 | 12 => {
+            s.down()
+            if s.newline { s.x = 0 }
+        }
+        13 => {
+            s.x = 0
+            s.full = false
+        }
+        14 => s.drawing = true
+        15 => s.drawing = false
+        27 => {
+            s.state = .Escape
+            s.mid = 0
+        }
+        _ => ()
+    }
+}
+priv fn Screen.escape(mut s: Screen, b: u8) {
+    s.state = .Ground
+    match b {
+        '[' => {
+            s.state = .Csi
+            s.args = [0]
+            s.subs = [false]
+            s.lead = 0
+            s.mid = 0
+        }
+        ']' => {
+            s.state = .Osc
+            s.osc.clear()
+        }
+        'P' | 'X' | '^' | '_' => s.state = .Skip
+        '(' | ')' | '*' | '+' => {
+            s.state = .Charset
+            s.mid = b
+        }
+        '#' => s.state = .Hash
+        '7' => s.keep()
+        '8' => s.unkeep()
+        'D' => s.down()
+        'E' => {
+            s.down()
+            s.x = 0
+        }
+        'M' => {
+            s.full = false
+            if s.y == s.top { s.scroll_down(s.top, 1) } else if s.y > 0 { s.y -= 1 }
+        }
+        'H' => s.tabs[s.x.to_u64()] = true
+        'Z' => s.reply.push("\x1b[?62;22c")
+        'c' => {
+            let old = std.mem.replace(mut s.old, [])
+            let dropped = s.dropped
+            s = Screen.new(s.w, s.h)
+            s.old = move old
+            s.dropped = dropped
+        }
+        27 => s.state = .Escape
+        _ => ()
+    }
+}
+priv fn Screen.keep(mut s: Screen) { s.kept = Kept { x: s.x, y: s.y, pen: s.pen, origin: s.origin, lines: s.drawing } }
+priv fn Screen.unkeep(mut s: Screen) {
+    let k = s.kept
+    s.x = kit.imin(k.x, s.w - 1)
+    s.y = kit.imin(k.y, s.h - 1)
+    s.pen = k.pen
+    s.origin = k.origin
+    s.drawing = k.lines
+    s.full = false
+}
+priv fn Screen.csi(mut s: Screen, b: u8) {
+    let n = s.args.len()
+    if b >= '0' && b <= '9' {
+        if s.args[n - 1] < 100000 { s.args[n - 1] = s.args[n - 1] * 10 + (b - '0').to_i32() }
+    } else if b == ';' || b == ':' {
+        if n < 32 {
+            s.args.push(0)
+            s.subs.push(b == ':')
+        }
+    } else if b >= '<' && b <= '?' { s.lead = b } else if b >= ' ' && b <= '/' { s.mid = b } else if b == 27 { s.state = .Escape } else if b == 0x18 || b == 0x1a { s.state = .Ground } else if b < 32 { s.control(b) } else if b >= '@' && b <= '~' {
+        s.state = .Ground
+        s.order(b)
+    }
+}
+priv fn Screen.arg(s: Screen, i: u64, none: i32) -> i32 { if i < s.args.len() && s.args[i] != 0 { s.args[i] } else { none } }
+
+/// Carries out a control sequence.
+priv fn Screen.order(mut s: Screen, b: u8) {
+    let n = s.arg(0, 1)
+    if s.lead == '?' {
+        match b {
+            'h' | 'l' => for i in 0..s.args.len() { s.mode(s.args[i], b == 'h') }
+            'J' => s.lead = 0
+            'p' => if s.mid == '$' {
+                let m = s.args[0]
+                let on = match m { 1 => s.app_keys, 6 => s.origin, 7 => s.wrap, 25 => s.cursor, 1000 | 1002 | 1003 => s.mouse == m, 1004 => s.focus, 1006 => s.sgr, 1049 => s.alt, 2004 => s.brackets, 2026 => s.hold, _ => false }
+                let known = match m { 1 | 6 | 7 | 25 | 1000 | 1002 | 1003 | 1004 | 1006 | 1049 | 2004 | 2026 => true, _ => false }
+                let is: u32 = if !known { 0 } else if on { 1 } else { 2 }
+                s.reply.push("\x1b[?$m;$is$$y")
+            }
+            _ => ()
+        }
+        if b != 'J' { return }
+    }
+    if s.lead == '>' {
+        if b == 'c' { s.reply.push("\x1b[>1;10;0c") }
+        return
+    }
+    if s.lead != 0 { return }
+    if s.mid == ' ' {
+        if b == 'q' { s.shape = s.args[0] }
+        return
+    }
+    if s.mid == '!' {
+        if b == 'p' { s.calm() }
+        return
+    }
+    if s.mid != 0 { return }
+    match b {
+        'A' => s.go_plain(s.x, kit.imax(s.y - n, if s.y >= s.top { s.top } else { 0 }))
+        'B' | 'e' => s.go_plain(s.x, kit.imin(s.y + n, if s.y <= s.low { s.low } else { s.h - 1 }))
+        'C' | 'a' => s.go_plain(s.x + n, s.y)
+        'D' => s.go_plain(s.x - n, s.y)
+        'E' => s.go_plain(0, kit.imin(s.y + n, s.low))
+        'F' => s.go_plain(0, kit.imax(s.y - n, s.top))
+        'G' | '`' => s.go_plain(n - 1, s.y)
+        'd' => s.go(s.x, n - 1)
+        'H' | 'f' => s.go(s.arg(1, 1) - 1, n - 1)
+        'I' => for _ in 0..kit.imin(n, s.w) { s.control(9) }
+        'Z' => for _ in 0..kit.imin(n, s.w) {
+            if s.x > 0 { s.x -= 1 }
+            while s.x > 0 && !s.tabs[s.x.to_u64()] { s.x -= 1 }
+        }
+        'J' => {
+            let what = s.args[0]
+            if what == 0 {
+                s.erase(s.y, s.x, s.w)
+                for y in s.y + 1..s.h { s.erase(y, 0, s.w) }
+            } else if what == 1 {
+                for y in 0..s.y { s.erase(y, 0, s.w) }
+                s.erase(s.y, 0, s.x + 1)
+            } else if what == 2 {
+                for y in 0..s.h { s.erase(y, 0, s.w) }
+            } else if what == 3 {
+                s.dropped += s.old.len().to_i64()
+                s.old = []
+            }
+        }
+        'K' => match s.args[0] { 0 => s.erase(s.y, s.x, s.w), 1 => s.erase(s.y, 0, s.x + 1), _ => s.erase(s.y, 0, s.w) }
+        'L' => if s.y >= s.top && s.y <= s.low { s.scroll_down(s.y, n) }
+        'M' => if s.y >= s.top && s.y <= s.low { s.lift(n) }
+        'P' => s.pull(n)
+        '@' => {
+            let k = kit.imin(n, s.w - s.x)
+            let y = s.y.to_u64()
+            let x = s.w - 1
+            while x >= s.x + k {
+                s.rows[y].cells[x.to_u64()] = s.rows[y].cells[(x - k).to_u64()]
+                x -= 1
+            }
+            s.erase(s.y, s.x, s.x + k)
+        }
+        'X' => s.erase(s.y, s.x, s.x + n)
+        'S' => s.scroll(s.top, n)
+        'T' => s.scroll_down(s.top, n)
+        'b' => if s.last != 0 { for _ in 0..kit.imin(n, s.w * s.h) { s.put(s.last) } }
+        'c' => s.reply.push("\x1b[?62;22c")
+        'g' => if s.args[0] == 3 { s.tabs = Vec.filled(s.w.to_u64(), false) } else { s.tabs[s.x.to_u64()] = false }
+        'h' | 'l' => for a in s.args { if a == 4 { s.insert = b == 'h' } else if a == 20 { s.newline = b == 'h' } }
+        'm' => s.style()
+        'n' => if s.args[0] == 5 { s.reply.push("\x1b[0n") } else if s.args[0] == 6 { s.reply.push("\x1b[${s.y + 1 - (if s.origin { s.top } else { 0 })};${s.x + 1}R") }
+        'r' => {
+            let low = kit.imin(s.arg(1, s.h), s.h) - 1
+            if n - 1 < low {
+                s.top = n - 1
+                s.low = low
+                s.go(0, 0)
+            }
+        }
+        's' => s.keep()
+        'u' => s.unkeep()
+        't' => if s.args[0] == 18 { s.reply.push("\x1b[8;${s.h};${s.w}t") }
+        _ => ()
+    }
+}
+priv fn Screen.go_plain(mut s: Screen, x: i32, y: i32) {
+    s.x = kit.iclamp(x, 0, s.w - 1)
+    s.y = kit.iclamp(y, 0, s.h - 1)
+    s.full = false
+}
+/// Deletes rows at the cursor; they are not kept.
+priv fn Screen.lift(mut s: Screen, n: i32) {
+    let alt = s.alt
+    s.alt = true
+    s.scroll(s.y, n)
+    s.alt = alt
+}
+/// Deletes cells at the cursor.
+priv fn Screen.pull(mut s: Screen, n: i32) {
+    let k = kit.imin(n, s.w - s.x)
+    let y = s.y.to_u64()
+    for x in s.x..s.w - k { s.rows[y].cells[x.to_u64()] = s.rows[y].cells[(x + k).to_u64()] }
+    s.erase(s.y, s.w - k, s.w)
+}
+priv fn Screen.calm(mut s: Screen) {
+    s.pen = Cell {}
+    s.top = 0
+    s.low = s.h - 1
+    s.origin = false
+    s.insert = false
+    s.wrap = true
+    s.cursor = true
+    s.app_keys = false
+    s.drawing = false
+    s.kept = Kept {}
+}
+priv fn Screen.mode(mut s: Screen, m: i32, on: bool) {
+    match m {
+        1 => s.app_keys = on
+        6 => {
+            s.origin = on
+            s.go(0, 0)
+        }
+        7 => s.wrap = on
+        25 => s.cursor = on
+        47 | 1047 => s.show_other(on)
+        1048 => if on { s.keep() } else { s.unkeep() }
+        1049 => if on != s.alt {
+            if on { s.keep() }
+            s.show_other(on)
+            if on { for y in 0..s.h { s.erase(y, 0, s.w) } } else { s.unkeep() }
+        }
+        1000 | 1002 | 1003 => s.mouse = if on { m } else { 0 }
+        1004 => s.focus = on
+        1006 => s.sgr = on
+        2004 => s.brackets = on
+        2026 => s.hold = on
+        _ => ()
+    }
+}
+priv fn Screen.show_other(mut s: Screen, on: bool) {
+    if on == s.alt { return }
+    let was = std.mem.replace(mut s.rows, [])
+    s.rows = std.mem.replace(mut s.other, move was)
+    s.alt = on
+    let k = s.kept
+    if on { s.kept_main = k } else { s.kept = s.kept_main }
+    s.top = 0
+    s.low = s.h - 1
+}
+/// Colours and attributes.
+priv fn Screen.style(mut s: Screen) {
+    let i: u64 = 0
+    while i < s.args.len() {
+        let a = s.args[i]
+        // What hangs on this one by colons.
+        let end = i + 1
+        while end < s.args.len() && s.subs[end] { end += 1 }
+        match a {
+            0 => s.pen = Cell {}
+            1 => s.pen.at |= BOLD
+            2 => s.pen.at |= DIM
+            3 => s.pen.at |= ITALIC
+            4 => if end > i + 1 && s.args[i + 1] == 0 { s.pen.at &= ~UNDER } else { s.pen.at |= UNDER }
+            7 => s.pen.at |= INVERSE
+            8 => s.pen.at |= HIDDEN
+            9 => s.pen.at |= STRUCK
+            21 => s.pen.at |= UNDER
+            22 => s.pen.at &= ~(BOLD | DIM)
+            23 => s.pen.at &= ~ITALIC
+            24 => s.pen.at &= ~UNDER
+            27 => s.pen.at &= ~INVERSE
+            28 => s.pen.at &= ~HIDDEN
+            29 => s.pen.at &= ~STRUCK
+            39 => s.pen.fg = 0
+            49 => s.pen.bg = 0
+            38 | 48 | 58 => {
+                let of: Vec<i32> = []
+                if end > i + 1 {
+                    for k in i + 1..end { of.push(s.args[k]) }
+                    // 38:2:SPACE:R:G:B
+                    if of[0] == 2 && of.len() > 4 { let _ = try of.remove(1) }
+                } else {
+                    let need: u64 = if i + 1 < s.args.len() && s.args[i + 1] == 2 { 4 } else { 2 }
+                    for k in i + 1..std.num.min(i + 1 + need, s.args.len()) { of.push(s.args[k]) }
+                    end = i + 1 + of.len()
+                }
+                let color: u32 = if of.len() >= 2 && of[0] == 5 { 0x01000000 | (of[1] & 255).to_u32() } else if of.len() >= 4 && of[0] == 2 { 0xff000000 | ((of[1] & 255).to_u32() << 16) | ((of[2] & 255).to_u32() << 8) | (of[3] & 255).to_u32() } else { 0 }
+                if a == 38 { s.pen.fg = color } else if a == 48 { s.pen.bg = color }
+            }
+            _ => if a >= 30 && a <= 37 { s.pen.fg = 0x01000000 | (a - 30).to_u32() } else if a >= 40 && a <= 47 { s.pen.bg = 0x01000000 | (a - 40).to_u32() } else if a >= 90 && a <= 97 { s.pen.fg = 0x01000000 | (a - 82).to_u32() } else if a >= 100 && a <= 107 { s.pen.bg = 0x01000000 | (a - 92).to_u32() }
+        }
+        i = end
+    }
+}
+/// An OSC: titles, folder, clipboard, questions about colours.
+priv fn Screen.command(mut s: Screen) {
+    let all = std.text.from_utf8_lossy(s.osc)
+    let p = std.text.split_once(all, ";") ?? std.text.Pair { before: all, after: "" }
+    match p.before {
+        "0" | "2" => s.title = p.after.clone()
+        "7" => s.dir = p.after.clone()
+        "10" => if p.after == "?" { s.reply.push("\x1b]10;rgb:ffff/ffff/ffff\x1b\\") }
+        "11" => if p.after == "?" { s.reply.push("\x1b]11;rgb:1e1e/1e1e/1e1e\x1b\\") }
+        "52" => {
+            // Programs may set the clipboard, but never read it.
+            let q = std.text.split_once(p.after, ";") ?? std.text.Pair { before: "", after: "?" }
+            if q.after != "?" { s.copied = std.text.from_utf8_lossy((try std.enc.base64_decode_vec(q.after, .Standard)).ok() ?? []) }
+        }
+        _ => ()
+    }
+}
+
+// ---- reading it back ----
+
+/// Rows in the past and on screen.
+fn Screen.total(s: Screen) -> i64 { s.old.len().to_i64() + s.rows.len().to_i64() }
+/// Text of a row between two columns, without the empty end.
+fn Screen.text_of(s: Screen, row: i64, from: i32, to: i32) -> str {
+    let past = s.old.len().to_i64()
+    if row < 0 || row >= past + s.rows.len().to_i64() { return "" }
+    if row < past { row_text(s.old[row.to_u64()], from, to) } else { row_text(s.rows[(row - past).to_u64()], from, to) }
+}
+fn Screen.wraps(s: Screen, row: i64) -> bool {
+    let past = s.old.len().to_i64()
+    if row < 0 || row >= past + s.rows.len().to_i64() { false } else if row < past { s.old[row.to_u64()].wraps } else { s.rows[(row - past).to_u64()].wraps }
+}
+fn row_text(r: Row, from: i32, to: i32) -> str {
+    let out = std.bytes.Bytes.new()
+    let end: u64 = 0
+    for x in kit.imax(from, 0).to_u64()..std.num.min(kit.imax(to, 0).to_u64(), r.cells.len()) {
+        let c = r.cells[x]
+        if c.at & TAIL != 0 { continue }
+        let _ = out.push_scalar(if c.ch == 0 { 32 } else { c.ch })
+        for a in r.accents { if a.x.to_u64() == x { let _ = out.push_scalar(a.ch) } }
+        if c.ch != 0 { end = out.len() }
+    }
+    std.text.from_utf8_lossy(out.view_of()[0..end])
+}
+
+test "a terminal screen follows its control sequences" {
+    let s = Screen.new(10, 3)
+    s.feed(std.bytes.of_str("hello\r\nabcdefghijkl\x1b[1;3H\x1b[31mX\x1b[0m"))
+    assert s.text_of(0, 0, 10) == "heXlo"
+    assert s.rows[0].cells[2].fg == 0x01000001
+    assert s.text_of(1, 0, 10) == "abcdefghij" && s.wraps(1)
+    // Wider: the broken line is whole again. Narrower: it breaks, and the top goes into the past.
+    s.resize(20, 3)
+    assert s.text_of(1, 0, 20) == "abcdefghijkl"
+    s.resize(5, 3)
+    assert s.total() == 4 && s.text_of(3, 0, 5) == "kl"
+    s.resize(10, 3)
+    s.feed(std.bytes.of_str("\x1b[?1049h\x1b[2;1Hvim\x1b[?1049l"))
+    assert s.text_of(0, 0, 10) == "heXlo"
+    s.feed(std.bytes.of_str("\x1b[3;1H\nПривіт 你好\x1b[6n"))
+    assert s.text_of(s.total() - 2, 0, 10) == "Привіт 你"
+    assert !s.reply.is_empty()
+}

@@ -37,7 +37,7 @@ fn Shell.check_switcher(mut s: Shell) {
     s.switcher.at = s.switcher.wins.find_index({ w => w == now }) ?? std.num.min(s.switcher.at, s.switcher.wins.len() - 1)
 }
 
-/// Size of a preview when `n` of them share the screen.
+/// Size of a preview when they share the screen.
 fn Shell.tile_size(s: Shell, u: kit.Ui) -> (f64, f64) {
     let wide: f64 = 1920.0
     let tall: f64 = 1080.0
@@ -46,9 +46,20 @@ fn Shell.tile_size(s: Shell, u: kit.Ui) -> (f64, f64) {
         wide = wide.min(x.w.to_f64())
         tall = tall.min(x.h.to_f64())
     } }
-    let n = s.switcher.wins.len().to_f64()
-    let k = ((wide * 0.92 - 16.0 - (n - 1.0) * 40.0) / (n * 775.0)).min(tall * 0.6 / 470.0).min(1.0).max(0.1)
+    let (from, to) = s.switcher_part(u)
+    let n = (to - from).to_f64()
+    let k = ((wide * 0.92 - 16.0 - (n - 1.0) * 40.0) / (n * 775.0)).min(tall * 0.6 / 470.0).min(1.0)
     ((775.0 * k).round(), (470.0 * k).round())
+}
+/// The windows shown, around the selected one, when there isn't room for all at a size one can
+/// tell apart.
+fn Shell.switcher_part(s: Shell, u: kit.Ui) -> (u64, u64) {
+    let wide: f64 = 1920.0
+    for x in u.screens { if x.ready { wide = wide.min(x.w.to_f64()) } }
+    let all = s.switcher.wins.len()
+    let n = std.num.min(all, ((wide * 0.92 + 24.0) / 220.0).floor().max(2.0).to_u64())
+    let from = std.num.min(s.switcher.at.saturating_sub(n / 2), all - n)
+    (from, from + n)
 }
 fn Shell.settle_switcher(mut s: Shell, mut u: kit.Ui) needs { Sys } {
     if !s.switcher.shown {
@@ -72,7 +83,8 @@ fn Shell.draw_switcher(mut s: Shell, mut u: kit.Ui) needs { Sys, std.Unsafe } {
     let (w, h) = s.tile_size(u)
     let picked: Option<u64> = .None
     u.open(.Row, kit.Box { pad: kit.pad(8.0), gap: 40.0 })
-    for i in 0..s.switcher.wins.len() {
+    let (from, to) = s.switcher_part(u)
+    for i in from..to {
         let win = s.switcher.wins[i]
         let .Some(n) = s.windows.find(win) else { continue }
         let k = s.about(s.windows.list[n].app)

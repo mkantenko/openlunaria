@@ -6,6 +6,15 @@ pub extern service C {
     fn open(path: std.ffi.CStr, flags: i32) -> i32 = "open";
     fn getenv(name: std.ffi.CStr) -> u64 = "getenv";
     fn close(fd: i32) -> i32 = "close";
+    fn create(path: std.ffi.CStr, flags: i32, ...mode: u32) -> i32 = "open";
+    fn getpid() -> i32 = "getpid";
+    fn mkdir(path: std.ffi.CStr, mode: u32) -> i32 = "mkdir";
+    fn rename(from: std.ffi.CStr, to: std.ffi.CStr) -> i32 = "rename";
+    fn unlink(path: std.ffi.CStr) -> i32 = "unlink";
+    fn stat(path: std.ffi.CStr, out: u64) -> i32 = "stat";
+    fn fstat(fd: i32, out: u64) -> i32 = "fstat";
+    fn memcpy_px(dst: u64, @ptr src: [u32], n: u64) -> u64 = "memcpy";
+    fn write_at(fd: i32, p: u64, n: u64) -> i64 = "write";
     fn read(fd: i32, mut buf: [u8]) -> i64 = "read";
     fn write(fd: i32, buf: [u8]) -> i64 = "write";
     fn inotify_init1(flags: i32) -> i32 = "inotify_init1";
@@ -17,13 +26,14 @@ pub extern service C {
     fn memfd_create(name: std.ffi.CStr, flags: u32) -> i32 = "memfd_create";
     fn mmap(addr: u64, n: u64, prot: i32, flags: i32, fd: i32, off: i64) -> u64 = "mmap";
     fn munmap(addr: u64, n: u64) -> i32 = "munmap";
+    fn madvise(at: u64, n: u64, what: i32) -> i32 = "madvise";
+    fn memset(p: u64, v: i32, n: u64) -> u64 = "memset";
     fn malloc(n: u64) -> u64 = "malloc";
     fn free(p: u64) = "free";
     fn malloc_trim(keep: u64) -> i32 = "malloc_trim";
     fn memcpy(dst: u64, src: u64, n: u64) -> u64 = "memcpy";
     fn memcpy_out(@ptr mut dst: [u8], src: u64, n: u64) -> u64 = "memcpy";
     fn memcpy_in(dst: u64, @ptr src: [u8], n: u64) -> u64 = "memcpy";
-    fn memset(p: u64, v: i32, n: u64) -> u64 = "memset";
     fn strlen(p: u64) -> u64 = "strlen";
     fn socket(domain: i32, ty: i32, proto: i32) -> i32 = "socket";
     fn connect(fd: i32, @ptr addr: [u8], len: u32) -> i32 = "connect";
@@ -77,7 +87,6 @@ pub extern service Ft {
     fn translate(outline: u64, x: i64, y: i64) = "FT_Outline_Translate";
     fn embolden(outline: u64, strength: i64) -> i32 = "FT_Outline_Embolden";
     fn render(slot: u64, mode: i32) -> i32 = "FT_Render_Glyph";
-    fn char_index(face: u64, c: u64) -> u32 = "FT_Get_Char_Index";
 }
 
 pub extern service Fc {
@@ -105,6 +114,8 @@ pub extern service Hb {
     fn face_new(blob: u64, index: u32) -> u64 = "hb_face_create";
     fn font_new(face: u64) -> u64 = "hb_font_create";
     fn font_scale(font: u64, x: i32, y: i32) = "hb_font_set_scale";
+    fn font_axes(font: u64, axes: u64, n: u32) = "hb_font_set_variations";
+    fn nominal(font: u64, c: u32, out: u64) -> i32 = "hb_font_get_nominal_glyph";
     fn paint_new() -> u64 = "hb_raster_paint_create_or_fail";
     fn paint_scale(p: u64, x: f32, y: f32) = "hb_raster_paint_set_scale_factor";
     fn paint_extents(p: u64, ext: u64) -> i32 = "hb_raster_paint_set_glyph_extents";

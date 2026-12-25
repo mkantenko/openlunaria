@@ -399,6 +399,17 @@ priv fn upload_shm(mut c: Comp, s: u32, b: u32, st: SState, resized: bool) needs
     let w = c.buffers.items[bi].w
     let h = c.buffers.items[bi].h
     let stride = c.buffers.items[bi].stride
+    // One pixel stretched over an area is a plain colour, and a clear one needs no drawing at all.
+    let format = c.buffers.items[bi].format
+    if w == 1 && h == 1 && (format == FMT_ARGB || format == FMT_XRGB) {
+        let px: [u8; 4] = [0, 0, 0, 0]
+        if C.pread_into(c.pools.items[ix(p)].fd, mut px, 4, c.buffers.items[bi].offset.to_i64()) == 4 {
+            tex_unref(mut c, c.surfaces.items[i].tex)
+            c.surfaces.items[i].tex = 0
+            c.surfaces.items[i].solid = .Some(Rgba { r: px[2].to_f32() / 255.0, g: px[1].to_f32() / 255.0, b: px[0].to_f32() / 255.0, a: if format == FMT_XRGB { 1.0 } else { px[3].to_f32() / 255.0 } })
+            return
+        }
+    }
     let (fmt, ty, ifmt) = gl_format(c.buffers.items[bi].format)
     let alpha = has_alpha(c.buffers.items[bi].format)
     let t = c.surfaces.items[i].tex

@@ -2,7 +2,7 @@
 Type=Application
 Name=Settings
 Comment=System settings
-Exec=lunaria-app settings
-Icon=/home/miley/.local/share/lunaria/assets/icons/apps/settings.png
+Exec=lunaria-settings
+Icon=lunaria-settings
 Categories=Settings;
 StartupWMClass=lunaria-settings
