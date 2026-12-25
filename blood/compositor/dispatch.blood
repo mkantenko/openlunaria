@@ -260,6 +260,7 @@ pub fn object_gone(mut c: Comp, r: Res, o: Obj) needs { Sys, std.Unsafe } {
         I_ZWP_LOCKED_POINTER_V1 | I_ZWP_CONFINED_POINTER_V1 => constraint_gone(mut c, r)
         I_ZWP_KEYBOARD_SHORTCUTS_INHIBITOR_V1 => c.shortcut_inhibit.retain({ x => x.0.cl != r.cl || x.0.id != r.id })
         I_ZWP_VIRTUAL_KEYBOARD_V1 => {
+            end_switching(mut c, i, "cancel")
             if c.vkeys.items[i].fd >= 0 { let _ = C.close(c.vkeys.items[i].fd) }
             if c.vkeys.items[i].map != 0 { Xkb.keymap_unref(c.vkeys.items[i].map) }
             let used = c.seat.map_from == o.h

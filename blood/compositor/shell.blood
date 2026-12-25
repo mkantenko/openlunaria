@@ -312,7 +312,7 @@ pub fn on_layer_shell(mut c: Comp, r: Res, op: u32, a: Args) needs { Sys, std.Un
     }
     let out = c.arg(r, a.u[2], I_WL_OUTPUT)
     if !c.outputs.ok(out) { out = pointer_output(c) }
-    let l = c.layers.add(LayerSurf { r: Res {}, surf: s, out, ns: a.str(4), layer: a.u[3], pend: LayerState { layer: a.u[3] }, cur: LayerState { layer: a.u[3] }, rect: Rect {} })
+    let l = c.layers.add(LayerSurf { r: Res {}, surf: s, out, ns: a.str(4), layer: a.u[3], pend: LayerState { layer: a.u[3] }, cur: LayerState { layer: a.u[3] }, rect: Rect {}, made: now_ns() })
     if !take_role(mut c, r, s, .Layer, l, ZWLR_LAYER_SHELL_V1_ERROR_ROLE) {
         c.layers.drop(l, blank_layer())
         return

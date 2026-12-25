@@ -399,13 +399,20 @@ priv fn layer(c: Comp, mut p: Scene, l: u32, now: u64) {
 /// Things on an output, bottom first. Both drawing and pointer hits follow this order.
 @derive(Copy)
 pub enum Thing { Layer(u32), Window(u32) }
+/// Within a level the newest layer surface is on top.
+pub fn layers_by_age(c: Comp) -> Vec<u32> {
+    let all = c.layers.all()
+    all.sort_by_key({ l => c.layers.items[ix(l)].made })
+    all
+}
 pub fn things(c: Comp, o: u32) -> Vec<Thing> {
     let out: Vec<Thing> = []
     let full = output_rect(c, o)
     let tops: Vec<u32> = []
     let overs: Vec<u32> = []
+    let layers = layers_by_age(c)
     for level in 0u32..4 {
-        for l in c.layers.all() {
+        for l in layers {
             let i = ix(l)
             if c.layers.items[i].out != o || !c.layers.items[i].mapped || c.layers.items[i].cur.layer != level { continue }
             if level < 2 { out.push(Thing.Layer(l)) } else if level == 2 { tops.push(l) } else { overs.push(l) }

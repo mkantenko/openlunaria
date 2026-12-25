@@ -290,6 +290,7 @@ pub struct LayerSurf {
     configured: bool = false
     mapped: bool = false
     born: u64 = 0
+    made: u64 = 0
 }
 @derive(Copy, Eq)
 pub struct LayerState {
@@ -553,7 +554,7 @@ pub struct DataSel { source: u32 = 0 }
 /// A keyboard made by a program, with the keymap it brought.
 /// A client typing: the keymap it brought, and the key of a shortcut it is holding.
 @derive(Copy)
-pub struct VKey { r: Res, fd: i32 = -1, len: u32 = 0, map: u64 = 0, mods: u32 = 0, eaten: Option<u32> = .None }
+pub struct VKey { r: Res, fd: i32 = -1, len: u32 = 0, map: u64 = 0, mods: u32 = 0, eaten: Option<u32> = .None, switching: bool = false }
 
 // ---- text input ----
 
