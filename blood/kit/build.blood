@@ -534,7 +534,7 @@ pub fn Ui.icon_turned(mut u: Ui, name: str, size: f64, color: u32, turns: i32) {
     let path = "${u.fonts.assets}/icons/ui/$name.svg"
     u.image_turned(path, Box { w: size, h: size }, .Contain, if color == 0 { u.ink } else { color }, turns)
 }
-/// The folder with fonts and icons.
+/// The folder with fonts, icons and wallpapers.
 pub fn Ui.assets(u: Ui) -> str { u.fonts.assets.clone() }
 
 // ---- motion ----
