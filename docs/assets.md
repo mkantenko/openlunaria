@@ -14,6 +14,33 @@ Coloured pictures, such as the app icons, are drawn as they are by `Ui.image` wh
 
 Known quirks: `folder-recents.svg` and `material-symbols-folder-outline-rounded.svg` are hand-drawn (the Figma export doubles "inside" strokes). Other stroke-based icons (lucide, window controls) are centre-stroked and render correctly.
 
+## Wallpapers (`assets/wallpapers/`)
+
+| File | Figma |
+|---|---|
+| default.png (the image fill of the desktop, 1920x1080, original PNG) | 248:282 / image hash 6bbb7997 |
+| codename-text-generic.jpg (frame rendered at 1x) | 395:581 |
+| codename-text-contrast.jpg (frame rendered at 1x) | 395:592 |
+| codename-text-sky.jpg (frame rendered at 1x) | 395:603 |
+| codename-text-dreamy.jpg (frame rendered at 1x) | 1106:21 |
+| abstraction-greenish.jpg (frame rendered at 1x) | 395:614 |
+| abstraction-purple.jpg (frame rendered at 1x) | 1166:1103 |
+| abstraction-greenish-dark.jpg (frame rendered at 1x) | 798:1281 |
+| abstraction-blue.jpg (frame rendered at 1x) | 395:620 |
+| abstraction-blue-dark.jpg (frame rendered at 1x) | 395:626 |
+| abstraction-pink-blue-hue.jpg (frame rendered at 1x) | 395:632 |
+| abstraction-pink-blue-hue-dark.jpg (frame rendered at 1x) | 1166:1088 |
+| clouds-evening.jpg (frame rendered at 1x) | 909:133 |
+| clouds-sunny.jpg (frame rendered at 1x) | 918:3541 |
+| clouds-stargazing.jpg (frame rendered at 1x) | 918:1784 |
+| ethereal-cylinders.jpg (frame rendered at 1x) | 919:6176 |
+| ethereal-mount.jpg (frame rendered at 1x) | 920:7278 |
+| ethereal-bokeh.jpg (frame rendered at 1x) | 925:7483 |
+| ethereal-stellardrawn.jpg (frame rendered at 1x) | 925:7619 |
+| ultraglass-dark-default.jpg (frame rendered at 1x) | 956:16 |
+
+Ultraglass colour variants are not exported: they are a grey image blended with a gradient and the offline renderer ignores the blend mode. `ultraglass-dark-default.jpg` is the base look.
+
 ## App icons (`assets/icons/apps/*.png`, 1024x1024)
 
 First Parties icon frames (rendered at 2x). `launcher.png` is the taskbar launcher crescent (raster, 990x990, node 248:285).
