@@ -92,7 +92,7 @@ pub fn color(text: str) -> Rgba {
 }
 pub fn premul(r: f32, g: f32, b: f32, a: f32) -> Rgba { Rgba { r: r * a, g: g * a, b: b * a, a } }
 
-/// The body of an app window in both looks; docs/design-tokens.md has the light one.
+/// The body of an app window in both looks.
 priv const TITLE_LIGHT: str = "#CCF6FBFF"
 priv const TITLE_DARK: str = "#CC101215"
 /// Only the part of `look.json` that matters here.

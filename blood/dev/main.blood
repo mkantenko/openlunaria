@@ -1,0 +1,64 @@
+/// Builds the desktop and runs it in a window of the current one, with the files of this checkout.
+///
+/// Usage: `blood run dev`, in the folder of the workspace. BLOOD names another compiler.
+namespace dev
+
+const APPS: [str; 8] = ["files", "notes", "calculator", "clock", "terminal", "settings", "music", "weather"]
+
+bundle Sys = { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+
+priv fn env(name: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? "" }
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.exists(path)).ok() ?? false }
+
+/// Runs `cmd` on this terminal; answers whether it went well.
+priv fn run(mut cmd: std.sys.Command) -> bool needs { Sys } {
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    try { std.sys.Process.run_status(cmd)?.status == std.sys.Exit.Code { code: 0 } } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("dev: ${cmd.program} could not be run")
+            false
+        }
+    }
+}
+
+priv fn build(blood: str, what: str, out: str) -> bool needs { Sys } {
+    let cmd = std.sys.command(blood)
+    for a in ["build", what.clone(), "--release", "-o", "build/$out"] { cmd.args.push(a.clone()) }
+    std.sys.Stdio.eprintln("dev: building $what")
+    run(mut cmd)
+}
+
+priv fn start() -> bool needs { Sys } {
+    let here = env("PWD")
+    if !exists("$here/workspace.blood") {
+        std.sys.Stdio.eprintln("dev: run this in the blood folder")
+        return false
+    }
+    let own = "${env("HOME")}/.blood/bin/blood"
+    let blood = std.sys.Env.var("BLOOD") ?? if exists(own) { own } else { "blood" }
+    if (try std.sys.Fs.make_dir_all("$here/build")).ok().is_none() { return false }
+    if !build(blood, "compositor", "lunaria-comp") || !build(blood, "bloodshell", "bloodshell") { return false }
+    for a in APPS { if !build(blood, "apps/$a", "lunaria-$a") { return false } }
+
+    let root = std.path.normalize("$here/..")
+    let set = [
+        ("LUNARIA_SHELL_CMD", "exec '$here/build/bloodshell'")
+        ("LUNARIA_ASSETS_DIR", "$root/assets")
+        ("LUNARIA_PAM_DIR", "$root/session/pam")
+        ("PATH", "$here/build:${env("PATH")}")
+    ]
+    let vars: Vec<str> = []
+    for e in std.os.environ_bytes() {
+        let line = (try e.to_str()).ok() ?? continue
+        if !set.any({ s => line.starts_with("${s.0}=") }) { vars.push(line) }
+    }
+    for (name, value) in set { vars.push("$name=$value") }
+    let cmd = std.sys.command("$here/build/lunaria-comp")
+    cmd.args.push("--nested")
+    cmd.env = .Some(vars)
+    run(mut cmd)
+}
+
+pub fn main() needs { Sys } { if !start() { std.sys.Process.exit(1) } }
