@@ -35,7 +35,7 @@ fn draw(mut s: State, mut u: kit.Ui) needs { kit.Sys, std.Unsafe } {
         u.sidebar({ mut u =>
             u.side_header("Pages")
             let names = ["Controls", "Text", "List", "Grid", "Dark"]
-            let icons = ["pajamas-preferences", "lucide-edit-2", "material-symbols-menu-rounded", "uis-grid", "material-symbols-dark-mode"]
+            let icons = ["pajamas-preferences", "lucide-edit-2", "material-symbols-menu-rounded", "snap", "material-symbols-dark-mode"]
             for i in 0..names.len() { if u.side_item(names[i], icons[i], 0, s.page == i) { s.page = i } }
             u.side_header("Tags")
             let _ = u.side_item("Red", "", kit.TAG_RED, false)
