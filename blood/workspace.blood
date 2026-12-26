@@ -1,4 +1,4 @@
 Workspace {
-    members: ["apps/calculator", "apps/clock", "apps/common", "apps/files", "apps/music", "apps/notes", "apps/settings", "apps/terminal", "apps/weather", "bloodshell", "compositor", "dbus", "gallery", "kit", "scanner", "xdg"]
+    members: ["apps/calculator", "apps/clock", "apps/common", "apps/files", "apps/music", "apps/notes", "apps/settings", "apps/terminal", "apps/weather", "bloodshell", "compositor", "dbus", "dev", "gallery", "kit", "scanner", "xdg"]
     toolchain: "0.0.22"
 }

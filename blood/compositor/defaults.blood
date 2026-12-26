@@ -48,7 +48,7 @@ passes = 3
 enabled = false
 width = 2
 
-# Window frame look, exact Figma values (Files window, node 248:305; docs/design-tokens.md).
+# Window frame look.
 # Colours are #RRGGBB or #AARRGGBB. Durations are in milliseconds (animations.enabled = false skips them).
 [decoration]
 radius = 12 # 0 to 12, for apps that don't round their own corners
@@ -72,7 +72,7 @@ dpms_timeout = 600 # seconds of inactivity before the screen is switched off; 0 
 
 [[layer_rule]]
 namespace = "lunaria-taskbar"
-radius = 23 # Figma 248:283
+radius = 23
 blur = true
 shadow = true
 shadow_radius = 9

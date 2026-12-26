@@ -41,12 +41,8 @@ blood-protocol:
 	build/scanner --consts kit compositor/protocols/*.xml > build/protocol.blood && mv build/protocol.blood kit/protocol.blood
 
 # Run nested inside the current Wayland session, using the repo's files directly.
-dev: build
-	LUNARIA_SHELL_CMD="exec $(CURDIR)/blood/build/bloodshell" \
-	LUNARIA_ASSETS_DIR="$(CURDIR)/assets" \
-	LUNARIA_PAM_DIR="$(CURDIR)/session/pam" \
-	PATH="$(CURDIR)/blood/build:$(PATH)" \
-	blood/build/lunaria-comp --nested
+dev: blood-defaults
+	cd blood && $(BLOOD) run dev
 
 lint:
 	cd blood && $(BLOOD) check && $(BLOOD) lint
