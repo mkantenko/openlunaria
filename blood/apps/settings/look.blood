@@ -272,7 +272,7 @@ fn Setup.draw_effects(mut s: Setup, mut u: kit.Ui) needs { app.Sys } {
     }
     heading(mut u, "Windows")
     let snap = s.conf_on("snapping", "enabled")
-    if switch(mut u, "Snapping", "A window dragged to an edge or a corner fills that half or quarter of the screen.", "uis-grid", mut snap) { s.set_conf("snapping", "enabled", "$snap") }
+    if switch(mut u, "Snapping", "A window dragged to an edge or a corner fills that half or quarter of the screen.", "snap", mut snap) { s.set_conf("snapping", "enabled", "$snap") }
     let line = conf_get(s.conf, "border", "enabled") == "true"
     if switch(mut u, "Border Around Windows", "", "fluent-scale-fit-16-filled", mut line) { s.set_conf("border", "enabled", "$line") }
 }

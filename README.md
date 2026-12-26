@@ -25,7 +25,7 @@ Some features call other programs: `mpv` plays music, `ffmpeg` makes thumbnails,
 
 ## Credits
 
-Design by Maksieku.
+Design by Maksieku. Most of the small interface icons come from public sets, listed with their licences in [CREDITS.md](assets/icons/ui/CREDITS.md).
 
 ## Licence
 
